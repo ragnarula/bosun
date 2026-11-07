@@ -3,3 +3,4 @@
 *.log
 /work
 /settings/local.toml
+/deploy/dev/.env

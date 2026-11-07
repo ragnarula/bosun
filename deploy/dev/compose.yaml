@@ -1,0 +1,32 @@
+# A control plane and one node for local testing. Usage: deploy/dev/README.md.
+services:
+  control:
+    build:
+      context: ../..
+      dockerfile: deploy/dev/Dockerfile
+    image: bosun-dev
+    command: ["serve", "--config", "/etc/bosun/serve.toml"]
+    environment:
+      AI_GATEWAY_API_KEY: ${AI_GATEWAY_API_KEY}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./serve.toml:/etc/bosun/serve.toml:ro
+      - ../local/personas:/data/personas:ro
+      - control-data:/data
+    ports:
+      - "127.0.0.1:8091:8090"
+
+  node:
+    image: bosun-dev
+    command: ["node", "--config", "/etc/bosun/node.toml"]
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./node.toml:/etc/bosun/node.toml:ro
+      - node-work:/work
+    depends_on:
+      - control
+
+volumes:
+  control-data:
+  node-work:

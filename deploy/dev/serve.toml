@@ -1,0 +1,21 @@
+# Control plane for the local test setup. Fields: docs/developer/config.md.
+listen_addr = "0.0.0.0:8090"
+data_dir = "/data"
+default_persona = "lead"
+
+# DeepSeek through the Vercel AI Gateway's OpenAI-compatible API.
+[models.flash]
+provider = "openai"
+name = "deepseek/deepseek-v4.1-flash"
+base_url = "https://ai-gateway.vercel.sh/v1"
+api_key = "env:AI_GATEWAY_API_KEY"
+price_input_per_mtok = 0.30
+price_output_per_mtok = 1.20
+
+# The role prompt is deploy/local/personas/lead.md, mounted into the data
+# directory.
+[personas.lead]
+model = "flash"
+permission = "read_write"
+allowed_tools = "*"
+description = "Leads a piece of work and coordinates subagents."
