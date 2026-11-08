@@ -105,7 +105,7 @@ use crate::tunnel::TunnelRegistry;
 const SPAWN_TIMEOUT_SECS: u64 = 300;
 /// How often the events stream polls the store for new durable events, so a
 /// client that joined mid-turn still sees the terminal state quickly.
-const EVENTS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub(crate) const EVENTS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -593,6 +593,7 @@ const RESERVED_PATHS: &[&str] = &[
 
 /// The path prefixes the router serves dynamic routes below.
 const RESERVED_PATH_PREFIXES: &[&str] = &[
+    "/api/",
     "/tunnel/node/",
     "/sessions/",
     "/nodes/",
@@ -697,6 +698,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/tree-events", get(tree_events))
         .route("/sessions/{id}/tree-history", get(tree_history))
         .route("/sessions/{id}/history", get(history))
+        .route("/api/v1/sessions/{id}/crew", get(crate::crew::crew))
+        .route(
+            "/api/v1/sessions/{id}/crew/stream",
+            get(crate::crew::crew_stream),
+        )
         .route("/projects", get(projects))
         .route("/projects/{id}", get(project))
         .route("/projects/{id}/events", get(project_events))
@@ -846,6 +852,11 @@ pub struct PersonaSummary {
 async fn personas(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<PersonaSummary>>, ApiError> {
+    Ok(Json(persona_summaries(&state).await?))
+}
+
+/// Every configured persona with its avatar, by name.
+pub(crate) async fn persona_summaries(state: &AppState) -> Result<Vec<PersonaSummary>, ApiError> {
     let default = state.default_persona.as_deref();
     let avatars: HashMap<String, PersonaAvatar> = state
         .store
@@ -856,21 +867,19 @@ async fn personas(
         .collect();
     let mut names: Vec<&String> = state.personas.keys().collect();
     names.sort();
-    Ok(Json(
-        names
-            .into_iter()
-            .map(|name| {
-                let avatar = avatars.get(name);
-                PersonaSummary {
-                    name: name.clone(),
-                    description: state.personas[name].description.clone(),
-                    default: Some(name.as_str()) == default,
-                    avatar_seed: avatar.map_or_else(|| name.clone(), |avatar| avatar.seed.clone()),
-                    picture_at_secs: avatar.and_then(|avatar| avatar.picture_at_secs),
-                }
-            })
-            .collect(),
-    ))
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let avatar = avatars.get(name);
+            PersonaSummary {
+                name: name.clone(),
+                description: state.personas[name].description.clone(),
+                default: Some(name.as_str()) == default,
+                avatar_seed: avatar.map_or_else(|| name.clone(), |avatar| avatar.seed.clone()),
+                picture_at_secs: avatar.and_then(|avatar| avatar.picture_at_secs),
+            }
+        })
+        .collect())
 }
 
 /// Refuses a persona the configuration does not name, so the avatar table
@@ -1031,7 +1040,10 @@ async fn project_events(
 
 /// A session with its overview. A session removed between the list and its
 /// overview is served with an empty one rather than failing the whole list.
-async fn session_view(state: &AppState, session: Session) -> Result<SessionView, ApiError> {
+pub(crate) async fn session_view(
+    state: &AppState,
+    session: Session,
+) -> Result<SessionView, ApiError> {
     let overview = match state.store.session_overview(&session.id).await {
         Ok(overview) => overview,
         Err(StoreError::SessionNotFound { .. }) => SessionOverview::default(),
@@ -2267,7 +2279,7 @@ struct EventsQuery {
 
 /// The most messages one history page may carry: a client asking for more
 /// gets this many, so one request cannot read a whole long session.
-const HISTORY_PAGE_MAX: usize = 500;
+pub(crate) const HISTORY_PAGE_MAX: usize = 500;
 
 /// How many messages a history page carries when the request names none.
 const HISTORY_PAGE_DEFAULT: usize = 50;
@@ -2675,7 +2687,7 @@ async fn start_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::net::SocketAddr;
     use std::sync::Mutex;
@@ -2775,7 +2787,7 @@ mod tests {
     /// A control-plane state backed by a fresh store in `dir`, with no models
     /// configured and a GitHub client aimed at a dead port: tests that never
     /// fetch use this.
-    fn test_state(dir: &tempfile::TempDir) -> Arc<AppState> {
+    pub(crate) fn test_state(dir: &tempfile::TempDir) -> Arc<AppState> {
         test_state_with_redirect_uri(dir, None)
     }
 
@@ -2818,7 +2830,7 @@ mod tests {
         })
     }
 
-    async fn serve(state: Arc<AppState>) -> SocketAddr {
+    pub(crate) async fn serve(state: Arc<AppState>) -> SocketAddr {
         let app = router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2896,7 +2908,7 @@ mod tests {
         }
     }
 
-    fn session(id: &str) -> Session {
+    pub(crate) fn session(id: &str) -> Session {
         Session {
             id: id.to_string(),
             node: "n1".into(),
@@ -2919,7 +2931,7 @@ mod tests {
     }
 
     /// A child of `session(owner)`: born on its parent's node and directory.
-    fn child_session(id: &str, owner: &str) -> Session {
+    pub(crate) fn child_session(id: &str, owner: &str) -> Session {
         let mut child = session(id);
         child.repo_url = None;
         child.persona = Some("reviewer".into());
@@ -3883,7 +3895,7 @@ mod tests {
     /// before streaming, so a test can interrupt a turn while it is in
     /// flight; later requests stream at once. `requests` counts every request
     /// the provider has started.
-    async fn delayed_scripted_provider(
+    pub(crate) async fn delayed_scripted_provider(
         scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
         delay: Duration,
     ) -> (SocketAddr, Arc<AtomicUsize>, Arc<Mutex<Vec<Value>>>) {
@@ -3936,7 +3948,7 @@ mod tests {
     }
 
     /// One OpenAI text chunk.
-    fn text_chunk(text: &str) -> Value {
+    pub(crate) fn text_chunk(text: &str) -> Value {
         json!({ "choices": [{ "index": 0, "delta": { "content": text } }] })
     }
 
@@ -4072,7 +4084,7 @@ mod tests {
         Sse::new(stream).into_response()
     }
 
-    fn openai_provider(addr: SocketAddr) -> Arc<dyn Provider> {
+    pub(crate) fn openai_provider(addr: SocketAddr) -> Arc<dyn Provider> {
         openai_provider_with_model(addr, "test")
     }
 
@@ -11398,6 +11410,7 @@ mod tests {
             "http://127.0.0.1:8090/sessions/abc",
             "http://127.0.0.1:8090/mcp/servers",
             "http://127.0.0.1:8090/viewport-report",
+            "http://127.0.0.1:8090/api/v1/sessions/abc/crew",
             // A path the router cannot register at all: a missing scheme
             // leaves a path with no leading slash.
             "localhost:8090/mcp/oauth/callback",

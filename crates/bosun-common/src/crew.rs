@@ -857,6 +857,36 @@ pub struct Crew {
     change: CrewChange,
 }
 
+/// The reader's open question, as a client draws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrewQuestion {
+    /// The question item in the root's thread.
+    pub item_id: String,
+    /// The member whose own question it is.
+    pub origin: String,
+    /// The members from the origin to the root.
+    pub path: Vec<String>,
+    /// The question's first line, for a one-line notice.
+    pub caption: String,
+}
+
+/// A crew as the client API serves it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrewView {
+    pub root_id: String,
+    pub members: Vec<Member>,
+    /// Oldest first.
+    pub items: Vec<Item>,
+    pub tasks: Vec<TodoItem>,
+    /// Newest change first.
+    pub files: Vec<FileChange>,
+    pub now: Option<NowEdit>,
+    pub question: Option<CrewQuestion>,
+}
+
+/// The longest caption a question gives.
+const QUESTION_CAPTION_CHARS: usize = 120;
+
 impl Crew {
     pub fn new(root_id: &str) -> Self {
         Self {
@@ -915,9 +945,43 @@ impl Crew {
         self.files = files;
     }
 
+    /// Takes the root's task list as the store keeps it.
+    pub fn set_tasks(&mut self, items: &[Value]) {
+        self.tasks = items.iter().filter_map(parse_todo).collect();
+    }
+
     /// The item with `id`, searched from the newest.
     pub fn item(&self, id: &str) -> Option<&Item> {
         self.items.iter().rev().find(|item| item.id == id)
+    }
+
+    pub fn open_question(&self) -> Option<CrewQuestion> {
+        let question = self.question.as_ref()?;
+        let message = match self.item(&question.item_id).map(|item| &item.body) {
+            Some(ItemBody::Question { message, .. }) => message.as_str(),
+            _ => "",
+        };
+        Some(CrewQuestion {
+            item_id: question.item_id.clone(),
+            origin: question.origin.clone(),
+            path: path_to_root(&self.members, &question.origin),
+            caption: clip(
+                message.lines().next().unwrap_or_default(),
+                QUESTION_CAPTION_CHARS,
+            ),
+        })
+    }
+
+    pub fn view(&self) -> CrewView {
+        CrewView {
+            root_id: self.root_id.clone(),
+            members: self.members.clone(),
+            items: self.items.clone(),
+            tasks: self.tasks.clone(),
+            files: self.files.clone(),
+            now: self.now.clone(),
+            question: self.open_question(),
+        }
     }
 
     /// The route of the question the root passed to the reader from a member
@@ -996,7 +1060,7 @@ impl Crew {
                 }
             }
             Event::Todos { items, .. } if is_root => {
-                self.tasks = items.iter().filter_map(parse_todo).collect();
+                self.set_tasks(items);
                 self.change.tasks = true;
             }
             // Only an interrupt carries a cause. The store keeps the recorded
@@ -3155,5 +3219,46 @@ mod tests {
             serde_json::to_value(MemberState::NeedsYou).unwrap(),
             "needs_you"
         );
+    }
+
+    #[test]
+    fn a_crew_view_carries_the_passed_question_and_round_trips() {
+        let mut crew = deep_crew();
+        crew.apply(
+            1,
+            "root",
+            &ask("which db?\nsee notes", Some("mid"), "leaf", None),
+        );
+        crew.set_tasks(&[json!({"content": "ship", "status": "in_progress"})]);
+
+        let view = crew.view();
+        assert_eq!(
+            view.question,
+            Some(CrewQuestion {
+                item_id: "1".into(),
+                origin: "leaf".into(),
+                path: vec!["leaf".into(), "mid".into(), "root".into()],
+                caption: "which db?".into(),
+            })
+        );
+        assert_eq!(view.tasks[0].status, TodoStatus::InProgress);
+        let wire = serde_json::to_value(&view).unwrap();
+        let back: CrewView = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(back, view);
+        assert_eq!(wire["question"]["path"], json!(["leaf", "mid", "root"]));
+    }
+
+    #[test]
+    fn a_roots_own_question_has_a_path_of_the_root_alone() {
+        let mut crew = crew();
+        crew.apply(1, "root", &ask("ok?", None, "root", None));
+        let question = crew.open_question().unwrap();
+        assert_eq!(
+            (question.origin.as_str(), question.path),
+            ("root", vec!["root".to_string()])
+        );
+
+        crew.apply(2, "root", &text(Role::User, "yes"));
+        assert_eq!(crew.open_question(), None);
     }
 }

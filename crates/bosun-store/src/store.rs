@@ -37,6 +37,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
+use tracing::warn;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -3080,15 +3081,27 @@ fn ensure_mcp_server_exists(conn: &rusqlite::Connection, name: &str) -> Result<(
 }
 
 /// Reads `seq, session_id, payload` rows into events.
+/// Reads event rows in order. A row whose payload does not parse is skipped,
+/// so one bad row does not stop every later read of its scope.
 fn read_scoped_events(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<ScopedEvent>, anyhow::Error> {
     let mut events = Vec::new();
     while let Some(row) = rows.next().context("failed to read event row")? {
+        let seq: i64 = row.get("seq")?;
+        let session_id: String = row.get("session_id")?;
         let payload: String = row.get("payload")?;
-        events.push(ScopedEvent {
-            seq: row.get("seq")?,
-            session_id: row.get("session_id")?,
-            event: serde_json::from_str(&payload).context("failed to parse event payload")?,
-        });
+        match serde_json::from_str(&payload) {
+            Ok(event) => events.push(ScopedEvent {
+                seq,
+                session_id,
+                event,
+            }),
+            Err(error) => warn!(
+                session_id = %session_id,
+                seq,
+                error = %error,
+                "skipped an event whose payload does not parse"
+            ),
+        }
     }
     Ok(events)
 }
@@ -3793,6 +3806,35 @@ mod tests {
             .unwrap();
         assert_eq!(after.len(), 1, "the cursor is the global seq");
         assert_eq!(after[0].session_id, "kid");
+    }
+
+    #[tokio::test]
+    async fn an_event_that_does_not_parse_is_skipped_and_the_rest_are_read() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO events (session_id, payload) VALUES ('root', '{\"kind\":\"nope\"}')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+            .append_message("root", Role::User, &Block::Text { text: "go".into() })
+            .await
+            .unwrap();
+
+        let scope = EventScope::Tree("root".into());
+        let after = store.scoped_events_after(scope.clone(), 0).await.unwrap();
+        let seqs: Vec<i64> = after.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, [2]);
+        let page = store.scoped_events_page(scope, None, 5).await.unwrap();
+        let seqs: Vec<i64> = page.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, [2]);
     }
 
     #[tokio::test]

@@ -275,6 +275,7 @@ As a UI implementor, I want to read a crew in one request and follow it on one s
 - An event the reducer cannot read is skipped and logged at `warn` with `session_id` and `seq`. The stream continues.
 - Tests: a snapshot of a crew with a child, a grandchild, an order, a report, an open question, tasks and files. One frame per change. An `Activity` event gives a `members` frame before the next session poll, and several events in one poll give one `members` frame. A reconnect gets a new snapshot. A spawned child's deltas arrive from its first one. A stopped subtree gives a `members` frame without its members. A stopped root gives `ended`. A bad event is skipped.
 - Note: the crew is built per connection, so two clients on one crew run the reducer twice. See [Revisit when](#revisit-when).
+- Note: `/sessions/{id}/tree-events` and `/sessions/{id}/tree-history` stay in this story, because the pane and the terminal client still read them. S4 removes them once both clients read the crew stream.
 
 - [ ] **S4 — The pane and the terminal client draw the crew stream**
 
@@ -286,6 +287,7 @@ As a developer, I want both clients to draw the crew they receive, so the rules 
 - A crew screen stops polling `GET /sessions`.
 - The Projects tab and `activity.js` read `GET /api/v1/sessions`, and `project-map.js` draws each member's `status` instead of importing `crewState` and `activityCaption`.
 - `bosun open` reads the same stream and the `bosun_common::crew` types. Its Log opens the session's `/events` while it is shown. It keeps its drawing code and its keys.
+- `/sessions/{id}/tree-events` and `/sessions/{id}/tree-history` are removed, because no client reads them.
 - `crates/bosun-control/tests/browser/pane.py` passes with no change to what it checks on screen. The terminal client's view tests pass with the words S2 changed.
 
 - [ ] **S5 — Trees for Home**
