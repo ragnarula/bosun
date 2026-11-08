@@ -33,7 +33,7 @@ pub const USER_REJECTED_TEXT: &str = "user rejected the question";
 /// Thread items kept in memory across the whole tree; the oldest drop when
 /// the cap is hit.
 pub const MAX_CHAT_ENTRIES: usize = 5000;
-/// Changed paths kept for the Files view; the oldest change drops first.
+/// Changed paths the store keeps per tree; the oldest change drops first.
 pub const MAX_FILES: usize = 500;
 /// Open `edit` and `file_write` calls waiting for their result. A call whose
 /// result never comes is forgotten when the map is cleared at the cap.
@@ -700,6 +700,84 @@ pub struct FileChange {
     pub diff: Vec<DiffLine>,
 }
 
+/// The paths one tool result of `by` changed, at `at_ms`: the path of a
+/// successful `edit` or `file_write` with its counts, and the paths a `shell`
+/// run reports. A failed command may still have changed files, so a shell
+/// result is read whether or not it failed.
+pub fn tool_file_changes(
+    by: &str,
+    at_ms: Option<u64>,
+    name: &str,
+    args: &Value,
+    is_error: bool,
+    content: &Value,
+) -> Vec<FileChange> {
+    let change = |path: &str, op, lines, diff| FileChange {
+        path: path.to_string(),
+        op,
+        lines,
+        by: by.to_string(),
+        at_ms,
+        diff,
+    };
+    match name {
+        "edit" | "file_write" if !is_error => {
+            let op = if content["created"].as_bool() == Some(true) {
+                FileOp::Created
+            } else {
+                FileOp::Edited
+            };
+            let lines = (
+                content["added"].as_u64().unwrap_or(0),
+                content["removed"].as_u64().unwrap_or(0),
+            );
+            let diff = if name == "edit" {
+                edit_diff(
+                    args["old"].as_str().unwrap_or_default(),
+                    args["new"].as_str().unwrap_or_default(),
+                )
+            } else {
+                Vec::new()
+            };
+            let path = args["path"].as_str().unwrap_or_default();
+            vec![change(path, op, Some(lines), diff)]
+        }
+        "shell" => content["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                let op = match file["op"].as_str() {
+                    Some("created") => FileOp::Created,
+                    Some("deleted") => FileOp::Deleted,
+                    _ => FileOp::Edited,
+                };
+                Some(change(file["path"].as_str()?, op, None, Vec::new()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `change` summed with what an earlier change did to the same path.
+pub fn record_file(earlier: FileChange, mut change: FileChange) -> FileChange {
+    change.op = match (earlier.op, change.op) {
+        (_, FileOp::Deleted) => FileOp::Deleted,
+        // A file the crew created is still new after an edit.
+        (FileOp::Created, FileOp::Edited) => FileOp::Created,
+        (_, op) => op,
+    };
+    change.lines = match (earlier.lines, change.lines) {
+        (Some((a, r)), Some((added, removed))) => Some((a + added, r + removed)),
+        (earlier, None) => earlier,
+        (None, now) => now,
+    };
+    if change.diff.is_empty() {
+        change.diff = earlier.diff;
+    }
+    change
+}
+
 /// The edit or write the Files view leads with: the newest one, running or
 /// finished.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,7 +837,7 @@ pub struct Crew {
     #[serde(skip)]
     pub chat_delta: Option<String>,
     pub tasks: Vec<TodoItem>,
-    /// Newest change first.
+    /// Newest change first, from the store: the reducer does not build it.
     pub files: Vec<FileChange>,
     pub now: Option<NowEdit>,
     /// The tree's session rows, which events keep current between polls.
@@ -828,6 +906,11 @@ impl Crew {
 
     pub fn member(&self, id: &str) -> Option<&Member> {
         self.members.iter().find(|member| member.id == id)
+    }
+
+    /// Takes the tree's changed files, newest first, as the store keeps them.
+    pub fn set_files(&mut self, files: Vec<FileChange>) {
+        self.files = files;
     }
 
     /// The item with `id`, searched from the newest.
@@ -1321,99 +1404,32 @@ impl Crew {
                     now.finished = true;
                     self.change.now = true;
                 }
-                if is_error {
+                let changes = tool_file_changes(
+                    &pending.by,
+                    at_ms,
+                    &pending.name,
+                    &pending.args,
+                    is_error,
+                    content,
+                );
+                let Some(change) = changes.into_iter().next() else {
                     return;
-                }
-                let path = pending.args["path"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                let added = content["added"].as_u64().unwrap_or(0);
-                let removed = content["removed"].as_u64().unwrap_or(0);
-                let created = content["created"].as_bool() == Some(true);
-                let diff = if pending.name == "edit" {
-                    edit_diff(
-                        pending.args["old"].as_str().unwrap_or_default(),
-                        pending.args["new"].as_str().unwrap_or_default(),
-                    )
-                } else {
-                    Vec::new()
                 };
+                let (added, removed) = change.lines.unwrap_or_default();
                 self.push(
                     id,
                     &pending.by,
                     at_ms,
                     ItemBody::Diff {
-                        path: path.clone(),
+                        path: change.path,
                         added,
                         removed,
-                        lines: diff.clone(),
+                        lines: change.diff,
                     },
                 );
-                self.record_file(FileChange {
-                    path,
-                    op: if created {
-                        FileOp::Created
-                    } else {
-                        FileOp::Edited
-                    },
-                    lines: Some((added, removed)),
-                    by: pending.by,
-                    at_ms,
-                    diff,
-                });
-            }
-            // A failed command may still have changed files, so the error
-            // flag is not checked.
-            "shell" => {
-                let Some(files) = content["files"].as_array() else {
-                    return;
-                };
-                for file in files {
-                    let Some(path) = file["path"].as_str() else {
-                        continue;
-                    };
-                    let op = match file["op"].as_str() {
-                        Some("created") => FileOp::Created,
-                        Some("deleted") => FileOp::Deleted,
-                        _ => FileOp::Edited,
-                    };
-                    self.record_file(FileChange {
-                        path: path.to_string(),
-                        op,
-                        lines: None,
-                        by: session_id.to_string(),
-                        at_ms,
-                        diff: Vec::new(),
-                    });
-                }
             }
             _ => {}
         }
-    }
-
-    /// Moves `change`'s path to the front of the file list, summed with what
-    /// the list already held for it.
-    fn record_file(&mut self, mut change: FileChange) {
-        if let Some(index) = self.files.iter().position(|file| file.path == change.path) {
-            let earlier = self.files.remove(index);
-            change.op = match (earlier.op, change.op) {
-                (_, FileOp::Deleted) => FileOp::Deleted,
-                // A file the crew created is still new after an edit.
-                (FileOp::Created, FileOp::Edited) => FileOp::Created,
-                (_, op) => op,
-            };
-            change.lines = match (earlier.lines, change.lines) {
-                (Some((a, r)), Some((added, removed))) => Some((a + added, r + removed)),
-                (earlier, None) => earlier,
-                (None, now) => now,
-            };
-            if change.diff.is_empty() {
-                change.diff = earlier.diff;
-            }
-        }
-        self.files.insert(0, change);
-        self.files.truncate(MAX_FILES);
     }
 
     /// Counts a tool call into the thread's tools item. Only a tools item
@@ -2863,75 +2879,130 @@ mod tests {
     }
 
     #[test]
-    fn the_files_list_sums_edits_writes_and_shell_changes_newest_first() {
+    fn a_tool_result_names_the_paths_it_changed() {
+        let edit = tool_file_changes(
+            "child",
+            Some(5),
+            "edit",
+            &json!({"path": "src/a.rs", "old": "keep\nold", "new": "keep\nnew"}),
+            false,
+            &json!({"replaced": true, "added": 1, "removed": 1}),
+        );
+        assert_eq!(
+            edit,
+            vec![FileChange {
+                path: "src/a.rs".into(),
+                op: FileOp::Edited,
+                lines: Some((1, 1)),
+                by: "child".into(),
+                at_ms: Some(5),
+                diff: edit_diff("keep\nold", "keep\nnew"),
+            }]
+        );
+        let write = tool_file_changes(
+            "child",
+            None,
+            "file_write",
+            &json!({"path": "new.md", "content": "a"}),
+            false,
+            &json!({"created": true, "added": 1, "removed": 0}),
+        );
+        assert_eq!(
+            (write[0].op, write[0].lines, write[0].diff.len()),
+            (FileOp::Created, Some((1, 0)), 0)
+        );
+        let failed = tool_file_changes(
+            "child",
+            None,
+            "edit",
+            &json!({"path": "a", "old": "x", "new": "y"}),
+            true,
+            &json!({"error": "no match"}),
+        );
+        assert!(failed.is_empty(), "a failed edit changes nothing");
+        let shell = tool_file_changes(
+            "root",
+            None,
+            "shell",
+            &Value::Null,
+            true,
+            &json!({"files": [
+                {"path": "gone.rs", "op": "deleted"},
+                {"path": "made.rs", "op": "created"},
+                {"op": "edited"}
+            ]}),
+        );
+        let ops: Vec<(&str, FileOp)> = shell
+            .iter()
+            .map(|file| (file.path.as_str(), file.op))
+            .collect();
+        assert!(shell.iter().all(|file| file.lines.is_none()));
+        assert_eq!(
+            ops,
+            vec![("gone.rs", FileOp::Deleted), ("made.rs", FileOp::Created)],
+            "a failed command still names what it changed"
+        );
+        assert!(
+            tool_file_changes("root", None, "file_read", &Value::Null, false, &json!({}))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn record_file_sums_a_paths_changes() {
+        let change = |op, lines, by: &str, diff: Vec<DiffLine>| FileChange {
+            path: "new.md".into(),
+            op,
+            lines,
+            by: by.into(),
+            at_ms: None,
+            diff,
+        };
+        let diff = edit_diff("a", "c");
+        let written = change(FileOp::Created, Some((2, 0)), "child", Vec::new());
+        let edited = record_file(
+            written,
+            change(FileOp::Edited, Some((1, 1)), "child", diff.clone()),
+        );
+        assert_eq!(
+            edited,
+            change(FileOp::Created, Some((3, 1)), "child", diff.clone()),
+            "a created file stays created after an edit"
+        );
+        let shell = record_file(edited, change(FileOp::Edited, None, "root", Vec::new()));
+        assert_eq!(
+            shell,
+            change(FileOp::Created, Some((3, 1)), "root", diff.clone()),
+            "a shell change keeps the counts and the diff"
+        );
+        let deleted = record_file(shell, change(FileOp::Deleted, None, "root", Vec::new()));
+        assert_eq!(deleted.op, FileOp::Deleted);
+    }
+
+    #[test]
+    fn the_files_list_comes_from_the_store() {
         let mut crew = crew();
         crew.apply(
             1,
             "child",
-            &call(
-                "1",
-                "file_write",
-                json!({"path": "new.md", "content": "a\nb"}),
-            ),
+            &call("1", "file_write", json!({"path": "new.md", "content": "a"})),
         );
         crew.apply(
             2,
             "child",
-            &result(
-                "1",
-                "file_write",
-                json!({"created": true, "added": 2, "removed": 0}),
-            ),
+            &result("1", "file_write", json!({"added": 1, "removed": 0})),
         );
-        crew.apply(
-            3,
+        assert!(crew.files.is_empty(), "the reducer builds no file list");
+        let files = tool_file_changes(
             "child",
-            &call(
-                "2",
-                "edit",
-                json!({"path": "new.md", "old": "a", "new": "c"}),
-            ),
+            None,
+            "file_write",
+            &json!({"path": "new.md"}),
+            false,
+            &json!({"added": 1, "removed": 0}),
         );
-        crew.apply(
-            4,
-            "child",
-            &result(
-                "2",
-                "edit",
-                json!({"replaced": true, "added": 1, "removed": 1}),
-            ),
-        );
-        crew.apply(
-            5,
-            "root",
-            &result(
-                "3",
-                "shell",
-                json!({"stdout": "", "files": [
-                    {"path": "gone.rs", "op": "deleted"},
-                    {"path": "made.rs", "op": "created"}
-                ]}),
-            ),
-        );
-        let rows: Vec<_> = crew
-            .files
-            .iter()
-            .map(|f| (f.path.clone(), f.op, f.lines, f.by.clone()))
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                ("made.rs".into(), FileOp::Created, None, "root".into()),
-                ("gone.rs".into(), FileOp::Deleted, None, "root".into()),
-                (
-                    "new.md".into(),
-                    FileOp::Created,
-                    Some((3, 1)),
-                    "child".into()
-                ),
-            ]
-        );
-        assert_eq!(crew.files[2].diff.len(), 2, "the edit's diff is kept");
+        crew.set_files(files.clone());
+        assert_eq!(crew.files, files);
     }
 
     #[test]

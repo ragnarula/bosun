@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use anyhow::Context;
 use bosun_common::config::PersonaConfig;
+use bosun_common::crew::tool_file_changes;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpCallOutcome;
 use bosun_common::mcp::McpTool;
@@ -2737,6 +2738,10 @@ async fn run_turn_inner(
                 } else {
                     None
                 };
+                // The result names no path of an edit or a write, so the
+                // call's arguments are kept to read it from.
+                let edit_args =
+                    matches!(name.as_str(), "edit" | "file_write").then(|| args.clone());
                 let Some(mut outcome) =
                     run_tool_call(deps, session_id, &run_id, &name, args, signal).await?
                 else {
@@ -2757,19 +2762,28 @@ async fn run_turn_inner(
                 deps.store
                     .complete_tool_call(session_id, &id, &outcome.content, outcome.is_error)
                     .await?;
-                record_in_wake(
-                    deps,
+                let files = tool_file_changes(
                     session_id,
-                    window,
-                    Role::User,
-                    &Block::ToolResult {
+                    Some(bosun_common::time::unix_ms(SystemTime::now())),
+                    &name,
+                    edit_args.as_ref().unwrap_or(&Value::Null),
+                    outcome.is_error,
+                    &outcome.content,
+                );
+                let message = Message {
+                    role: Role::User,
+                    block: Block::ToolResult {
                         id,
                         name,
                         is_error: outcome.is_error,
                         content: outcome.content,
                     },
-                )
-                .await?;
+                };
+                let message_id = deps
+                    .store
+                    .append_tool_result(session_id, &message, &files)
+                    .await?;
+                window.push((message_id, message));
                 append_tool_finished(deps, session_id, &tool_name, started, !outcome.is_error)
                     .await?;
             }
@@ -3997,6 +4011,8 @@ mod tests {
     use std::time::Duration;
 
     use bosun_common::config::PersonaConfig;
+    use bosun_common::crew::FileChange;
+    use bosun_common::crew::FileOp;
     use bosun_common::session::Permission;
     use bosun_common::session::Session;
     use bosun_common::session::SessionState;
@@ -7058,6 +7074,101 @@ mod tests {
                 .count(),
             4,
             "the presence fetch retries its bounded attempts, once per session"
+        );
+
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn edit_and_write_results_record_the_trees_files() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("s-files")).await.unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-1".into()),
+                    name: Some("file_write".into()),
+                    args_delta: r#"{"path":"new.md","content":"a\nb"}"#.into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 1,
+                    id: Some("call-2".into()),
+                    name: Some("edit".into()),
+                    args_delta: r#"{"path":"src/a.rs","old":"x","new":"y"}"#.into(),
+                },
+                stop(1, 1),
+            ],
+            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+        ]));
+        let tools = Arc::new(
+            MockTools::new(default_outcome())
+                .serving(
+                    "file_write",
+                    ToolOutcome {
+                        content: json!({ "created": true, "added": 2, "removed": 0 }),
+                        is_error: false,
+                    },
+                )
+                .serving(
+                    "edit",
+                    ToolOutcome {
+                        content: json!({ "replaced": true, "added": 1, "removed": 1 }),
+                        is_error: false,
+                    },
+                ),
+        );
+        let deps = Arc::new(test_deps(
+            &store,
+            provider,
+            tools,
+            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+        ));
+        let handle = spawn_loop("s-files".into(), deps);
+        handle.send(LoopEvent::Wake);
+
+        wait_for("the session to wait for input", || {
+            let store = store.clone();
+            async move {
+                let stored = store.get_session("s-files").await.unwrap().unwrap();
+                stored.state == SessionState::WaitingForInput
+            }
+        })
+        .await;
+
+        let files: Vec<FileChange> = store
+            .tree_files("s-files")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|file| FileChange {
+                at_ms: None,
+                ..file
+            })
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                FileChange {
+                    path: "src/a.rs".into(),
+                    op: FileOp::Edited,
+                    lines: Some((1, 1)),
+                    by: "s-files".into(),
+                    at_ms: None,
+                    diff: bosun_common::crew::edit_diff("x", "y"),
+                },
+                FileChange {
+                    path: "new.md".into(),
+                    op: FileOp::Created,
+                    lines: Some((2, 0)),
+                    by: "s-files".into(),
+                    at_ms: None,
+                    diff: Vec::new(),
+                },
+            ],
+            "newest first"
         );
 
         handle.stop();

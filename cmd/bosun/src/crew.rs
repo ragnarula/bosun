@@ -1175,18 +1175,27 @@ mod tests {
                 json!({"replaced": true, "added": 1, "removed": 1}),
             ),
         );
-        crew.apply(
-            25,
-            "root",
-            &result(
-                "3",
-                "shell",
-                json!({"stdout": "", "files": [
-                    {"path": "gone.rs", "op": "deleted"},
-                    {"path": "made.rs", "op": "created"}
-                ]}),
+        use bosun_common::crew::FileChange;
+        use bosun_common::crew::FileOp;
+        let file = |path: &str, op, lines, by: &str, diff| FileChange {
+            path: path.into(),
+            op,
+            lines,
+            by: by.into(),
+            at_ms: None,
+            diff,
+        };
+        crew.set_files(vec![
+            file("made.rs", FileOp::Created, None, "root", Vec::new()),
+            file("gone.rs", FileOp::Deleted, None, "root", Vec::new()),
+            file(
+                "new.md",
+                FileOp::Created,
+                Some((3, 1)),
+                "child",
+                bosun_common::crew::edit_diff("a", "c"),
             ),
-        );
+        ]);
         let lines = texts(&files_lines(&crew, Some(2), false, 80, 0));
         assert!(lines[0] == "NOW" && lines[1].starts_with("Bu Builder edited new.md"));
         let row = lines

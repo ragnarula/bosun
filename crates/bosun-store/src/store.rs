@@ -9,6 +9,10 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::Context;
+use bosun_common::crew::FileChange;
+use bosun_common::crew::FileOp;
+use bosun_common::crew::MAX_FILES;
+use bosun_common::crew::record_file;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
 use bosun_common::mcp::McpServerSecret;
@@ -330,6 +334,18 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 CREATE TABLE IF NOT EXISTS push_key (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   pkcs8 BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tree_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  root_id TEXT NOT NULL,
+  path TEXT NOT NULL,
+  op TEXT NOT NULL,
+  added INTEGER,
+  removed INTEGER,
+  by_session TEXT NOT NULL,
+  at_ms INTEGER,
+  diff TEXT NOT NULL,
+  UNIQUE(root_id, path)
 );
 CREATE TABLE IF NOT EXISTS mcp_servers (
   name TEXT PRIMARY KEY,
@@ -929,6 +945,67 @@ impl Store {
             let message_id = insert_message(&tx, session_id, &message)?;
             tx.commit().context("failed to commit message")?;
             Ok(message_id)
+        })
+        .await
+    }
+
+    /// Appends a tool result and merges each path it changed into its tree's
+    /// file list, in one transaction. The tree is the session's owner. A path
+    /// written again gets a new row id, so the ids order the list newest
+    /// first, and only the newest `MAX_FILES` paths of a tree are kept.
+    pub async fn append_tool_result(
+        &self,
+        session_id: &str,
+        message: &Message,
+        files: &[FileChange],
+    ) -> Result<i64, StoreError> {
+        let message = message.clone();
+        let files = files.to_vec();
+        self.with_session(session_id, move |conn, session_id| {
+            let tx = transaction(conn)?;
+            if !files.is_empty() {
+                let root_id: String = tx
+                    .query_row(
+                        "SELECT owner_id FROM sessions WHERE id = ?1",
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .context("failed to read the session's tree")?;
+                for file in files {
+                    merge_tree_file(&tx, &root_id, file)?;
+                }
+                tx.execute(
+                    "DELETE FROM tree_files WHERE root_id = ?1 AND id NOT IN
+                     (SELECT id FROM tree_files WHERE root_id = ?1 ORDER BY id DESC LIMIT ?2)",
+                    params![root_id, MAX_FILES as i64],
+                )
+                .context("failed to trim the tree's files")?;
+            }
+            let message_id = insert_message(&tx, session_id, &message)?;
+            tx.commit().context("failed to commit the tool result")?;
+            Ok(message_id)
+        })
+        .await
+    }
+
+    /// The files the tree `root_id` changed, newest first.
+    pub async fn tree_files(&self, root_id: &str) -> Result<Vec<FileChange>, StoreError> {
+        let root_id = root_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT path, op, added, removed, by_session, at_ms, diff
+                     FROM tree_files WHERE root_id = ?1 ORDER BY id DESC",
+                )
+                .context("failed to prepare the tree files query")?;
+            let mut rows = stmt
+                .query([&root_id])
+                .context("failed to query the tree's files")?;
+            let mut files = Vec::new();
+            while let Some(row) = rows.next().context("failed to read a tree file row")? {
+                files.push(tree_file_from_row(row)?);
+            }
+            Ok(files)
         })
         .await
     }
@@ -1937,7 +2014,7 @@ impl Store {
     }
 
     /// Deletes the session and its messages, events, tool calls and model
-    /// calls in one transaction.
+    /// calls in one transaction, and the tree's files when it is a root.
     pub async fn remove_session(&self, id: &str) -> Result<(), StoreError> {
         let id = id.to_string();
         self.with_conn(move |conn| {
@@ -1955,6 +2032,8 @@ impl Store {
                 [&id],
             )
             .context("failed to delete the session's pending asks")?;
+            tx.execute("DELETE FROM tree_files WHERE root_id = ?1", [&id])
+                .context("failed to delete the tree's files")?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [&id])
                 .context("failed to delete session")?;
             tx.commit().context("failed to commit session removal")?;
@@ -2780,6 +2859,62 @@ fn cut_context_tx(
     Ok(marker_id)
 }
 
+/// Writes `file` as the tree's newest row for its path, summed with the row
+/// the path already has.
+fn merge_tree_file(
+    tx: &rusqlite::Transaction,
+    root_id: &str,
+    file: FileChange,
+) -> Result<(), anyhow::Error> {
+    let earlier = tx
+        .query_row(
+            "SELECT path, op, added, removed, by_session, at_ms, diff
+             FROM tree_files WHERE root_id = ?1 AND path = ?2",
+            params![root_id, file.path],
+            |row| Ok(tree_file_from_row(row)),
+        )
+        .optional()
+        .context("failed to read the path's tree file row")?
+        .transpose()?;
+    let file = match earlier {
+        Some(earlier) => record_file(earlier, file),
+        None => file,
+    };
+    let (added, removed) = file.lines.unzip();
+    tx.execute(
+        "INSERT OR REPLACE INTO tree_files (root_id, path, op, added, removed, by_session, at_ms, diff)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            root_id,
+            file.path,
+            serde_json::to_string(&file.op)?,
+            added.map(|n| n as i64),
+            removed.map(|n| n as i64),
+            file.by,
+            file.at_ms.map(|at| at as i64),
+            serde_json::to_string(&file.diff)?,
+        ],
+    )
+    .context("failed to write the tree file row")?;
+    Ok(())
+}
+
+fn tree_file_from_row(row: &rusqlite::Row) -> Result<FileChange, anyhow::Error> {
+    let op: String = row.get("op")?;
+    let added: Option<i64> = row.get("added")?;
+    let removed: Option<i64> = row.get("removed")?;
+    let at_ms: Option<i64> = row.get("at_ms")?;
+    let diff: String = row.get("diff")?;
+    Ok(FileChange {
+        path: row.get("path")?,
+        op: serde_json::from_str::<FileOp>(&op).context("failed to parse the file op")?,
+        lines: added.zip(removed).map(|(a, r)| (a as u64, r as u64)),
+        by: row.get("by_session")?,
+        at_ms: at_ms.map(|at| at as u64),
+        diff: serde_json::from_str(&diff).context("failed to parse the file diff")?,
+    })
+}
+
 /// The session's pending raised ask row, when it has one.
 fn read_pending_ask(
     conn: &rusqlite::Connection,
@@ -3206,7 +3341,8 @@ mod tests {
                 "skill_packages",
                 "skill_references",
                 "skill_repos",
-                "tool_calls"
+                "tool_calls",
+                "tree_files"
             ]
         );
 
@@ -5831,6 +5967,163 @@ mod tests {
 
         let error = store.last_activity_secs("ghost").await.unwrap_err();
         assert!(matches!(error, StoreError::SessionNotFound { id } if id == "ghost"));
+    }
+
+    fn tool_result(name: &str) -> Message {
+        Message {
+            role: Role::User,
+            block: Block::ToolResult {
+                id: "call-1".into(),
+                name: name.into(),
+                is_error: false,
+                content: json!({}),
+            },
+        }
+    }
+
+    fn file(path: &str, op: FileOp, lines: Option<(u64, u64)>, by: &str) -> FileChange {
+        FileChange {
+            path: path.into(),
+            op,
+            lines,
+            by: by.into(),
+            at_ms: Some(1),
+            diff: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn append_tool_result_merges_a_paths_changes_into_its_tree_row() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .create_session(&child_session("child-1", "root-1"))
+            .await
+            .unwrap();
+
+        store
+            .append_tool_result(
+                "child-1",
+                &tool_result("file_write"),
+                &[file("new.md", FileOp::Created, Some((2, 0)), "child-1")],
+            )
+            .await
+            .unwrap();
+        let mut edit = file("new.md", FileOp::Edited, Some((1, 1)), "child-1");
+        edit.diff = bosun_common::crew::edit_diff("a", "c");
+        store
+            .append_tool_result("child-1", &tool_result("edit"), &[edit.clone()])
+            .await
+            .unwrap();
+        store
+            .append_tool_result(
+                "root-1",
+                &tool_result("shell"),
+                &[
+                    file("gone.rs", FileOp::Deleted, None, "root-1"),
+                    file("made.rs", FileOp::Created, None, "root-1"),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let files = store.tree_files("root-1").await.unwrap();
+        assert_eq!(
+            files,
+            vec![
+                file("made.rs", FileOp::Created, None, "root-1"),
+                file("gone.rs", FileOp::Deleted, None, "root-1"),
+                FileChange {
+                    op: FileOp::Created,
+                    lines: Some((3, 1)),
+                    ..edit
+                },
+            ],
+            "newest first, the write and the edit summed"
+        );
+        assert!(store.tree_files("child-1").await.unwrap().is_empty());
+        let messages = store.messages("child-1", false).await.unwrap();
+        assert_eq!(messages.len(), 2, "each result is appended");
+        let events = store.events_after("child-1", 0).await.unwrap();
+        assert_eq!(events.len(), 2, "each result has its message event");
+    }
+
+    #[tokio::test]
+    async fn append_tool_result_keeps_the_newest_paths_of_a_tree() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        let files: Vec<FileChange> = (0..MAX_FILES + 3)
+            .map(|index| file(&format!("f{index}"), FileOp::Edited, None, "root-1"))
+            .collect();
+        store
+            .append_tool_result("root-1", &tool_result("shell"), &files[..3])
+            .await
+            .unwrap();
+        store
+            .append_tool_result("root-1", &tool_result("shell"), &files[3..])
+            .await
+            .unwrap();
+
+        let kept = store.tree_files("root-1").await.unwrap();
+        assert_eq!(kept.len(), MAX_FILES);
+        assert_eq!(kept[0].path, format!("f{}", MAX_FILES + 2));
+        assert_eq!(kept[MAX_FILES - 1].path, "f3", "the oldest paths drop");
+    }
+
+    #[tokio::test]
+    async fn append_tool_result_writes_no_row_when_the_message_fails() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_messages BEFORE INSERT ON messages
+                 BEGIN SELECT RAISE(ABORT, 'no messages'); END;",
+            )
+            .unwrap();
+
+        let result = store
+            .append_tool_result(
+                "root-1",
+                &tool_result("shell"),
+                &[file("a.rs", FileOp::Edited, None, "root-1")],
+            )
+            .await;
+        assert!(matches!(result, Err(StoreError::Internal(_))), "{result:?}");
+        assert!(store.tree_files("root-1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_session_deletes_a_roots_tree_files() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .create_session(&child_session("child-1", "root-1"))
+            .await
+            .unwrap();
+        store
+            .append_tool_result(
+                "child-1",
+                &tool_result("shell"),
+                &[file("a.rs", FileOp::Edited, None, "child-1")],
+            )
+            .await
+            .unwrap();
+
+        store.remove_session("child-1").await.unwrap();
+        assert_eq!(
+            store.tree_files("root-1").await.unwrap().len(),
+            1,
+            "a child's removal keeps the tree's files"
+        );
+        store.remove_session("root-1").await.unwrap();
+        assert!(store.tree_files("root-1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

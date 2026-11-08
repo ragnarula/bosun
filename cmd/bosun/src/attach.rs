@@ -4585,19 +4585,15 @@ mod tests {
     async fn the_files_view_picks_a_file_and_shows_its_diff_until_esc() {
         let client = reqwest::Client::new();
         let mut app = crew_app();
-        let shell = Event::Message {
-            at_ms: None,
-            message: Message {
-                role: Role::User,
-                block: Block::ToolResult {
-                    id: "1".into(),
-                    name: "shell".into(),
-                    is_error: false,
-                    content: json!({"files": [{"path": "a", "op": "edited"}, {"path": "b", "op": "created"}]}),
-                },
-            },
-        };
-        app.state.apply_frame(1, Some("c1"), &shell);
+        let files = bosun_common::crew::tool_file_changes(
+            "c1",
+            None,
+            "shell",
+            &serde_json::Value::Null,
+            false,
+            &json!({"files": [{"path": "a", "op": "edited"}, {"path": "b", "op": "created"}]}),
+        );
+        app.state.crew.set_files(files);
         app.show_view(View::Files);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for _ in 0..3 {
