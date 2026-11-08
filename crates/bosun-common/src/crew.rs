@@ -162,6 +162,13 @@ pub struct MemberStatus {
     pub since_ms: Option<u64>,
 }
 
+/// A member's id and display name, for captions that name a member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberName {
+    pub id: String,
+    pub name: String,
+}
+
 /// The question the root passed to the reader from a member below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionRoute {
@@ -178,11 +185,11 @@ pub fn member_status(
     overview: &SessionOverview,
     question: Option<&QuestionRoute>,
     live_children: usize,
-    names: &[(String, String)],
+    names: &[MemberName],
 ) -> MemberStatus {
     let is_root = session.parent_id.is_none();
-    // A leaf whose parent chain does not reach a member gives a route of one
-    // member, which names nobody between the reader and the leaf.
+    // A route of one member is the root's own question: it has no leaf below
+    // the root.
     let route = question.filter(|route| route.path.len() > 1);
     let on_route = route.is_some_and(|route| route.path.contains(&session.id));
     let state = member_state(session, overview, route, live_children);
@@ -283,7 +290,7 @@ fn file_name(path: &str) -> &str {
 /// What a member is doing, read from its newest loop activity: "editing
 /// winsw.ts", "running npm test", "messaging Builder", "thinking". A child
 /// named by `message_child` is called by its name in `names`, or its short id.
-pub fn activity_caption(phase: &ActivityPhase, names: &[(String, String)]) -> Option<String> {
+pub fn activity_caption(phase: &ActivityPhase, names: &[MemberName]) -> Option<String> {
     match phase {
         ActivityPhase::ToolStarted { name, target } => {
             let verb = tool_verb(name);
@@ -295,8 +302,8 @@ pub fn activity_caption(phase: &ActivityPhase, names: &[(String, String)]) -> Op
                 "edit" | "file_write" | "file_read" => file_name(target).to_string(),
                 "message_child" => names
                     .iter()
-                    .find(|(id, _)| id == target)
-                    .map_or_else(|| short_id(target), |(_, name)| name.clone()),
+                    .find(|member| member.id == *target)
+                    .map_or_else(|| short_id(target), |member| member.name.clone()),
                 _ => target.clone(),
             };
             Some(format!("{verb} {target}"))
@@ -387,7 +394,7 @@ pub fn crew_members(
             .unwrap_or_else(|| FALLBACK_PERSONA.to_string())
     };
     let personas_in_tree: Vec<String> = tree.iter().map(|view| persona_of(&view.session)).collect();
-    let names: Vec<(String, String)> = tree
+    let names: Vec<MemberName> = tree
         .iter()
         .zip(&personas_in_tree)
         .enumerate()
@@ -402,13 +409,16 @@ pub fn crew_members(
                     .count();
                 format!("{} {number}", display_name(persona))
             };
-            (view.session.id.clone(), name)
+            MemberName {
+                id: view.session.id.clone(),
+                name,
+            }
         })
         .collect();
     tree.iter()
         .zip(&personas_in_tree)
         .zip(&names)
-        .map(|((view, persona), (_, name))| {
+        .map(|((view, persona), MemberName { name, .. })| {
             let session = &view.session;
             Member {
                 id: session.id.clone(),
@@ -755,6 +765,9 @@ pub struct Crew {
     /// The tree's session rows, which events keep current between polls.
     #[serde(skip)]
     sessions: Vec<SessionView>,
+    /// The members' names, kept in step with `members` by `set_sessions`.
+    #[serde(skip)]
+    names: Vec<MemberName>,
     #[serde(skip)]
     question: Option<OpenQuestion>,
     #[serde(skip)]
@@ -802,6 +815,13 @@ impl Crew {
         let members = crew_members(&self.root_id, &tree, default_persona, personas);
         self.sessions = tree;
         let changed = members != self.members;
+        self.names = members
+            .iter()
+            .map(|member| MemberName {
+                id: member.id.clone(),
+                name: member.name.clone(),
+            })
+            .collect();
         self.members = members;
         self.refresh_members() || changed
     }
@@ -830,11 +850,6 @@ impl Crew {
     /// true when any member changed.
     fn refresh_members(&mut self) -> bool {
         let route = self.question_route();
-        let names: Vec<(String, String)> = self
-            .members
-            .iter()
-            .map(|member| (member.id.clone(), member.name.clone()))
-            .collect();
         let mut changed = false;
         for member in &mut self.members {
             let Some(view) = self.sessions.iter().find(|v| v.session.id == member.id) else {
@@ -846,7 +861,7 @@ impl Crew {
                 &view.overview,
                 route.as_ref(),
                 live_children(&self.sessions, &member.id),
-                &names,
+                &self.names,
             );
             if status != member.status
                 || session.state != member.session_state
@@ -2137,7 +2152,10 @@ mod tests {
 
     #[test]
     fn captions_name_what_a_tool_works_on() {
-        let names = [("child".to_string(), "Builder".to_string())];
+        let names = [MemberName {
+            id: "child".into(),
+            name: "Builder".into(),
+        }];
         let started = |name: &str, target: Option<&str>| ActivityPhase::ToolStarted {
             name: name.into(),
             target: target.map(str::to_string),
