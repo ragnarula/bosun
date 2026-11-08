@@ -5,26 +5,24 @@
 
 use bosun_common::crew::Crew;
 use bosun_common::crew::DiffLine;
-use bosun_common::crew::EntryKind;
 use bosun_common::crew::FlowKind;
+use bosun_common::crew::ItemBody;
 use bosun_common::crew::Member;
+use bosun_common::crew::MemberState;
 use bosun_common::crew::Order;
 use bosun_common::crew::OrderOutcome;
 use bosun_common::crew::OrderState;
 use bosun_common::crew::Party;
 use bosun_common::crew::StateWord;
 use bosun_common::crew::TodoStatus;
-use bosun_common::crew::activity_caption;
 use bosun_common::crew::clip;
-use bosun_common::crew::crew_word;
 use bosun_common::crew::display_name;
-use bosun_common::crew::fold_text;
 use bosun_common::crew::newest_exchange;
 use bosun_common::crew::order_state;
 use bosun_common::crew::path_to_root;
 use bosun_common::crew::short_id;
 use bosun_common::crew::task_groups;
-use bosun_common::crew::thread_entries;
+use bosun_common::crew::thread_items;
 use bosun_common::session::ChildEventKind;
 use chrono::Local;
 use chrono::TimeZone;
@@ -147,8 +145,8 @@ pub fn tag_span(persona: &str) -> Span<'static> {
 fn state_colour(word: StateWord) -> Color {
     match word {
         StateWord::NeedsYou | StateWord::AsksYou => NEEDS_YOU,
-        StateWord::Working | StateWord::WaitingOn(_) => WORKING,
-        StateWord::Waiting | StateWord::Done | StateWord::Idle => MUTED,
+        StateWord::Working => WORKING,
+        StateWord::Waiting | StateWord::Done | StateWord::Ready => MUTED,
         StateWord::Stopped => STOPPED,
     }
 }
@@ -163,15 +161,6 @@ fn order_colour(state: OrderState) -> Color {
     }
 }
 
-/// The child an order went to, or the persona a spawn starts.
-fn order_party(order: &Order) -> Party {
-    match (&order.child, &order.persona) {
-        (Some(child), _) => Party::Session(child.clone()),
-        (None, Some(persona)) => Party::Persona(persona.clone()),
-        (None, None) => Party::Persona("agent".into()),
-    }
-}
-
 /// One order, report, question, answer or failure in a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowItem<'a> {
@@ -182,37 +171,34 @@ pub struct FlowItem<'a> {
     pub at_ms: Option<u64>,
 }
 
-/// Everything that passed between the parties of the tree, newest first.
+/// Everything that passed between the parties of the tree, newest first: the
+/// orders, reports and answers, and the questions put to the reader.
 pub fn flow(crew: &Crew) -> Vec<FlowItem<'_>> {
-    crew.entries
+    crew.items
         .iter()
         .rev()
-        .filter_map(|entry| {
-            let owner = || Party::Session(entry.thread.clone());
-            let (from, to, kind, text) = match &entry.kind {
-                EntryKind::Order(order) => {
-                    (owner(), order_party(order), FlowKind::Order, &order.text)
-                }
-                EntryKind::ChildEvent {
-                    child, kind, text, ..
-                } => (Party::Session(child.clone()), owner(), (*kind).into(), text),
-                EntryKind::Ask { message, .. } if entry.thread == crew.root_id => {
-                    (owner(), Party::You, FlowKind::Question, message)
-                }
-                EntryKind::Answer { to, text } => (
-                    Party::You,
-                    Party::Session(to.clone()),
-                    FlowKind::Answer,
+        .filter_map(|item| {
+            let (from, to, kind, text) = match &item.body {
+                ItemBody::Order(order) => (&order.from, &order.to, FlowKind::Order, &order.text),
+                ItemBody::Report {
+                    from,
+                    to,
+                    kind,
                     text,
-                ),
+                    ..
+                } => (from, to, (*kind).into(), text),
+                ItemBody::Question {
+                    from, to, message, ..
+                } if *to == Party::You => (from, to, FlowKind::Question, message),
+                ItemBody::Answer { from, to, text } => (from, to, FlowKind::Answer, text),
                 _ => return None,
             };
             Some(FlowItem {
-                from,
-                to,
+                from: from.clone(),
+                to: to.clone(),
                 kind,
                 text: text.as_str(),
-                at_ms: entry.at_ms,
+                at_ms: item.at_ms,
             })
         })
         .collect()
@@ -326,8 +312,8 @@ fn who(crew: &Crew, id: &str) -> (String, String) {
 fn party_name(crew: &Crew, party: &Party) -> String {
     match party {
         Party::You => "You".into(),
-        Party::Session(id) => who(crew, id).1,
-        Party::Persona(persona) => display_name(persona),
+        Party::Member { id } => who(crew, id).1,
+        Party::Persona { name } => display_name(name),
     }
 }
 
@@ -341,14 +327,14 @@ fn party_spans(crew: &Crew, party: &Party, colour: Option<Color>) -> Vec<Span<'s
             "You",
             Style::default().fg(BRASS).add_modifier(Modifier::BOLD),
         )],
-        Party::Session(id) => {
+        Party::Member { id } => {
             let (persona, name) = who(crew, id);
             vec![tag_span(&persona), Span::raw(" "), Span::styled(name, bold)]
         }
-        Party::Persona(persona) => vec![
-            tag_span(persona),
+        Party::Persona { name } => vec![
+            tag_span(name),
             Span::raw(" "),
-            Span::styled(display_name(persona), bold),
+            Span::styled(display_name(name), bold),
         ],
     }
 }
@@ -361,7 +347,12 @@ fn upward(crew: &Crew, id: &str) -> Party {
     }
     crew.member(id)
         .and_then(|member| member.parent_id.clone())
-        .map_or(Party::Persona("parent".into()), Party::Session)
+        .map_or(
+            Party::Persona {
+                name: "parent".into(),
+            },
+            |id| Party::Member { id },
+        )
 }
 
 /// The names from the root down to member `id`: "Lead › Builder".
@@ -473,8 +464,8 @@ fn first_line(text: &str) -> &str {
 fn order_line(crew: &Crew, order: &Order, width: usize) -> TuiLine<'static> {
     let state = order_state(crew, order);
     let mut spans = vec![Span::styled(format!("{CHAT_INDENT}→ "), dim())];
-    spans.extend(party_spans(crew, &order_party(order), None));
-    let state_text = state.text().into_owned();
+    spans.extend(party_spans(crew, &order.to, None));
+    let state_text = state.text().to_string();
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
     let room = width
         .saturating_sub(used + state_text.chars().count() + 4)
@@ -501,13 +492,13 @@ pub fn chat_lines(crew: &Crew, width: usize) -> Vec<TuiLine<'static>> {
 /// The root's thread is the Chat: its received texts are the reader's.
 pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>> {
     let is_root = id == crew.root_id;
-    let me = Party::Session(id.to_string());
+    let me = Party::Member { id: id.to_string() };
     let up = upward(crew, id);
     let mut lines = Vec::new();
-    for entry in thread_entries(crew, id) {
-        let at_ms = entry.at_ms;
-        match &entry.kind {
-            EntryKind::Received(text) => {
+    for item in thread_items(crew, id) {
+        let at_ms = item.at_ms;
+        match &item.body {
+            ItemBody::Received { text } => {
                 lines.push(TuiLine::default());
                 let head = if is_root {
                     head_line(crew, &Party::You, None, at_ms, None)
@@ -517,26 +508,23 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                 lines.push(head);
                 lines.extend(body_lines(text, width, Style::default()));
             }
-            EntryKind::Text(text) => {
+            ItemBody::Text { text } => {
                 lines.push(TuiLine::default());
                 lines.push(head_line(crew, &me, None, at_ms, None));
                 lines.extend(body_lines(text, width, Style::default()));
             }
-            EntryKind::Fold(items) => {
-                let text = clip(
-                    &fold_text(items),
-                    width.saturating_sub(CHAT_INDENT.len()).max(1),
-                );
+            ItemBody::Tools { text, .. } => {
+                let text = clip(text, width.saturating_sub(CHAT_INDENT.len()).max(1));
                 lines.push(TuiLine::from(vec![
                     Span::raw(CHAT_INDENT),
                     Span::styled(text, dim()),
                 ]));
             }
-            EntryKind::Edit {
+            ItemBody::Diff {
                 path,
                 added,
                 removed,
-                diff,
+                lines: diff,
             } => {
                 let mut spans = vec![
                     Span::raw(CHAT_INDENT),
@@ -546,31 +534,28 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                 lines.push(TuiLine::from(spans));
                 lines.extend(diff_lines(diff, width));
             }
-            EntryKind::Order(order) => lines.push(order_line(crew, order, width)),
-            EntryKind::ChildEvent {
-                child, kind, text, ..
+            ItemBody::Order(order) => lines.push(order_line(crew, order, width)),
+            ItemBody::Report {
+                from,
+                to,
+                kind,
+                text,
+                ..
             } => {
-                // In this thread a child reports to the session; in the
-                // child's own thread the session is the child.
-                let (from, to) = if entry.thread == id {
-                    (Party::Session(child.clone()), me.clone())
-                } else {
-                    (me.clone(), Party::Session(entry.thread.clone()))
-                };
                 let style = if *kind == ChildEventKind::Failure {
                     Style::default().fg(STOPPED)
                 } else {
                     dim()
                 };
-                let (persona, name) = match &from {
-                    Party::Session(from) => who(crew, from),
-                    _ => ("agent".into(), party_name(crew, &from)),
+                let (persona, name) = match from {
+                    Party::Member { id: from } => who(crew, from),
+                    _ => ("agent".into(), party_name(crew, from)),
                 };
                 let verb = match kind {
                     ChildEventKind::Report => {
-                        format!(" {name} reported to {}: ", party_name(crew, &to))
+                        format!(" {name} reported to {}: ", party_name(crew, to))
                     }
-                    ChildEventKind::Ask => format!(" {name} asked {}: ", party_name(crew, &to)),
+                    ChildEventKind::Ask => format!(" {name} asked {}: ", party_name(crew, to)),
                     ChildEventKind::Failure => format!(" {name} failed: "),
                 };
                 lines.extend(short_lines(
@@ -580,7 +565,7 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                     style,
                 ));
             }
-            EntryKind::Ask {
+            ItemBody::Question {
                 message,
                 options,
                 origin,
@@ -631,14 +616,14 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                     lines.extend(body_lines(answer, width, Style::default()));
                 }
             }
-            EntryKind::Answer { .. } => {}
-            EntryKind::Rejected => {
+            ItemBody::Answer { .. } => {}
+            ItemBody::Rejected => {
                 lines.push(TuiLine::from(Span::styled(
                     "  ~ you rejected the question",
                     dim(),
                 )));
             }
-            EntryKind::Cleared(reason) => {
+            ItemBody::Cleared { reason } => {
                 lines.push(TuiLine::from(Span::styled(
                     clip(&format!("── context cleared: {reason}"), width.max(1)),
                     dim(),
@@ -686,7 +671,7 @@ pub fn crew_lines(crew: &Crew, picked: &str, width: usize) -> Vec<TuiLine<'stati
         };
         spans.push(tag_span(&member.persona));
         spans.push(Span::styled(format!(" {} ", member.name), name_style));
-        spans.extend(word_spans(crew, member, true));
+        spans.extend(word_spans(member, true));
         lines.push(clip_spans(spans, width));
         if let Some((kind, text)) = newest_exchange(crew, &node.id) {
             lines.push(clip_spans(
@@ -731,28 +716,22 @@ pub fn crew_lines(crew: &Crew, picked: &str, width: usize) -> Vec<TuiLine<'stati
 
 /// A member's tag, state word and caption, as the crew line and the Tasks
 /// view show them.
-fn member_spans(crew: &Crew, member: &Member, caption: bool) -> Vec<Span<'static>> {
+fn member_spans(member: &Member, caption: bool) -> Vec<Span<'static>> {
     let mut spans = vec![tag_span(&member.persona), Span::raw(" ")];
-    spans.extend(word_spans(crew, member, caption));
+    spans.extend(word_spans(member, caption));
     spans
 }
 
-/// A member's state word in the tree, then what it is doing while it works
-/// when `caption` is set.
-fn word_spans(crew: &Crew, member: &Member, caption: bool) -> Vec<Span<'static>> {
-    let word = crew_word(crew, member);
+/// A member's state word, then what it is doing while it works when
+/// `caption` is set.
+fn word_spans(member: &Member, caption: bool) -> Vec<Span<'static>> {
+    let status = &member.status;
     let mut spans = vec![Span::styled(
-        word.text().into_owned(),
-        Style::default().fg(state_colour(word)),
+        status.word.text(),
+        Style::default().fg(state_colour(status.word)),
     )];
-    if caption
-        && word == StateWord::Working
-        && let Some(text) = crew
-            .activity
-            .get(&member.id)
-            .and_then(|phase| activity_caption(phase, &crew.members))
-    {
-        spans.push(Span::styled(format!(" {text}"), dim()));
+    if caption && status.state == MemberState::Working && status.caption != status.word.text() {
+        spans.push(Span::styled(format!(" {}", status.caption), dim()));
     }
     spans
 }
@@ -765,7 +744,7 @@ pub fn crew_line(crew: &Crew, width: usize) -> TuiLine<'static> {
         if index > 0 {
             spans.push(Span::styled("  ", dim()));
         }
-        spans.extend(member_spans(crew, member, true));
+        spans.extend(member_spans(member, true));
     }
     clip_spans(spans, width)
 }
@@ -794,18 +773,18 @@ pub fn clip_spans(spans: Vec<Span<'static>>, width: usize) -> TuiLine<'static> {
 /// each row `kind  content  <owner tag> state`.
 pub fn tasks_lines(crew: &Crew, width: usize) -> Vec<TuiLine<'static>> {
     let mut lines = Vec::new();
-    if crew.todos.is_empty() {
+    if crew.tasks.is_empty() {
         lines.push(TuiLine::from(Span::styled("no tasks yet", dim())));
         return lines;
     }
-    let total = crew.todos.len();
+    let total = crew.tasks.len();
     let done = crew
-        .todos
+        .tasks
         .iter()
         .filter(|item| item.status == TodoStatus::Done)
         .count();
     let in_progress = crew
-        .todos
+        .tasks
         .iter()
         .filter(|item| item.status == TodoStatus::InProgress)
         .count();
@@ -817,7 +796,7 @@ pub fn tasks_lines(crew: &Crew, width: usize) -> Vec<TuiLine<'static>> {
     );
     bar.push(Span::styled(format!("  {done} of {total} done"), dim()));
     lines.push(TuiLine::from(bar));
-    for (heading, items) in task_groups(&crew.todos) {
+    for (heading, items) in task_groups(&crew.tasks) {
         lines.push(TuiLine::default());
         lines.push(TuiLine::from(Span::styled(
             heading,
@@ -829,7 +808,7 @@ pub fn tasks_lines(crew: &Crew, width: usize) -> Vec<TuiLine<'static>> {
                 .owner
                 .as_deref()
                 .and_then(|owner| crew.member(owner))
-                .map(|member| member_spans(crew, member, false))
+                .map(|member| member_spans(member, false))
                 .unwrap_or_default();
             let owner_width: usize = owner.iter().map(|span| span.content.chars().count()).sum();
             let content_room = width.saturating_sub(2 + 9 + owner_width + 2).max(8);
@@ -884,7 +863,7 @@ pub fn files_lines(
         }
         return lines;
     }
-    if let Some(now) = &crew.now_edit {
+    if let Some(now) = &crew.now {
         let (persona, name) = who(crew, &now.by);
         let verb = if now.finished { "edited" } else { "is editing" };
         lines.push(TuiLine::from(Span::styled("NOW", heading)));
@@ -951,17 +930,11 @@ pub fn files_lines(
 
 #[cfg(test)]
 mod tests {
-    use bosun_common::crew::crew_members;
+    use bosun_common::crew::fixtures::*;
     use bosun_common::session::ActivityPhase;
-    use bosun_common::session::Block;
     use bosun_common::session::Event;
-    use bosun_common::session::Message;
     use bosun_common::session::Role;
-    use bosun_common::session::Session;
-    use bosun_common::session::SessionOverview;
     use bosun_common::session::SessionState;
-    use bosun_common::session::SessionView;
-    use serde_json::Value;
     use serde_json::json;
 
     use super::*;
@@ -972,120 +945,6 @@ mod tests {
 
     fn texts(lines: &[TuiLine]) -> Vec<String> {
         lines.iter().map(line_text).collect()
-    }
-
-    fn view(id: &str, owner: &str, parent: Option<&str>, persona: &str) -> SessionView {
-        SessionView {
-            session: Session {
-                id: id.into(),
-                node: "n1".into(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/work".into(),
-                model: "m".into(),
-                persona: Some(persona.into()),
-                parent_id: parent.map(str::to_string),
-                owner_id: owner.into(),
-                permission: bosun_common::session::Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::Running,
-                interrupt_cause: None,
-                created_at_secs: 0,
-                prompt: None,
-                summary: None,
-            },
-            overview: SessionOverview::default(),
-        }
-    }
-
-    fn message(role: Role, block: Block) -> Event {
-        Event::Message {
-            at_ms: None,
-            message: Message { role, block },
-        }
-    }
-
-    fn call(id: &str, name: &str, args: Value) -> Event {
-        message(
-            Role::Assistant,
-            Block::ToolCall {
-                id: id.into(),
-                name: name.into(),
-                args,
-                continues_completion: false,
-            },
-        )
-    }
-
-    fn result(id: &str, name: &str, content: Value) -> Event {
-        message(
-            Role::User,
-            Block::ToolResult {
-                id: id.into(),
-                name: name.into(),
-                is_error: false,
-                content,
-            },
-        )
-    }
-
-    fn text(role: Role, text: &str) -> Event {
-        message(role, Block::Text { text: text.into() })
-    }
-
-    /// A crew of a lead `root` and one builder `child`.
-    fn crew() -> Crew {
-        let mut crew = Crew::new("root");
-        crew.set_members(crew_members(
-            "root",
-            &[
-                view("root", "root", None, "lead"),
-                view("child", "root", Some("root"), "builder"),
-            ],
-            None,
-        ));
-        crew
-    }
-
-    fn child_event(child: &str, kind: ChildEventKind, text: &str, origin: Option<&str>) -> Event {
-        message(
-            Role::Assistant,
-            Block::ChildEvent {
-                child_id: child.into(),
-                kind,
-                text: text.into(),
-                origin: origin.map(str::to_string),
-            },
-        )
-    }
-
-    fn ask(text: &str, child_id: Option<&str>, answer: Option<&str>) -> Event {
-        message(
-            Role::Assistant,
-            Block::Ask {
-                message: text.into(),
-                options: vec!["yes".into(), "no".into()],
-                child_id: child_id.map(str::to_string),
-                answer: answer.map(str::to_string),
-            },
-        )
-    }
-
-    /// A crew three deep: lead `root`, builder `mid` under it, researcher
-    /// `leaf` under `mid`.
-    fn deep_crew() -> Crew {
-        let mut mid = view("mid", "root", Some("root"), "builder");
-        mid.session.created_at_secs = 1;
-        let mut leaf = view("leaf", "root", Some("mid"), "researcher");
-        leaf.session.created_at_secs = 2;
-        let mut crew = Crew::new("root");
-        crew.set_members(crew_members(
-            "root",
-            &[view("root", "root", None, "lead"), mid, leaf],
-            None,
-        ));
-        crew
     }
 
     #[test]
@@ -1133,11 +992,11 @@ mod tests {
     #[test]
     fn the_chat_draws_the_roots_thread_only() {
         let mut crew = crew();
-        crew.apply("root", &text(Role::User, "please start"));
-        crew.apply("child", &text(Role::User, "build the parser"));
-        crew.apply("child", &text(Role::Assistant, "builder says"));
-        crew.apply("child", &call("1", "file_read", json!({"path": "a"})));
-        crew.apply("root", &text(Role::Assistant, "lead says"));
+        crew.apply(1, "root", &text(Role::User, "please start"));
+        crew.apply(2, "child", &text(Role::User, "build the parser"));
+        crew.apply(3, "child", &text(Role::Assistant, "builder says"));
+        crew.apply(4, "child", &call("1", "file_read", json!({"path": "a"})));
+        crew.apply(5, "root", &text(Role::Assistant, "lead says"));
         let chat = texts(&chat_lines(&crew, 60)).join("\n");
         assert!(chat.contains("lead says"), "{chat}");
         assert!(
@@ -1149,24 +1008,26 @@ mod tests {
     #[test]
     fn a_surfaced_question_draws_its_path_and_the_answer_to_the_leaf() {
         let mut crew = deep_crew();
-        crew.apply("leaf", &ask("which db?", None, None));
+        crew.apply(6, "leaf", &ask("which db?", None, None));
         crew.apply(
+            7,
             "mid",
             &child_event("leaf", ChildEventKind::Ask, "which db?", Some("leaf")),
         );
-        crew.apply("mid", &ask("which db?", Some("leaf"), None));
+        crew.apply(8, "mid", &ask("which db?", Some("leaf"), None));
         crew.apply(
+            9,
             "root",
             &child_event("mid", ChildEventKind::Ask, "which db?", Some("leaf")),
         );
-        crew.apply("root", &ask("which db?", Some("mid"), None));
+        crew.apply(10, "root", &ask("which db?", Some("mid"), None));
         let chat = texts(&chat_lines(&crew, 80)).join("\n");
         assert!(chat.contains("Researcher › Builder › Lead › You"), "{chat}");
 
-        crew.apply("leaf", &text(Role::User, "postgres"));
-        crew.apply("root", &ask("which db?", Some("mid"), Some("postgres")));
+        crew.apply(11, "leaf", &text(Role::User, "postgres"));
+        crew.apply(12, "root", &ask("which db?", Some("mid"), Some("postgres")));
         assert_eq!(flow(&crew)[0].kind, FlowKind::Answer);
-        assert_eq!(flow(&crew)[0].to, Party::Session("leaf".into()));
+        assert_eq!(flow(&crew)[0].to, Party::Member { id: "leaf".into() });
     }
 
     #[test]
@@ -1180,8 +1041,7 @@ mod tests {
         let mut orphan = view("o", "root", Some("gone"), "architect");
         orphan.session.created_at_secs = 4;
         let mut crew = Crew::new("root");
-        crew.set_members(crew_members(
-            "root",
+        crew.set_sessions(
             &[
                 orphan,
                 grandchild,
@@ -1190,7 +1050,8 @@ mod tests {
                 view("root", "root", None, "lead"),
             ],
             None,
-        ));
+            &[],
+        );
         let nodes: Vec<(&str, usize)> = tree_order(&crew)
             .iter()
             .map(|node| (crew.member(&node.id).unwrap().id.as_str(), node.depth))
@@ -1216,6 +1077,7 @@ mod tests {
     fn the_flow_lists_what_passed_between_parties_newest_first() {
         let mut crew = crew();
         crew.apply(
+            13,
             "root",
             &call(
                 "1",
@@ -1223,20 +1085,25 @@ mod tests {
                 json!({"persona": "builder", "instructions": "build"}),
             ),
         );
-        crew.apply("root", &result("1", "spawn", json!({"child_id": "child"})));
-        crew.apply("child", &text(Role::Assistant, "working on it"));
         crew.apply(
+            14,
+            "root",
+            &result("1", "spawn", json!({"child_id": "child"})),
+        );
+        crew.apply(15, "child", &text(Role::Assistant, "working on it"));
+        crew.apply(
+            16,
             "root",
             &child_event("child", ChildEventKind::Report, "built", None),
         );
-        crew.apply("root", &ask("ship it?", None, None));
-        crew.apply("root", &text(Role::User, "yes"));
+        crew.apply(17, "root", &ask("ship it?", None, None));
+        crew.apply(18, "root", &text(Role::User, "yes"));
         let items: Vec<(FlowKind, Party, Party)> = flow(&crew)
             .into_iter()
             .map(|item| (item.kind, item.from, item.to))
             .collect();
-        let root = || Party::Session("root".into());
-        let child = || Party::Session("child".into());
+        let root = || Party::Member { id: "root".into() };
+        let child = || Party::Member { id: "child".into() };
         assert_eq!(
             items,
             vec![
@@ -1251,8 +1118,7 @@ mod tests {
     #[test]
     fn a_childs_edit_stays_out_of_the_chat() {
         let mut crew = crew();
-        crew.apply(
-            "child",
+        crew.apply(19, "child",
             &call(
                 "1",
                 "edit",
@@ -1260,6 +1126,7 @@ mod tests {
             ),
         );
         crew.apply(
+            20,
             "child",
             &result(
                 "1",
@@ -1277,6 +1144,7 @@ mod tests {
     fn the_files_view_leads_with_the_newest_edit() {
         let mut crew = crew();
         crew.apply(
+            21,
             "child",
             &call(
                 "1",
@@ -1285,6 +1153,7 @@ mod tests {
             ),
         );
         crew.apply(
+            22,
             "child",
             &result(
                 "1",
@@ -1293,6 +1162,7 @@ mod tests {
             ),
         );
         crew.apply(
+            23,
             "child",
             &call(
                 "2",
@@ -1301,6 +1171,7 @@ mod tests {
             ),
         );
         crew.apply(
+            24,
             "child",
             &result(
                 "2",
@@ -1309,6 +1180,7 @@ mod tests {
             ),
         );
         crew.apply(
+            25,
             "root",
             &result(
                 "3",
@@ -1336,8 +1208,7 @@ mod tests {
     #[test]
     fn the_tasks_view_shows_the_owners_tag_and_state() {
         let mut crew = crew();
-        crew.apply(
-            "root",
+        crew.apply(26, "root",
             &Event::Todos {
                 at_ms: None,
                 items: vec![
@@ -1380,8 +1251,16 @@ mod tests {
     #[test]
     fn the_crew_line_shows_each_member_with_its_state_and_caption() {
         let mut crew = crew();
-        crew.members[0].state = SessionState::WaitingForInput;
         crew.apply(
+            27,
+            "root",
+            &Event::State {
+                at_ms: None,
+                state: SessionState::WaitingForInput,
+            },
+        );
+        crew.apply(
+            28,
             "child",
             &Event::Activity {
                 at_ms: 1,
@@ -1393,9 +1272,9 @@ mod tests {
         );
         assert_eq!(
             line_text(&crew_line(&crew, 80)),
-            "Ld waiting on 1  Bu working editing winsw.ts"
+            "Ld waiting  Bu working editing winsw.ts"
         );
-        assert_eq!(line_text(&crew_line(&crew, 24)), "Ld waiting on 1  Bu wor…");
+        assert_eq!(line_text(&crew_line(&crew, 20)), "Ld waiting  Bu work…");
     }
 
     #[test]

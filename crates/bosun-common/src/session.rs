@@ -33,7 +33,7 @@ pub enum InterruptCause {
     Crash,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub node: String,
@@ -117,7 +117,7 @@ pub struct TaskCounts {
 }
 
 /// A session as the session list serves it: the row, then its overview.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionView {
     #[serde(flatten)]
     pub session: Session,

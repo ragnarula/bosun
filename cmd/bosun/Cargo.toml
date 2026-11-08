@@ -34,6 +34,7 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bosun-common = { workspace = true, features = ["test-support"] }
 lzma-rs.workspace = true
 rcgen.workspace = true
 sha2.workspace = true

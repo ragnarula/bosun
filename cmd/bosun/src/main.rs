@@ -29,7 +29,6 @@ use bosun_common::crew::Member;
 use bosun_common::crew::activity_caption;
 use bosun_common::crew::crew_members;
 use bosun_common::crew::short_id;
-use bosun_common::crew::state_word;
 #[cfg(windows)]
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Session;
@@ -1031,7 +1030,7 @@ fn list_trees(sessions: &[SessionView]) -> Vec<ListedTree<'_>> {
                 || !ids.contains(view.session.owner_id.as_str())
         })
         .map(|root| {
-            let crew = crew_members(&root.session.id, sessions, None);
+            let crew = crew_members(&root.session.id, sessions, None, &[]);
             let members: Vec<&SessionView> = crew
                 .iter()
                 .filter_map(|member| sessions.iter().find(|view| view.session.id == member.id))
@@ -1102,8 +1101,7 @@ fn now_spans(tree: &ListedTree) -> Vec<Span<'static>> {
             let (name, caption) = match newest {
                 Some((activity, member)) => (
                     member.name.clone(),
-                    activity_caption(&activity.phase, &tree.crew)
-                        .unwrap_or_else(|| "working".into()),
+                    activity_caption(&activity.phase).unwrap_or_else(|| "working".into()),
                 ),
                 None => match running().next() {
                     Some((_, member)) => (member.name.clone(), "working".into()),
@@ -1116,9 +1114,8 @@ fn now_spans(tree: &ListedTree) -> Vec<Span<'static>> {
             ]
         }
         ListGroup::Idle => {
-            let word = state_word(&tree.crew[0]);
             vec![Span::styled(
-                word.text().into_owned(),
+                tree.crew[0].status.word.text(),
                 Style::default().fg(crew::MUTED),
             )]
         }
@@ -1697,7 +1694,7 @@ mod tests {
         assert_eq!(
             shape,
             vec![
-                ("root-a", vec!["Coder", "Reviewer", "Reviewer 2"]),
+                ("root-a", vec!["Coder", "Reviewer 1", "Reviewer 2"]),
                 ("root-b", vec!["Coder"]),
             ],
             "the working tree comes first; children fold into their root"
@@ -1727,7 +1724,7 @@ mod tests {
             rows[2]
         );
         assert!(
-            rows.iter().any(|row| row.starts_with("   idle")),
+            rows.iter().any(|row| row.starts_with("   ready")),
             "{rows:?}"
         );
     }

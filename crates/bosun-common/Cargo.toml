@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The crew's test fixtures, for the tests of the crates that draw a crew.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true

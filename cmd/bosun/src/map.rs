@@ -143,7 +143,7 @@ fn pr_label(pr: &PullRequest) -> (String, Color) {
 fn lane_crew(lane: &Lane, sessions: &[SessionView]) -> Vec<Member> {
     lane.sessions
         .iter()
-        .flat_map(|root| crew_members(root, sessions, None))
+        .flat_map(|root| crew_members(root, sessions, None, &[]))
         .collect()
 }
 
@@ -263,7 +263,7 @@ fn feed_who(entry: &FeedEntry, sessions: &[SessionView]) -> String {
             .find(|view| view.session.id == *id)
             .map(|view| view.session.owner_id.clone());
         let name = root.and_then(|root| {
-            crew_members(&root, sessions, None)
+            crew_members(&root, sessions, None, &[])
                 .into_iter()
                 .find(|member| member.id == *id)
                 .map(|member| member.name)

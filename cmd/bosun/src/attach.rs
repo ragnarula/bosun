@@ -16,8 +16,8 @@ use bosun_agent::sse::SseError;
 use bosun_agent::sse::SseEvent;
 use bosun_agent::sse::sse_stream;
 use bosun_common::crew::Crew;
+use bosun_common::crew::PersonaLook;
 use bosun_common::crew::USER_REJECTED_TEXT;
-use bosun_common::crew::crew_members;
 use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
@@ -205,7 +205,7 @@ pub struct LiveAsk {
 
 /// The client's view of a session: the durable transcript, the input line,
 /// and the stream cursor for reconnects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub lines: Vec<Line>,
     pub input: String,
@@ -317,7 +317,7 @@ impl ClientState {
             return false;
         }
         let session_id = session_id.unwrap_or(&self.own_id).to_string();
-        self.crew.apply(&session_id, event);
+        self.crew.apply(seq, &session_id, event);
         if session_id == self.own_id {
             return self.apply_event(seq, event);
         }
@@ -2419,7 +2419,19 @@ fn apply_session_list(app: &mut App, sessions: &[SessionView]) -> bool {
         .iter()
         .find(|persona| persona.default)
         .map(|persona| persona.name.as_str());
-    let members = crew_members(&app.state.crew.root_id, sessions, default_persona);
+    let looks: Vec<PersonaLook> = app
+        .personas
+        .iter()
+        .map(|persona| PersonaLook {
+            name: persona.name.clone(),
+            avatar_seed: persona.avatar_seed.clone(),
+            picture_at_secs: persona.picture_at_secs,
+        })
+        .collect();
+    let members_changed = app
+        .state
+        .crew
+        .set_sessions(sessions, default_persona, &looks);
     let live_children = sessions
         .iter()
         .filter(|view| {
@@ -2427,8 +2439,7 @@ fn apply_session_list(app: &mut App, sessions: &[SessionView]) -> bool {
                 && view.session.state != SessionState::Stopped
         })
         .count();
-    let changed = members != app.state.crew.members || live_children != app.live_children;
-    app.state.crew.set_members(members);
+    let changed = members_changed || live_children != app.live_children;
     app.live_children = live_children;
     changed
 }
@@ -4424,7 +4435,7 @@ mod tests {
                 .apply_frame(2, Some("c1"), &text(Role::Assistant, "again")),
             "a replayed seq is skipped whichever session wrote it"
         );
-        assert_eq!(app.state.crew.entries.len(), 2);
+        assert_eq!(app.state.crew.items.len(), 2);
         assert_eq!(
             app.state.lines,
             vec![Line {
@@ -4460,7 +4471,7 @@ mod tests {
             },
         );
         assert_eq!(
-            app.state.crew.members[1].state,
+            app.state.crew.members[1].session_state,
             SessionState::WaitingForInput
         );
         assert!(
@@ -4661,7 +4672,7 @@ mod tests {
             "Tasks moves out of the main pane"
         );
         assert!(
-            rows[1].starts_with("Ld waiting on 1  Bu working"),
+            rows[1].starts_with("Ld waiting  Bu working"),
             "the crew line: {}",
             rows[1]
         );
