@@ -62,9 +62,10 @@ Each member is:
 
 - `status.state` is one of `needs_you`, `working`, `waiting` or `idle`, which picks the ring and the colour, or `stopped` for a crash.
 - `status.word` is the state pill's text: "needs you", "asks you", "working", "waiting", "stopped", "done" or "ready".
-- `status.caption` is the line under the name: what the member does now, from [the rules](#the-rules). For a working member it is the caption of its newest activity, for example "editing main.rs", "thinking" or "tidying its notes".
+- `status.caption` is the line under the name: what the member does now, from [the rules](#the-rules). For a working member it is the caption of its newest activity, for example "editing main.rs", "thinking" or "tidying its notes". A `message_child` caption names the child by its member name, for example "messaging Builder 1", and by its short id when the crew does not list it.
+- A child that waits for its parent's answer has the caption "waiting for its parent's answer".
 - `status.since_ms` is the `at_ms` of the member's newest activity, for an elapsed counter. It is `null` when the member has none.
-- One pure function, `bosun_common::crew::member_status(session, overview, question_leaf, live_children)`, computes `status`. The crew, the Home cards and `GET /api/v1/sessions` all call it, so a member's status has one derivation.
+- One pure function, `bosun_common::crew::member_status(session, overview, question, live_children, names)`, computes `status`. `question` is the route of the question the root passed to the reader, `{path, leaf_name}`: `path` lists the members from the leaf to the root. The members between the leaf and the root need the path, and the root's caption needs the leaf's name. `names` holds each member's id and name, for captions that name a member. The crew, the Home cards and `GET /api/v1/sessions` all call it, so a member's status has one derivation.
 - Raw activity phases are not part of the crew. A client that draws only Chat, Crew, Tasks and Files never reads them.
 
 ### Thread items
@@ -90,7 +91,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 - `at_ms` is the creating event's stamp. For a `tools` item it is the stamp of its first call.
 - `author` of a `report` is the child that wrote it. The parent's thread holds it.
 - `threads` holds the rule `in_thread` applies today: a child's report is in its parent's thread and also in the child's own. A member's screen draws the items whose `threads` holds its id.
-- Items of type `order`, `report`, `question` and `answer` also carry `from` and `to`. Each is `{kind: "you"}` for the reader, `{kind: "member", id}` for a member, or `{kind: "persona", name}` for a child that a `spawn` call names before its session exists. Flow is those items, newest first. A client filters by type and does not resolve parties.
+- Items of type `order`, `report` and `answer` also carry `from` and `to`. So do a `question` put to the reader, from its origin leaf, and a `received` item that holds the reader's message to the root, from the reader to the root. A child's question to its parent carries neither: the parent's `report` of kind `ask` is its Flow row. Each party is `{kind: "you"}` for the reader, `{kind: "member", id}` for a member, or `{kind: "persona", name}` for a child that a `spawn` call names before its session exists. Flow is exactly the items that carry `from` and `to`, newest first. A client does not resolve parties.
 - An order row's live word is the child member's `status.word`, and "starting" while the order has no `child`. Once a report from the child follows the order, the row shows `outcome`: `done`, `asked` or `failed`.
 
 ### Files
@@ -252,7 +253,7 @@ As a developer, I want the crew rules in one crate that the control plane and th
 As a UI implementor, I want each thread item typed, each member's status ready to show, and the facts the crew needs stored when they happen, so I draw what I receive without knowing tool names, loop phases or the tree's rules.
 
 - The reducer takes the pane's rules wherever [the rules](#the-rules) says they differ: the state words, the verbs, the captions, the names of two members of one persona, and the child's avatar seed.
-- `member_status(session, overview, question_leaf, live_children)` returns `{state, word, caption, since_ms}` as [Members](#members) describes. `Member` gains `avatar`, `node`, `dir`, `model`, `permission`, `summary`, `cost`, `created_at_secs`, `session_state`, `interrupt_cause` and `status`.
+- `member_status(session, overview, question, live_children, names)` returns `{state, word, caption, since_ms}` as [Members](#members) describes. `Member` gains `avatar`, `node`, `dir`, `model`, `permission`, `summary`, `cost`, `created_at_secs`, `session_state`, `interrupt_cause` and `status`.
 - `Entry` becomes `Item` with the fields and the ten types in [Thread items](#thread-items). `Crew::apply(seq, session_id, event)` returns what it changed: the item added or changed, and whether `now`, `tasks`, `question` or any member's status changed.
 - `Block::Ask` gains `origin`. The loop writes it on every `Ask` block it stores: the asking session for its own question, and the pending-ask binding's `origin_leaf` for one it passes on. `record_ask_answer` keeps it. The reducer reads the question's leaf from the block.
 - The store gains the `tree_files` table and `Store::append_tool_result(session_id, message, files)`, which merges the paths with `record_file` and trims to `MAX_FILES` in one transaction. The loop calls it for every `edit`, `file_write` and `shell` result. `Store::tree_files(root_id)` reads the rows, newest first, and `remove_session` deletes them with the root. The reducer no longer builds the file list.

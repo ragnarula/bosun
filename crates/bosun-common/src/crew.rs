@@ -89,7 +89,7 @@ fn avatar(session: &Session, persona: &str, personas: &[PersonaLook]) -> Avatar 
     Avatar { seed, picture_url }
 }
 
-/// JavaScript's `encodeURIComponent`, which the pane used for this URL.
+/// Percent-encodes `text` as JavaScript's `encodeURIComponent` does.
 fn encode_uri_component(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -171,16 +171,18 @@ pub struct QuestionRoute {
 }
 
 /// A member's status from its session row and overview, the route of the
-/// question the root passed to the reader, and its direct children that are
-/// not stopped.
+/// question the root passed to the reader, its direct children that are not
+/// stopped, and each member's id and name, which a caption names a member by.
 pub fn member_status(
     session: &Session,
     overview: &SessionOverview,
     question: Option<&QuestionRoute>,
     live_children: usize,
+    names: &[(String, String)],
 ) -> MemberStatus {
     let is_root = session.parent_id.is_none();
-    // A route of one member is the root's own question.
+    // A leaf whose parent chain does not reach a member gives a route of one
+    // member, which names nobody between the reader and the leaf.
     let route = question.filter(|route| route.path.len() > 1);
     let on_route = route.is_some_and(|route| route.path.contains(&session.id));
     let state = member_state(session, overview, route, live_children);
@@ -206,7 +208,7 @@ pub fn member_status(
         (MemberState::Working, _) => overview
             .activity
             .as_ref()
-            .and_then(|activity| activity_caption(&activity.phase))
+            .and_then(|activity| activity_caption(&activity.phase, names))
             .unwrap_or_else(|| "working".into()),
         _ => word.text().into(),
     };
@@ -279,8 +281,9 @@ fn file_name(path: &str) -> &str {
 }
 
 /// What a member is doing, read from its newest loop activity: "editing
-/// winsw.ts", "running npm test", "thinking".
-pub fn activity_caption(phase: &ActivityPhase) -> Option<String> {
+/// winsw.ts", "running npm test", "messaging Builder", "thinking". A child
+/// named by `message_child` is called by its name in `names`, or its short id.
+pub fn activity_caption(phase: &ActivityPhase, names: &[(String, String)]) -> Option<String> {
     match phase {
         ActivityPhase::ToolStarted { name, target } => {
             let verb = tool_verb(name);
@@ -289,8 +292,12 @@ pub fn activity_caption(phase: &ActivityPhase) -> Option<String> {
                 _ => return Some(verb.into_owned()),
             };
             let target = match name.as_str() {
-                "edit" | "file_write" | "file_read" => file_name(target),
-                _ => target,
+                "edit" | "file_write" | "file_read" => file_name(target).to_string(),
+                "message_child" => names
+                    .iter()
+                    .find(|(id, _)| id == target)
+                    .map_or_else(|| short_id(target), |(_, name)| name.clone()),
+                _ => target.clone(),
             };
             Some(format!("{verb} {target}"))
         }
@@ -380,11 +387,11 @@ pub fn crew_members(
             .unwrap_or_else(|| FALLBACK_PERSONA.to_string())
     };
     let personas_in_tree: Vec<String> = tree.iter().map(|view| persona_of(&view.session)).collect();
-    tree.iter()
+    let names: Vec<(String, String)> = tree
+        .iter()
         .zip(&personas_in_tree)
         .enumerate()
         .map(|(index, (view, persona))| {
-            let session = &view.session;
             let same = personas_in_tree.iter().filter(|p| *p == persona).count();
             let name = if same < 2 {
                 display_name(persona)
@@ -395,11 +402,19 @@ pub fn crew_members(
                     .count();
                 format!("{} {number}", display_name(persona))
             };
+            (view.session.id.clone(), name)
+        })
+        .collect();
+    tree.iter()
+        .zip(&personas_in_tree)
+        .zip(&names)
+        .map(|((view, persona), (_, name))| {
+            let session = &view.session;
             Member {
                 id: session.id.clone(),
                 parent_id: session.parent_id.clone(),
                 persona: persona.clone(),
-                name,
+                name: name.clone(),
                 avatar: avatar(session, persona, personas),
                 node: session.node.clone(),
                 dir: session.dir.clone(),
@@ -415,6 +430,7 @@ pub fn crew_members(
                     &view.overview,
                     None,
                     live_children(sessions, &session.id),
+                    &names,
                 ),
             }
         })
@@ -441,9 +457,21 @@ impl Party {
     }
 }
 
-/// One kind of tool call a folded line counts.
+/// Who an item passes between. The Flow view lists the items that have one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+pub struct Flow {
+    pub from: Party,
+    pub to: Party,
+}
+
+impl Flow {
+    pub fn new(from: Party, to: Party) -> Self {
+        Self { from, to }
+    }
+}
+
+/// One kind of tool call a folded line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldItem {
     Read,
     Search,
@@ -480,12 +508,10 @@ impl From<ChildEventKind> for OrderOutcome {
 }
 
 /// A `spawn` or `message_child` call: an order from a session to its child.
+/// Its item's flow goes to the persona a spawn starts until the result names
+/// the child.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
-    pub from: Party,
-    /// The child, or the persona a spawn starts until its result names the
-    /// child.
-    pub to: Party,
     /// The child; None until the spawn's result names it.
     pub child: Option<String>,
     /// The persona a spawn starts.
@@ -528,8 +554,6 @@ pub enum ItemBody {
     /// The member's own question. `raised_from` names the direct child whose
     /// question it passes on, and `origin` the leaf that first asked it.
     Question {
-        from: Party,
-        to: Party,
         message: String,
         options: Vec<String>,
         raised_from: Option<String>,
@@ -538,19 +562,15 @@ pub enum ItemBody {
     },
     /// A child's report, question or failure to its parent.
     Report {
-        from: Party,
-        to: Party,
         child: String,
         kind: ChildEventKind,
         text: String,
         origin: Option<String>,
     },
     /// The reader's answer to a question in the root's thread, delivered to
-    /// `to`. Only the flow draws it: the thread draws the answer under its
-    /// question.
+    /// its flow's member. Only the flow draws it: the thread draws the answer
+    /// under its question.
     Answer {
-        from: Party,
-        to: Party,
         text: String,
     },
     /// The reader rejected the question on screen.
@@ -572,6 +592,10 @@ pub struct Item {
     /// wrote the event.
     pub threads: Vec<String>,
     pub at_ms: Option<u64>,
+    /// Set on orders, reports, answers, the questions put to the reader and
+    /// the reader's messages to the root.
+    #[serde(flatten)]
+    pub flow: Option<Flow>,
     #[serde(flatten)]
     pub body: ItemBody,
 }
@@ -712,7 +736,8 @@ pub struct CrewChange {
 
 /// What a tree's events and session rows say about a crew: its members, every
 /// member's thread items, the task list and the files changed. The fields
-/// marked `serde(skip)` are the reducer's own bookkeeping.
+/// marked `serde(skip)` are the reducer's own bookkeeping, so a crew read
+/// from JSON is for drawing only: it cannot keep applying events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Crew {
     pub root_id: String,
@@ -794,11 +819,10 @@ impl Crew {
     /// below it.
     fn question_route(&self) -> Option<QuestionRoute> {
         let leaf = self.question.as_ref()?.leaf.as_deref()?;
+        let leaf = self.member(leaf)?;
         Some(QuestionRoute {
-            path: path_to_root(&self.members, leaf),
-            leaf_name: self
-                .member(leaf)
-                .map_or_else(|| short_id(leaf), |member| member.name.clone()),
+            path: path_to_root(&self.members, &leaf.id),
+            leaf_name: leaf.name.clone(),
         })
     }
 
@@ -806,20 +830,33 @@ impl Crew {
     /// true when any member changed.
     fn refresh_members(&mut self) -> bool {
         let route = self.question_route();
+        let names: Vec<(String, String)> = self
+            .members
+            .iter()
+            .map(|member| (member.id.clone(), member.name.clone()))
+            .collect();
         let mut changed = false;
         for member in &mut self.members {
             let Some(view) = self.sessions.iter().find(|v| v.session.id == member.id) else {
                 continue;
             };
+            let session = &view.session;
             let status = member_status(
-                &view.session,
+                session,
                 &view.overview,
                 route.as_ref(),
                 live_children(&self.sessions, &member.id),
+                &names,
             );
-            if status != member.status || view.session.state != member.session_state {
+            if status != member.status
+                || session.state != member.session_state
+                || session.interrupt_cause != member.interrupt_cause
+                || session.permission != member.permission
+            {
                 member.status = status;
-                member.session_state = view.session.state;
+                member.session_state = session.state;
+                member.interrupt_cause = session.interrupt_cause;
+                member.permission = session.permission;
                 changed = true;
             }
         }
@@ -859,6 +896,9 @@ impl Crew {
                 self.tasks = items.iter().filter_map(parse_todo).collect();
                 self.change.tasks = true;
             }
+            // The event carries no cause. The store keeps the recorded cause
+            // across later state changes, so the row's cause stays until the
+            // next poll.
             Event::State { state, .. } => {
                 if let Some(view) = self.view_mut(session_id) {
                     view.session.state = *state;
@@ -867,12 +907,20 @@ impl Crew {
                     self.chat_delta = None;
                 }
             }
+            Event::Permission { permission, .. } => {
+                if let Some(view) = self.view_mut(session_id) {
+                    view.session.permission = *permission;
+                }
+            }
             _ => {}
         }
         self.change.question = self.question != question;
         if matches!(
             event,
-            Event::Message { .. } | Event::Activity { .. } | Event::State { .. }
+            Event::Message { .. }
+                | Event::Activity { .. }
+                | Event::State { .. }
+                | Event::Permission { .. }
         ) {
             self.change.members = self.refresh_members();
         }
@@ -895,25 +943,25 @@ impl Crew {
             (Role::User, Block::Text { text }) => {
                 if self.answer_open_ask(session_id, text) {
                     if is_root {
-                        self.push(
+                        self.push_flow(
                             id,
                             session_id,
                             at_ms,
-                            ItemBody::Answer {
-                                from: Party::You,
-                                to: Party::member(session_id),
-                                text: text.clone(),
-                            },
+                            Flow::new(Party::You, Party::member(session_id)),
+                            ItemBody::Answer { text: text.clone() },
                         );
                     }
                     return;
                 }
-                self.push(
-                    id,
-                    session_id,
-                    at_ms,
-                    ItemBody::Received { text: text.clone() },
-                );
+                let received = ItemBody::Received { text: text.clone() };
+                // A text a child receives is an order, which is in the flow as
+                // the parent's order item.
+                if is_root {
+                    let flow = Flow::new(Party::You, Party::member(session_id));
+                    self.push_flow(id, session_id, at_ms, flow, received);
+                } else {
+                    self.push(id, session_id, at_ms, received);
+                }
             }
             (Role::Assistant, Block::Text { text }) => {
                 if is_root {
@@ -961,12 +1009,13 @@ impl Crew {
                     origin,
                 },
             ) => {
-                // The event follows every earlier order to the child in this
+                // The event follows every open order to the child in this
                 // thread, so each of them ends with it.
                 for item in &mut self.items {
                     let written = item.written_by(session_id);
                     if let ItemBody::Order(order) = &mut item.body
                         && written
+                        && order.outcome.is_none()
                         && order.child.as_deref() == Some(child_id.as_str())
                     {
                         order.outcome = Some((*kind).into());
@@ -984,9 +1033,11 @@ impl Crew {
                     author: child_id.clone(),
                     threads,
                     at_ms,
+                    flow: Some(Flow::new(
+                        Party::member(child_id),
+                        Party::member(session_id),
+                    )),
                     body: ItemBody::Report {
-                        from: Party::member(child_id),
-                        to: Party::member(session_id),
                         child: child_id.clone(),
                         kind: *kind,
                         text: text.clone(),
@@ -1036,20 +1087,13 @@ impl Crew {
         true
     }
 
-    /// Where a member's question goes: the reader for the root, the parent
-    /// for a child. A parent the crew does not list yet is named as such.
-    fn upward(&self, id: &str) -> Party {
+    /// Where a member's questions and reports go: the reader for the root,
+    /// the parent for a child. None for a session the crew does not list.
+    pub fn upward(&self, id: &str) -> Option<Party> {
         if id == self.root_id {
-            return Party::You;
+            return Some(Party::You);
         }
-        self.member(id)
-            .and_then(|member| member.parent_id.as_deref())
-            .map_or(
-                Party::Persona {
-                    name: "parent".into(),
-                },
-                Party::member,
-            )
+        self.member(id)?.parent_id.as_deref().map(Party::member)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1083,13 +1127,13 @@ impl Crew {
                 *slot = Some(answer.clone());
                 self.change.items.push(item_id.clone());
                 if is_root {
-                    self.push(
+                    let to = Party::member(origin.as_deref().unwrap_or(thread));
+                    self.push_flow(
                         id,
                         thread,
                         at_ms,
+                        Flow::new(Party::You, to),
                         ItemBody::Answer {
-                            from: Party::You,
-                            to: Party::member(origin.as_deref().unwrap_or(thread)),
                             text: answer.clone(),
                         },
                     );
@@ -1099,7 +1143,7 @@ impl Crew {
         }
         // A passed-on question carries the origin of the child's ask event
         // that raised it.
-        let origin = child_id.as_ref().map(|child| {
+        let leaf = child_id.as_ref().map(|child| {
             self.items
                 .iter()
                 .rev()
@@ -1116,27 +1160,28 @@ impl Crew {
                 })
                 .unwrap_or_else(|| child.clone())
         });
+        let origin = leaf.clone().unwrap_or_else(|| thread.to_string());
         if is_root && answer.is_none() {
             self.question = Some(OpenQuestion {
                 item_id: id.to_string(),
-                leaf: origin.clone(),
+                leaf,
             });
         }
-        let to = self.upward(thread);
-        self.push(
-            id,
-            thread,
-            at_ms,
-            ItemBody::Question {
-                from: Party::member(thread),
-                to,
-                message: message.to_string(),
-                options: options.to_vec(),
-                raised_from: child_id.clone(),
-                origin,
-                answer: answer.clone(),
-            },
-        );
+        let question = ItemBody::Question {
+            message: message.to_string(),
+            options: options.to_vec(),
+            raised_from: child_id.clone(),
+            origin: Some(origin.clone()),
+            answer: answer.clone(),
+        };
+        // A child's question to its parent is in the flow as the parent's
+        // report of kind ask.
+        if is_root {
+            let flow = Flow::new(Party::member(&origin), Party::You);
+            self.push_flow(id, thread, at_ms, flow, question);
+        } else {
+            self.push(id, thread, at_ms, question);
+        }
     }
 
     fn apply_call(
@@ -1150,15 +1195,17 @@ impl Crew {
     ) {
         let text = |key: &str| args[key].as_str().unwrap_or_default().to_string();
         match name {
-            "spawn" => self.push(
+            "spawn" => self.push_flow(
                 id,
                 session_id,
                 at_ms,
-                ItemBody::Order(Order {
-                    from: Party::member(session_id),
-                    to: Party::Persona {
+                Flow::new(
+                    Party::member(session_id),
+                    Party::Persona {
                         name: text("persona"),
                     },
+                ),
+                ItemBody::Order(Order {
                     child: None,
                     persona: Some(text("persona")),
                     text: text("instructions"),
@@ -1166,13 +1213,12 @@ impl Crew {
                     call_id: call.to_string(),
                 }),
             ),
-            "message_child" => self.push(
+            "message_child" => self.push_flow(
                 id,
                 session_id,
                 at_ms,
+                Flow::new(Party::member(session_id), Party::member(&text("id"))),
                 ItemBody::Order(Order {
-                    from: Party::member(session_id),
-                    to: Party::member(&text("id")),
                     child: Some(text("id")),
                     persona: None,
                     text: text("text"),
@@ -1227,24 +1273,25 @@ impl Crew {
             // A spawn's result names the child its order went to; a failed
             // call means the order never reached a child.
             "spawn" | "message_child" => {
-                let order = self.items.iter_mut().rev().find_map(|item| {
-                    let written = item.written_by(session_id);
-                    match &mut item.body {
-                        ItemBody::Order(order) if written && order.call_id == call => {
-                            Some((&item.id, order))
-                        }
-                        _ => None,
-                    }
+                let item = self.items.iter_mut().rev().find(|item| {
+                    item.written_by(session_id)
+                        && matches!(&item.body, ItemBody::Order(order) if order.call_id == call)
                 });
-                let Some((item_id, order)) = order else {
+                let Some(Item {
+                    id: item_id,
+                    flow,
+                    body: ItemBody::Order(order),
+                    ..
+                }) = item
+                else {
                     return;
                 };
                 if is_error {
                     order.outcome = Some(OrderOutcome::Failed);
                 } else if name == "spawn" {
                     order.child = content["child_id"].as_str().map(str::to_string);
-                    if let Some(child) = &order.child {
-                        order.to = Party::member(child);
+                    if let (Some(child), Some(flow)) = (&order.child, flow) {
+                        flow.to = Party::member(child);
                     }
                 }
                 self.change.items.push(item_id.clone());
@@ -1398,6 +1445,27 @@ impl Crew {
             author: thread.to_string(),
             threads: vec![thread.to_string()],
             at_ms,
+            flow: None,
+            body,
+        });
+    }
+
+    /// Adds an item that `thread` wrote, only its thread draws, and the Flow
+    /// view lists.
+    fn push_flow(
+        &mut self,
+        id: &str,
+        thread: &str,
+        at_ms: Option<u64>,
+        flow: Flow,
+        body: ItemBody,
+    ) {
+        self.push_item(Item {
+            id: id.to_string(),
+            author: thread.to_string(),
+            threads: vec![thread.to_string()],
+            at_ms,
+            flow: Some(flow),
             body,
         });
     }
@@ -1438,7 +1506,8 @@ pub fn path_to_root(members: &[Member], id: &str) -> Vec<String> {
 
 /// The sessions a passed-on question climbs while the root waits on it: the
 /// origin leaf first, the root last. Empty when the root waits on none.
-pub fn question_path(crew: &Crew) -> Vec<String> {
+#[cfg(test)]
+fn question_path(crew: &Crew) -> Vec<String> {
     crew.question_route()
         .map(|route| route.path)
         .unwrap_or_default()
@@ -1448,7 +1517,7 @@ pub fn question_path(crew: &Crew) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderState {
-    /// A spawn whose child the crew does not list yet.
+    /// A spawn whose result has not named its child yet.
     Starting,
     /// The child's state word, until its next event.
     Live(StateWord),
@@ -1471,10 +1540,14 @@ pub fn order_state(crew: &Crew, order: &Order) -> OrderState {
     if let Some(outcome) = order.outcome {
         return OrderState::Ended(outcome);
     }
-    match order.child.as_deref().and_then(|id| crew.member(id)) {
-        Some(member) => OrderState::Live(member.status.word),
-        None => OrderState::Starting,
-    }
+    let Some(child) = &order.child else {
+        return OrderState::Starting;
+    };
+    // A child the crew does not list yet has just been started.
+    OrderState::Live(
+        crew.member(child)
+            .map_or(StateWord::Working, |member| member.status.word),
+    )
 }
 
 /// What passes between two parties of a tree.
@@ -1904,7 +1977,84 @@ mod tests {
     }
 
     fn status_of(view: &SessionView, live_children: usize) -> MemberStatus {
-        member_status(&view.session, &view.overview, None, live_children)
+        member_status(&view.session, &view.overview, None, live_children, &[])
+    }
+
+    #[test]
+    fn a_stopped_session_is_ready_or_done_and_a_creating_one_works() {
+        let mut root = view("root", "root", None, "lead");
+        let mut child = view("child", "root", Some("root"), "builder");
+        root.session.state = SessionState::Stopped;
+        child.session.state = SessionState::Stopped;
+        assert_eq!(status_of(&root, 0).word, StateWord::Ready);
+        assert_eq!(status_of(&child, 0).word, StateWord::Done);
+        child.session.state = SessionState::Creating;
+        assert_eq!(status_of(&child, 0).word, StateWord::Working);
+    }
+
+    #[test]
+    fn a_message_child_caption_names_the_member() {
+        let mut crew = crew();
+        crew.apply(1, "root", &activity("message_child", Some("child")));
+        assert_eq!(crew.members[0].status.caption, "messaging Builder");
+        crew.apply(2, "root", &activity("message_child", Some("0123456789")));
+        assert_eq!(
+            crew.members[0].status.caption, "messaging 01234567",
+            "a session the crew does not list is named by its short id"
+        );
+        let mut root = view("root", "root", None, "lead");
+        let mut child = view("child", "root", Some("root"), "builder");
+        root.overview.activity = Some(ActivityAt {
+            at_ms: 1,
+            phase: ActivityPhase::ToolStarted {
+                name: "message_child".into(),
+                target: Some("child".into()),
+            },
+        });
+        child.session.created_at_secs = 1;
+        let members = crew_members("root", &[root, child], None, &[]);
+        assert_eq!(members[0].status.caption, "messaging Builder");
+    }
+
+    #[test]
+    fn state_and_permission_events_update_the_member() {
+        let mut crew = crew();
+        let mut child = view("child", "root", Some("root"), "builder");
+        child.session.state = SessionState::Interrupted;
+        child.session.interrupt_cause = Some(InterruptCause::Crash);
+        crew.set_sessions(&[view("root", "root", None, "lead"), child], None, &[]);
+        assert_eq!(crew.members[1].interrupt_cause, Some(InterruptCause::Crash));
+        assert_eq!(crew.members[1].status.word, StateWord::Stopped);
+
+        let change = crew.apply(1, "child", &state(SessionState::Running));
+        assert!(change.members);
+        assert_eq!(crew.members[1].status.word, StateWord::Working);
+
+        let change = crew.apply(
+            2,
+            "child",
+            &Event::Permission {
+                at_ms: None,
+                permission: Permission::ReadOnly,
+            },
+        );
+        assert!(change.members);
+        assert_eq!(crew.members[1].permission, Permission::ReadOnly);
+    }
+
+    #[test]
+    fn an_order_starts_only_until_it_names_its_child() {
+        let mut crew = crew();
+        crew.apply(
+            1,
+            "root",
+            &call("1", "message_child", json!({"id": "new", "text": "go"})),
+        );
+        assert_eq!(
+            order_state(&crew, orders(&crew)[0]),
+            OrderState::Live(StateWord::Working),
+            "a child the crew does not list yet has just started"
+        );
     }
 
     #[test]
@@ -1987,6 +2137,7 @@ mod tests {
 
     #[test]
     fn captions_name_what_a_tool_works_on() {
+        let names = [("child".to_string(), "Builder".to_string())];
         let started = |name: &str, target: Option<&str>| ActivityPhase::ToolStarted {
             name: name.into(),
             target: target.map(str::to_string),
@@ -2004,7 +2155,11 @@ mod tests {
             ),
             (started("skill", Some("tdd")), "loading skill tdd"),
             (started("spawn", Some("reviewer")), "starting a reviewer"),
-            (started("message_child", Some("child")), "messaging child"),
+            (started("message_child", Some("child")), "messaging Builder"),
+            (
+                started("message_child", Some("0123456789")),
+                "messaging 01234567",
+            ),
             (started("history_read", None), "reading history"),
             (started("ask", Some("push?")), "asking"),
             (started("todowrite", Some("3 tasks")), "updating tasks"),
@@ -2019,13 +2174,13 @@ mod tests {
         ];
         for (phase, expected) in cases {
             assert_eq!(
-                activity_caption(&phase).as_deref(),
+                activity_caption(&phase, &names).as_deref(),
                 Some(expected),
                 "{phase:?}"
             );
         }
         let dropped = ActivityPhase::WakeDropped { reason: "x".into() };
-        assert_eq!(activity_caption(&dropped), None);
+        assert_eq!(activity_caption(&dropped, &names), None);
     }
 
     #[test]
@@ -2077,6 +2232,12 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(
+            crew.item("1").unwrap().flow,
+            Some(Flow::new(Party::You, Party::member("root"))),
+            "the reader's message is in the flow"
+        );
+        assert_eq!(crew.item("2").unwrap().flow, None);
         let child: Vec<&str> = thread_items(&crew, "child")
             .map(|item| item.id.as_str())
             .collect();
@@ -2106,10 +2267,13 @@ mod tests {
         assert_eq!(change.items, vec!["1"]);
         assert_eq!(order_state(&crew, orders(&crew)[0]), OrderState::Starting);
         assert_eq!(
-            orders(&crew)[0].to,
-            Party::Persona {
-                name: "builder".into()
-            }
+            crew.item("1").unwrap().flow,
+            Some(Flow::new(
+                Party::member("root"),
+                Party::Persona {
+                    name: "builder".into()
+                }
+            ))
         );
 
         let change = crew.apply(
@@ -2119,8 +2283,10 @@ mod tests {
         );
         assert_eq!(change.items, vec!["1"], "the result changes the order");
         assert_eq!(orders(&crew)[0].child.as_deref(), Some("child"));
-        assert_eq!(orders(&crew)[0].from, Party::member("root"));
-        assert_eq!(orders(&crew)[0].to, Party::member("child"));
+        assert_eq!(
+            crew.item("1").unwrap().flow,
+            Some(Flow::new(Party::member("root"), Party::member("child")))
+        );
         assert_eq!(
             order_state(&crew, orders(&crew)[0]),
             OrderState::Live(StateWord::Working)
@@ -2154,23 +2320,40 @@ mod tests {
             order_state(&crew, orders(&crew)[1]),
             OrderState::Live(StateWord::Working)
         );
-        crew.apply(
+        let change = crew.apply(
             5,
             "root",
             &child_event("child", ChildEventKind::Ask, "which docs?", Some("child")),
         );
+        assert_eq!(change.items, vec!["4", "5"], "only the open order changes");
         let states: Vec<OrderState> = orders(&crew)
             .iter()
             .map(|o| order_state(&crew, o))
             .collect();
-        assert_eq!(states, vec![OrderState::Ended(OrderOutcome::Asked); 2]);
+        assert_eq!(
+            states,
+            vec![
+                OrderState::Ended(OrderOutcome::Done),
+                OrderState::Ended(OrderOutcome::Asked)
+            ],
+            "an order that ended keeps its outcome"
+        );
         crew.apply(
             6,
+            "root",
+            &call(
+                "2b",
+                "message_child",
+                json!({"id": "child", "text": "use the wiki"}),
+            ),
+        );
+        crew.apply(
+            61,
             "root",
             &child_event("child", ChildEventKind::Failure, "crashed", None),
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[1]),
+            order_state(&crew, orders(&crew)[2]),
             OrderState::Ended(OrderOutcome::Failed)
         );
 
@@ -2185,7 +2368,7 @@ mod tests {
             "root",
             &child_event("child", ChildEventKind::Report, "ok", None),
         );
-        assert_eq!(orders(&crew)[2].outcome, None);
+        assert_eq!(orders(&crew)[3].outcome, None);
 
         // A spawn that fails never reaches a child.
         crew.apply(
@@ -2211,7 +2394,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[3]),
+            order_state(&crew, orders(&crew)[4]),
             OrderState::Ended(OrderOutcome::Failed)
         );
     }
@@ -2234,9 +2417,15 @@ mod tests {
         assert_eq!(report.threads, vec!["root", "child"]);
         assert!(matches!(
             &report.body,
-            ItemBody::Report { from, to, kind: ChildEventKind::Report, .. }
-                if *from == Party::member("child") && *to == Party::member("root")
+            ItemBody::Report {
+                kind: ChildEventKind::Report,
+                ..
+            }
         ));
+        assert_eq!(
+            report.flow,
+            Some(Flow::new(Party::member("child"), Party::member("root")))
+        );
         assert_eq!(
             crew.item("2").unwrap().threads,
             vec!["root"],
@@ -2271,16 +2460,19 @@ mod tests {
         let question = crew.item("6").unwrap();
         assert!(matches!(
             &question.body,
-            ItemBody::Question { from, to, origin, raised_from, .. }
-                if *from == Party::member("root")
-                    && *to == Party::You
-                    && origin.as_deref() == Some("leaf")
-                    && raised_from.as_deref() == Some("mid")
+            ItemBody::Question { origin, raised_from, .. }
+                if origin.as_deref() == Some("leaf") && raised_from.as_deref() == Some("mid")
         ));
-        assert!(matches!(
-            &crew.item("4").unwrap().body,
-            ItemBody::Question { to, .. } if *to == Party::member("root")
-        ));
+        assert_eq!(
+            question.flow,
+            Some(Flow::new(Party::member("leaf"), Party::You)),
+            "a passed question comes from its leaf"
+        );
+        assert_eq!(
+            crew.item("4").unwrap().flow,
+            None,
+            "a question to a parent is in the flow as the parent's report"
+        );
         assert_eq!(question_path(&crew), vec!["leaf", "mid", "root"]);
         assert_eq!(
             words(&crew),
@@ -2305,11 +2497,12 @@ mod tests {
         assert!(change.question);
         assert!(question_path(&crew).is_empty(), "the root waits on nothing");
         assert_ne!(crew.members[2].status.word, StateWord::AsksYou);
-        assert!(matches!(
-            &crew.item("8").unwrap().body,
-            ItemBody::Answer { from: Party::You, to, text }
-                if *to == Party::member("leaf") && text == "postgres"
-        ));
+        let answer = crew.item("8").unwrap();
+        assert!(matches!(&answer.body, ItemBody::Answer { text } if text == "postgres"));
+        assert_eq!(
+            answer.flow,
+            Some(Flow::new(Party::You, Party::member("leaf")))
+        );
         let answers: Vec<(Option<&String>, &str)> = crew
             .items
             .iter()
@@ -2456,6 +2649,15 @@ mod tests {
         let change = crew.apply(1, "root", &ask("push?", None, None));
         assert!(change.question);
         assert_eq!(crew.members[0].status.word, StateWord::NeedsYou);
+        let question = crew.item("1").unwrap();
+        assert!(matches!(
+            &question.body,
+            ItemBody::Question { origin, .. } if origin.as_deref() == Some("root")
+        ));
+        assert_eq!(
+            question.flow,
+            Some(Flow::new(Party::member("root"), Party::You))
+        );
         assert!(
             question_path(&crew).is_empty(),
             "the root's own question has no leaf"
@@ -2468,8 +2670,10 @@ mod tests {
             matches!(thread[0], ItemBody::Question { answer: Some(answer), .. } if answer == "yes"),
             "{thread:?}"
         );
-        assert!(
-            matches!(thread[1], ItemBody::Answer { to, .. } if *to == Party::member("root")),
+        assert!(matches!(thread[1], ItemBody::Answer { .. }));
+        assert_eq!(
+            crew.item("2").unwrap().flow,
+            Some(Flow::new(Party::You, Party::member("root"))),
             "the flow records the answer"
         );
     }

@@ -4672,7 +4672,7 @@ mod tests {
             "Tasks moves out of the main pane"
         );
         assert!(
-            rows[1].starts_with("Ld waiting  Bu working"),
+            rows[1].starts_with("Ld waiting on 1  Bu working"),
             "the crew line: {}",
             rows[1]
         );

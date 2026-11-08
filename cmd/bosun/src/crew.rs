@@ -5,6 +5,7 @@
 
 use bosun_common::crew::Crew;
 use bosun_common::crew::DiffLine;
+use bosun_common::crew::Flow;
 use bosun_common::crew::FlowKind;
 use bosun_common::crew::ItemBody;
 use bosun_common::crew::Member;
@@ -172,30 +173,24 @@ pub struct FlowItem<'a> {
 }
 
 /// Everything that passed between the parties of the tree, newest first: the
-/// orders, reports and answers, and the questions put to the reader.
+/// items that carry a flow.
 pub fn flow(crew: &Crew) -> Vec<FlowItem<'_>> {
     crew.items
         .iter()
         .rev()
         .filter_map(|item| {
-            let (from, to, kind, text) = match &item.body {
-                ItemBody::Order(order) => (&order.from, &order.to, FlowKind::Order, &order.text),
-                ItemBody::Report {
-                    from,
-                    to,
-                    kind,
-                    text,
-                    ..
-                } => (from, to, (*kind).into(), text),
-                ItemBody::Question {
-                    from, to, message, ..
-                } if *to == Party::You => (from, to, FlowKind::Question, message),
-                ItemBody::Answer { from, to, text } => (from, to, FlowKind::Answer, text),
+            let flow = item.flow.as_ref()?;
+            let (kind, text) = match &item.body {
+                ItemBody::Order(order) => (FlowKind::Order, &order.text),
+                ItemBody::Received { text } => (FlowKind::Order, text),
+                ItemBody::Report { kind, text, .. } => ((*kind).into(), text),
+                ItemBody::Question { message, .. } => (FlowKind::Question, message),
+                ItemBody::Answer { text } => (FlowKind::Answer, text),
                 _ => return None,
             };
             Some(FlowItem {
-                from: from.clone(),
-                to: to.clone(),
+                from: flow.from.clone(),
+                to: flow.to.clone(),
                 kind,
                 text: text.as_str(),
                 at_ms: item.at_ms,
@@ -339,22 +334,6 @@ fn party_spans(crew: &Crew, party: &Party, colour: Option<Color>) -> Vec<Span<'s
     }
 }
 
-/// The party a session's questions and reports go to: the reader for the
-/// root, the parent for a child.
-fn upward(crew: &Crew, id: &str) -> Party {
-    if id == crew.root_id {
-        return Party::You;
-    }
-    crew.member(id)
-        .and_then(|member| member.parent_id.clone())
-        .map_or(
-            Party::Persona {
-                name: "parent".into(),
-            },
-            |id| Party::Member { id },
-        )
-}
-
 /// The names from the root down to member `id`: "Lead › Builder".
 pub fn member_path(crew: &Crew, id: &str) -> String {
     let mut path = path_to_root(&crew.members, id);
@@ -461,10 +440,10 @@ fn first_line(text: &str) -> &str {
 }
 
 /// One order row: `→ <tag> <Child>  <first line>  <state>`.
-fn order_line(crew: &Crew, order: &Order, width: usize) -> TuiLine<'static> {
+fn order_line(crew: &Crew, to: &Party, order: &Order, width: usize) -> TuiLine<'static> {
     let state = order_state(crew, order);
     let mut spans = vec![Span::styled(format!("{CHAT_INDENT}→ "), dim())];
-    spans.extend(party_spans(crew, &order.to, None));
+    spans.extend(party_spans(crew, to, None));
     let state_text = state.text().to_string();
     let used: usize = spans.iter().map(|span| span.content.chars().count()).sum();
     let room = width
@@ -493,19 +472,18 @@ pub fn chat_lines(crew: &Crew, width: usize) -> Vec<TuiLine<'static>> {
 pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>> {
     let is_root = id == crew.root_id;
     let me = Party::Member { id: id.to_string() };
-    let up = upward(crew, id);
+    let up = crew.upward(id);
     let mut lines = Vec::new();
     for item in thread_items(crew, id) {
         let at_ms = item.at_ms;
         match &item.body {
             ItemBody::Received { text } => {
                 lines.push(TuiLine::default());
-                let head = if is_root {
-                    head_line(crew, &Party::You, None, at_ms, None)
-                } else {
-                    head_line(crew, &up, Some(&me), at_ms, None)
-                };
-                lines.push(head);
+                // A sender the crew does not list is left out.
+                if let Some(up) = &up {
+                    let to = (!is_root).then_some(&me);
+                    lines.push(head_line(crew, up, to, at_ms, None));
+                }
                 lines.extend(body_lines(text, width, Style::default()));
             }
             ItemBody::Text { text } => {
@@ -534,14 +512,15 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                 lines.push(TuiLine::from(spans));
                 lines.extend(diff_lines(diff, width));
             }
-            ItemBody::Order(order) => lines.push(order_line(crew, order, width)),
-            ItemBody::Report {
-                from,
-                to,
-                kind,
-                text,
-                ..
-            } => {
+            ItemBody::Order(order) => {
+                if let Some(flow) = &item.flow {
+                    lines.push(order_line(crew, &flow.to, order, width));
+                }
+            }
+            ItemBody::Report { kind, text, .. } => {
+                let Some(Flow { from, to }) = &item.flow else {
+                    continue;
+                };
                 let style = if *kind == ChildEventKind::Failure {
                     Style::default().fg(STOPPED)
                 } else {
@@ -568,13 +547,13 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
             ItemBody::Question {
                 message,
                 options,
+                raised_from,
                 origin,
                 answer,
-                ..
             } => {
                 let amber = Style::default().fg(NEEDS_YOU);
                 lines.push(TuiLine::default());
-                lines.push(head_line(crew, &me, Some(&up), at_ms, Some(NEEDS_YOU)));
+                lines.push(head_line(crew, &me, up.as_ref(), at_ms, Some(NEEDS_YOU)));
                 lines.extend(body_lines(&format!("? {message}"), width, amber));
                 if !options.is_empty() {
                     let choices = options
@@ -584,14 +563,18 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                         .join(" ");
                     lines.extend(body_lines(&choices, width, amber));
                 }
-                if let Some(leaf) = origin {
+                if raised_from.is_some()
+                    && let Some(leaf) = origin
+                {
                     let mut route: Vec<String> = path_to_root(&crew.members, leaf)
                         .iter()
                         .take_while(|step| *step != id)
                         .map(|step| who(crew, step).1)
                         .collect();
                     route.push(who(crew, id).1);
-                    route.push(party_name(crew, &up));
+                    if let Some(up) = &up {
+                        route.push(party_name(crew, up));
+                    }
                     let leaf_name = who(crew, leaf).1;
                     lines.extend(body_lines(
                         &format!("asked by {leaf_name} · {}", route.join(" › ")),
@@ -722,18 +705,23 @@ fn member_spans(member: &Member, caption: bool) -> Vec<Span<'static>> {
     spans
 }
 
-/// A member's state word, then what it is doing while it works when
-/// `caption` is set.
+/// A member's state word, then what it is doing while it works or waits when
+/// `caption` is set. A caption that starts with the word, such as "waiting
+/// on 1", takes the word's place.
 fn word_spans(member: &Member, caption: bool) -> Vec<Span<'static>> {
     let status = &member.status;
-    let mut spans = vec![Span::styled(
-        status.word.text(),
-        Style::default().fg(state_colour(status.word)),
-    )];
-    if caption && status.state == MemberState::Working && status.caption != status.word.text() {
-        spans.push(Span::styled(format!(" {}", status.caption), dim()));
+    let word = status.word.text();
+    let colour = Style::default().fg(state_colour(status.word));
+    if !caption || !matches!(status.state, MemberState::Working | MemberState::Waiting) {
+        return vec![Span::styled(word, colour)];
     }
-    spans
+    if status.caption.starts_with(word) {
+        return vec![Span::styled(status.caption.clone(), colour)];
+    }
+    vec![
+        Span::styled(word, colour),
+        Span::styled(format!(" {}", status.caption), dim()),
+    ]
 }
 
 /// The crew line under the status line: each member's tag, state word and
@@ -1076,6 +1064,8 @@ mod tests {
     #[test]
     fn the_flow_lists_what_passed_between_parties_newest_first() {
         let mut crew = crew();
+        crew.apply(11, "root", &text(Role::User, "build a parser"));
+        crew.apply(12, "child", &text(Role::User, "build it"));
         crew.apply(
             13,
             "root",
@@ -1111,7 +1101,9 @@ mod tests {
                 (FlowKind::Question, root(), Party::You),
                 (FlowKind::Report, child(), root()),
                 (FlowKind::Order, root(), child()),
-            ]
+                (FlowKind::Order, Party::You, root()),
+            ],
+            "the reader's message is an order; the order a child receives is its parent's"
         );
     }
 
@@ -1272,9 +1264,9 @@ mod tests {
         );
         assert_eq!(
             line_text(&crew_line(&crew, 80)),
-            "Ld waiting  Bu working editing winsw.ts"
+            "Ld waiting on 1  Bu working editing winsw.ts"
         );
-        assert_eq!(line_text(&crew_line(&crew, 20)), "Ld waiting  Bu work…");
+        assert_eq!(line_text(&crew_line(&crew, 24)), "Ld waiting on 1  Bu wor…");
     }
 
     #[test]

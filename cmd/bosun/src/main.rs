@@ -26,7 +26,6 @@ use bosun_common::config::load_cli_config;
 use bosun_common::config::load_config;
 use bosun_common::config::save_cli_config;
 use bosun_common::crew::Member;
-use bosun_common::crew::activity_caption;
 use bosun_common::crew::crew_members;
 use bosun_common::crew::short_id;
 #[cfg(windows)]
@@ -1099,10 +1098,7 @@ fn now_spans(tree: &ListedTree) -> Vec<Span<'static>> {
                 .filter_map(|(view, member)| view.overview.activity.as_ref().map(|a| (a, member)))
                 .max_by_key(|(activity, _)| activity.at_ms);
             let (name, caption) = match newest {
-                Some((activity, member)) => (
-                    member.name.clone(),
-                    activity_caption(&activity.phase).unwrap_or_else(|| "working".into()),
-                ),
+                Some((_, member)) => (member.name.clone(), member.status.caption.clone()),
                 None => match running().next() {
                     Some((_, member)) => (member.name.clone(), "working".into()),
                     None => return Vec::new(),
