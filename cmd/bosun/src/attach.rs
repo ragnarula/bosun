@@ -15,6 +15,9 @@ use anyhow::Context;
 use bosun_agent::sse::SseError;
 use bosun_agent::sse::SseEvent;
 use bosun_agent::sse::sse_stream;
+use bosun_common::crew::Crew;
+use bosun_common::crew::USER_REJECTED_TEXT;
+use bosun_common::crew::crew_members;
 use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
@@ -25,7 +28,6 @@ use bosun_common::session::Session;
 use bosun_common::session::SessionState;
 use bosun_common::session::SessionView;
 use bosun_control::api::PersonaSummary;
-use bosun_control::api::USER_REJECTED_TEXT;
 use chrono::FixedOffset;
 use chrono::Local;
 use chrono::Offset;
@@ -67,7 +69,6 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::crew;
-use crate::crew::Crew;
 use crate::markdown::DiagramCache;
 use crate::markdown::markdown_rows;
 
@@ -2418,7 +2419,7 @@ fn apply_session_list(app: &mut App, sessions: &[SessionView]) -> bool {
         .iter()
         .find(|persona| persona.default)
         .map(|persona| persona.name.as_str());
-    let members = crew::crew_members(&app.state.crew.root_id, sessions, default_persona);
+    let members = crew_members(&app.state.crew.root_id, sessions, default_persona);
     let live_children = sessions
         .iter()
         .filter(|view| {

@@ -25,6 +25,11 @@ use bosun_common::config::cli_config_path;
 use bosun_common::config::load_cli_config;
 use bosun_common::config::load_config;
 use bosun_common::config::save_cli_config;
+use bosun_common::crew::Member;
+use bosun_common::crew::activity_caption;
+use bosun_common::crew::crew_members;
+use bosun_common::crew::short_id;
+use bosun_common::crew::state_word;
 #[cfg(windows)]
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Session;
@@ -1007,7 +1012,7 @@ impl ListGroup {
 /// first, the crew they make, and the group the tree sorts into.
 struct ListedTree<'a> {
     sessions: Vec<&'a SessionView>,
-    crew: Vec<crew::Member>,
+    crew: Vec<Member>,
     group: ListGroup,
 }
 
@@ -1026,7 +1031,7 @@ fn list_trees(sessions: &[SessionView]) -> Vec<ListedTree<'_>> {
                 || !ids.contains(view.session.owner_id.as_str())
         })
         .map(|root| {
-            let crew = crew::crew_members(&root.session.id, sessions, None);
+            let crew = crew_members(&root.session.id, sessions, None);
             let members: Vec<&SessionView> = crew
                 .iter()
                 .filter_map(|member| sessions.iter().find(|view| view.session.id == member.id))
@@ -1068,7 +1073,7 @@ fn now_spans(tree: &ListedTree) -> Vec<Span<'static>> {
         tree.crew
             .iter()
             .find(|member| member.id == id)
-            .map_or_else(|| crew::short_id(id), |member| member.name.clone())
+            .map_or_else(|| short_id(id), |member| member.name.clone())
     };
     match tree.group {
         ListGroup::NeedsYou => {
@@ -1097,7 +1102,7 @@ fn now_spans(tree: &ListedTree) -> Vec<Span<'static>> {
             let (name, caption) = match newest {
                 Some((activity, member)) => (
                     member.name.clone(),
-                    crew::activity_caption(&activity.phase, &tree.crew)
+                    activity_caption(&activity.phase, &tree.crew)
                         .unwrap_or_else(|| "working".into()),
                 ),
                 None => match running().next() {
@@ -1111,7 +1116,7 @@ fn now_spans(tree: &ListedTree) -> Vec<Span<'static>> {
             ]
         }
         ListGroup::Idle => {
-            let word = crew::state_word(&tree.crew[0]);
+            let word = state_word(&tree.crew[0]);
             vec![Span::styled(
                 word.text().into_owned(),
                 Style::default().fg(crew::MUTED),

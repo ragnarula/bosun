@@ -1,4 +1,5 @@
 pub mod config;
+pub mod crew;
 pub mod error;
 pub mod mcp;
 pub mod project;

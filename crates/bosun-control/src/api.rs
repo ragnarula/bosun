@@ -35,6 +35,7 @@ use bosun_agent::agent_loop::RESTART_REPORT_TEXT;
 use bosun_agent::agent_loop::author_child_event;
 use bosun_agent::provider::Provider;
 use bosun_common::config::PersonaConfig;
+use bosun_common::crew::USER_REJECTED_TEXT;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
@@ -2009,12 +2010,6 @@ fn validate_mcp_url(url: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
-
-/// The durable line a rejected question leaves in the transcript. Styled as a
-/// user action note by both clients (mirror the literal in
-/// `crates/bosun-control/src/ui/composer.js`); it is read by the session's
-/// model, so the words stay literal and stable.
-pub const USER_REJECTED_TEXT: &str = "user rejected the question";
 
 #[derive(Debug, Deserialize)]
 struct AddMessageRequest {

@@ -20727,7 +20727,10 @@ mod tests {
         assert_eq!(calls[0].name, "shell");
         assert_eq!(calls[0].args["command"], "cargo test");
         assert_eq!(calls[0].args["timeout_secs"], 120);
-        assert_eq!(text.trim(), "I will run the tests now.\n\nLet me check the results.");
+        assert_eq!(
+            text.trim(),
+            "I will run the tests now.\n\nLet me check the results."
+        );
     }
 
     #[test]

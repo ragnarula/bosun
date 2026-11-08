@@ -13,6 +13,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use bosun_agent::sse::sse_stream;
+use bosun_common::crew::Member;
+use bosun_common::crew::crew_members;
+use bosun_common::crew::display_name;
 use bosun_common::project::ChecksState;
 use bosun_common::project::FeedEntry;
 use bosun_common::project::FeedKind;
@@ -137,10 +140,10 @@ fn pr_label(pr: &PullRequest) -> (String, Color) {
 }
 
 /// The members of every tree working in the lane's folder.
-fn lane_crew(lane: &Lane, sessions: &[SessionView]) -> Vec<crew::Member> {
+fn lane_crew(lane: &Lane, sessions: &[SessionView]) -> Vec<Member> {
     lane.sessions
         .iter()
-        .flat_map(|root| crew::crew_members(root, sessions, None))
+        .flat_map(|root| crew_members(root, sessions, None))
         .collect()
 }
 
@@ -260,7 +263,7 @@ fn feed_who(entry: &FeedEntry, sessions: &[SessionView]) -> String {
             .find(|view| view.session.id == *id)
             .map(|view| view.session.owner_id.clone());
         let name = root.and_then(|root| {
-            crew::crew_members(&root, sessions, None)
+            crew_members(&root, sessions, None)
                 .into_iter()
                 .find(|member| member.id == *id)
                 .map(|member| member.name)
@@ -269,7 +272,7 @@ fn feed_who(entry: &FeedEntry, sessions: &[SessionView]) -> String {
             entry
                 .persona
                 .as_deref()
-                .map(crew::display_name)
+                .map(display_name)
                 .unwrap_or_else(|| "A crew member".into())
         });
     }

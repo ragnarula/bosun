@@ -52,7 +52,7 @@ function loadDraft() {
   }
 }
 
-// Mirrors `bosun_control::api::USER_REJECTED_TEXT`; the pane styles the line
+// Mirrors `bosun_common::crew::USER_REJECTED_TEXT`; the pane styles the line
 // as a user action, never as words the user typed.
 const USER_REJECTED_TEXT = 'user rejected the question';
 
