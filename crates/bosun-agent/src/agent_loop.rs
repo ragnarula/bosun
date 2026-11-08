@@ -3179,11 +3179,7 @@ fn parse_xml_tool_calls(text: &mut String, session_id: &str) -> Vec<Call> {
     const OPEN: &str = "<invoke name=\"";
     const CLOSE: &str = "</invoke>";
 
-    loop {
-        let start = match text.find(OPEN) {
-            Some(pos) => pos,
-            None => break,
-        };
+    while let Some(start) = text.find(OPEN) {
         let name_start = start + OPEN.len();
         let name_end = match text[name_start..].find("\">") {
             Some(pos) => name_start + pos,
@@ -3238,9 +3234,9 @@ fn parse_xml_tool_calls(text: &mut String, session_id: &str) -> Vec<Call> {
 
         // Remove the whole block from the text, newlines and all.
         let block_end = end + CLOSE.len();
-        let mut after = text.split_off(start);
-        let _block = after.split_off(block_end - start);
-        text.push_str(&after);
+        let mut block = text.split_off(start);
+        let rest = block.split_off(block_end - start);
+        text.push_str(&rest);
 
         let id = format!("xml-{session_id}-{}", call_index);
         call_index += 1;
