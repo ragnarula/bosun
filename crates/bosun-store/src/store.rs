@@ -347,6 +347,7 @@ CREATE TABLE IF NOT EXISTS tree_files (
   diff TEXT NOT NULL,
   UNIQUE(root_id, path)
 );
+CREATE INDEX IF NOT EXISTS idx_tree_files_root ON tree_files(root_id, id);
 CREATE TABLE IF NOT EXISTS mcp_servers (
   name TEXT PRIMARY KEY,
   url TEXT NOT NULL,
@@ -957,10 +958,9 @@ impl Store {
         &self,
         session_id: &str,
         message: &Message,
-        files: &[FileChange],
+        files: Vec<FileChange>,
     ) -> Result<i64, StoreError> {
         let message = message.clone();
-        let files = files.to_vec();
         self.with_session(session_id, move |conn, session_id| {
             let tx = transaction(conn)?;
             if !files.is_empty() {
@@ -6006,21 +6006,21 @@ mod tests {
             .append_tool_result(
                 "child-1",
                 &tool_result("file_write"),
-                &[file("new.md", FileOp::Created, Some((2, 0)), "child-1")],
+                vec![file("new.md", FileOp::Created, Some((2, 0)), "child-1")],
             )
             .await
             .unwrap();
         let mut edit = file("new.md", FileOp::Edited, Some((1, 1)), "child-1");
         edit.diff = bosun_common::crew::edit_diff("a", "c");
         store
-            .append_tool_result("child-1", &tool_result("edit"), &[edit.clone()])
+            .append_tool_result("child-1", &tool_result("edit"), vec![edit.clone()])
             .await
             .unwrap();
         store
             .append_tool_result(
                 "root-1",
                 &tool_result("shell"),
-                &[
+                vec![
                     file("gone.rs", FileOp::Deleted, None, "root-1"),
                     file("made.rs", FileOp::Created, None, "root-1"),
                 ],
@@ -6058,11 +6058,11 @@ mod tests {
             .map(|index| file(&format!("f{index}"), FileOp::Edited, None, "root-1"))
             .collect();
         store
-            .append_tool_result("root-1", &tool_result("shell"), &files[..3])
+            .append_tool_result("root-1", &tool_result("shell"), files[..3].to_vec())
             .await
             .unwrap();
         store
-            .append_tool_result("root-1", &tool_result("shell"), &files[3..])
+            .append_tool_result("root-1", &tool_result("shell"), files[3..].to_vec())
             .await
             .unwrap();
 
@@ -6091,11 +6091,55 @@ mod tests {
             .append_tool_result(
                 "root-1",
                 &tool_result("shell"),
-                &[file("a.rs", FileOp::Edited, None, "root-1")],
+                vec![file("a.rs", FileOp::Edited, None, "root-1")],
             )
             .await;
         assert!(matches!(result, Err(StoreError::Internal(_))), "{result:?}");
         assert!(store.tree_files("root-1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_tool_result_on_a_missing_session_is_session_not_found() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let result = store
+            .append_tool_result(
+                "ghost",
+                &tool_result("shell"),
+                vec![file("a.rs", FileOp::Edited, None, "ghost")],
+            )
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::SessionNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_starts_with_no_tree_files() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("original")).await.unwrap();
+        store
+            .append_tool_result(
+                "original",
+                &tool_result("shell"),
+                vec![file("a.rs", FileOp::Edited, None, "original")],
+            )
+            .await
+            .unwrap();
+        store
+            .set_state("original", SessionState::WaitingForInput)
+            .await
+            .unwrap();
+        let source = store.fork_source("original").await.unwrap().unwrap();
+        store
+            .fork_session(&session("fork"), "original", &source.window)
+            .await
+            .unwrap();
+
+        assert!(store.tree_files("fork").await.unwrap().is_empty());
+        assert_eq!(store.tree_files("original").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -6111,7 +6155,7 @@ mod tests {
             .append_tool_result(
                 "child-1",
                 &tool_result("shell"),
-                &[file("a.rs", FileOp::Edited, None, "child-1")],
+                vec![file("a.rs", FileOp::Edited, None, "child-1")],
             )
             .await
             .unwrap();

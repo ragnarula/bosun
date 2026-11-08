@@ -96,7 +96,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 
 ### Files
 
-- **The store keeps the crew's files.** A new table `tree_files` holds one row per `(root_id, path)`: `op`, `added`, `removed` (both null when only shell commands changed the path), `by`, `at_ms` and `diff`. The loop records a tool result with `Store::append_tool_result(session_id, message, files)`, which appends the message and merges each changed path into its row in one transaction. The merge is `bosun_common::crew::record_file`, the rule `crew.rs` applies today, and `diff` comes from `edit_diff`. The root id is the session's `owner_id`.
+- **The store keeps the crew's files.** A new table `tree_files` holds one row per `(root_id, path)`: `op`, `added`, `removed` (both null when only shell commands changed the path), `by_session`, `at_ms` and `diff`. The loop records a tool result with `Store::append_tool_result(session_id, message, files)`, which appends the message and merges each changed path into its row in one transaction. The merge is `bosun_common::crew::record_file`, the rule `crew.rs` applies today, and `diff` comes from `edit_diff`. The root id is the session's `owner_id`.
 - `bosun_common::crew::tool_file_changes(by, at_ms, name, args, is_error, content)` reads the paths one tool result changed, as `FileChange`s. The loop passes them to `append_tool_result`, and the reducer builds its `diff` item from the same function.
 - After a write, the store deletes the oldest rows beyond `MAX_FILES` (500) for that root. `remove_session` deletes a root's rows with the root.
 - No new `Event` variant is added. The session's `/events` Log is unchanged.

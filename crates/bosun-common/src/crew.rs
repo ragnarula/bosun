@@ -739,7 +739,9 @@ pub fn tool_file_changes(
             } else {
                 Vec::new()
             };
-            let path = args["path"].as_str().unwrap_or_default();
+            let Some(path) = args["path"].as_str() else {
+                return Vec::new();
+            };
             vec![change(path, op, Some(lines), diff)]
         }
         "shell" => content["files"]
@@ -2920,6 +2922,18 @@ mod tests {
             &json!({"error": "no match"}),
         );
         assert!(failed.is_empty(), "a failed edit changes nothing");
+        let pathless = tool_file_changes(
+            "child",
+            None,
+            "file_write",
+            &json!({"content": "a"}),
+            false,
+            &json!({"added": 1, "removed": 0}),
+        );
+        assert!(
+            pathless.is_empty(),
+            "a write that names no path changes none"
+        );
         let shell = tool_file_changes(
             "root",
             None,

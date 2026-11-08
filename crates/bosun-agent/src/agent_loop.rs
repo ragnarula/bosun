@@ -2739,9 +2739,14 @@ async fn run_turn_inner(
                     None
                 };
                 // The result names no path of an edit or a write, so the
-                // call's arguments are kept to read it from.
-                let edit_args =
-                    matches!(name.as_str(), "edit" | "file_write").then(|| args.clone());
+                // fields tool_file_changes reads are kept from the call.
+                let edit_args = match name.as_str() {
+                    "edit" => {
+                        json!({ "path": args["path"], "old": args["old"], "new": args["new"] })
+                    }
+                    "file_write" => json!({ "path": args["path"] }),
+                    _ => Value::Null,
+                };
                 let Some(mut outcome) =
                     run_tool_call(deps, session_id, &run_id, &name, args, signal).await?
                 else {
@@ -2766,7 +2771,7 @@ async fn run_turn_inner(
                     session_id,
                     Some(bosun_common::time::unix_ms(SystemTime::now())),
                     &name,
-                    edit_args.as_ref().unwrap_or(&Value::Null),
+                    &edit_args,
                     outcome.is_error,
                     &outcome.content,
                 );
@@ -2781,7 +2786,7 @@ async fn run_turn_inner(
                 };
                 let message_id = deps
                     .store
-                    .append_tool_result(session_id, &message, &files)
+                    .append_tool_result(session_id, &message, files)
                     .await?;
                 window.push((message_id, message));
                 append_tool_finished(deps, session_id, &tool_name, started, !outcome.is_error)
