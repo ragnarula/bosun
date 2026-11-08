@@ -715,6 +715,7 @@ impl Store {
                 &Event::State {
                     at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
                     state,
+                    interrupt_cause: None,
                 },
             )?;
             tx.commit().context("failed to commit state change")?;
@@ -752,6 +753,7 @@ impl Store {
                 &Event::State {
                     at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
                     state: SessionState::Interrupted,
+                    interrupt_cause: Some(cause),
                 },
             )?;
             tx.commit().context("failed to commit the interrupt")?;
@@ -2832,6 +2834,7 @@ fn record_ask_answer(
         options,
         child_id,
         answer: recorded,
+        origin,
     } = block
     else {
         return Ok(None);
@@ -2844,6 +2847,7 @@ fn record_ask_answer(
         options,
         child_id,
         answer: Some(answer.to_string()),
+        origin,
     };
     conn.execute(
         "UPDATE messages SET block = ?1 WHERE id = ?2 AND session_id = ?3",
@@ -3763,6 +3767,7 @@ mod tests {
                     options: vec![],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             )
             .await
@@ -4279,6 +4284,7 @@ mod tests {
                     options: vec!["main".into(), "pane".into()],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             )
             .await
@@ -4804,6 +4810,7 @@ mod tests {
                 &Event::State {
                     at_ms: None,
                     state: SessionState::Running,
+                    interrupt_cause: None,
                 },
             )
             .await
@@ -4906,7 +4913,11 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(
             &events[0].1,
-            Event::State { state, .. } if *state == SessionState::Interrupted
+            Event::State {
+                state: SessionState::Interrupted,
+                interrupt_cause: Some(InterruptCause::User),
+                ..
+            }
         ));
         assert!(
             events[0].1.at_ms().is_some(),
@@ -5314,6 +5325,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             child_id: Some(child_id.into()),
             answer: None,
+            origin: None,
         }
     }
 
@@ -5410,7 +5422,13 @@ mod tests {
             .append_message(
                 "root-1",
                 Role::Assistant,
-                &surfaced_ask("mid-1", "may I push?"),
+                &Block::Ask {
+                    message: "may I push?".into(),
+                    options: vec!["yes".into(), "no".into()],
+                    child_id: Some("mid-1".into()),
+                    answer: None,
+                    origin: Some("leaf-1".into()),
+                },
             )
             .await
             .unwrap();
@@ -5459,12 +5477,17 @@ mod tests {
                 Block::Ask {
                     child_id: Some(child_id),
                     answer,
+                    origin,
                     ..
-                } if child_id == "mid-1" => Some(answer),
+                } if child_id == "mid-1" => Some((answer, origin)),
                 _ => None,
             })
             .expect("the surfaced ask block exists");
-        assert_eq!(ask.as_deref(), Some("yes, push to main"));
+        assert_eq!(
+            (ask.0.as_deref(), ask.1.as_deref()),
+            (Some("yes, push to main"), Some("leaf-1")),
+            "the answered ask keeps its origin"
+        );
         assert!(store.get_pending_ask("root-1").await.unwrap().is_none());
         assert_eq!(
             store.route_answer("root-1", "again").await.unwrap(),
@@ -5491,10 +5514,16 @@ mod tests {
             2,
             "the raised ask replays as its surface and its answered form"
         );
-        let Block::Ask { answer: second, .. } = ask_events[1] else {
+        let Block::Ask {
+            answer: second,
+            origin,
+            ..
+        } = ask_events[1]
+        else {
             unreachable!("a filtered ask block");
         };
         assert_eq!(second.as_deref(), Some("yes, push to main"));
+        assert_eq!(origin.as_deref(), Some("leaf-1"));
         let answered = events
             .iter()
             .filter(|(_, event)| matches!(event, Event::Message { .. }))
@@ -5638,6 +5667,7 @@ mod tests {
                     options: vec!["a".into(), "b".into()],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             )
             .await
@@ -5695,6 +5725,7 @@ mod tests {
                     options: vec![],
                     child_id: None,
                     answer: Some("yes".into()),
+                    origin: None,
                 },
             )
             .await
@@ -5727,6 +5758,7 @@ mod tests {
                     options: vec![],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             )
             .await

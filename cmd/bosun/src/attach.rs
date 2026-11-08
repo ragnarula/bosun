@@ -293,6 +293,7 @@ impl ClientState {
                     options,
                     child_id,
                     answer: None,
+                    ..
                 } => Some(LiveAsk {
                     message: message.clone(),
                     options: options.clone(),
@@ -2942,6 +2943,7 @@ mod tests {
         let interrupted = Event::State {
             at_ms: None,
             state: SessionState::Interrupted,
+            interrupt_cause: None,
         };
         assert!(state.apply_event(1, &interrupted));
         assert_eq!(state.pending_delta, None);
@@ -2952,6 +2954,7 @@ mod tests {
         let running = Event::State {
             at_ms: None,
             state: SessionState::Running,
+            interrupt_cause: None,
         };
         assert!(state.apply_event(2, &running));
         assert_eq!(state.pending_delta, None);
@@ -3138,6 +3141,7 @@ mod tests {
                     options: vec!["a".into(), "b".into()],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             },
         };
@@ -3159,6 +3163,7 @@ mod tests {
                     options: vec!["yes".into(), "no".into()],
                     child_id: Some("explorer-1".into()),
                     answer: None,
+                    origin: None,
                 },
             },
         };
@@ -3213,6 +3218,7 @@ mod tests {
         let state = Event::State {
             at_ms: None,
             state: SessionState::WaitingForInput,
+            interrupt_cause: None,
         };
         assert_eq!(
             event_lines(&state),
@@ -3307,6 +3313,7 @@ mod tests {
         let unstamped = Event::State {
             at_ms: None,
             state: SessionState::Running,
+            interrupt_cause: None,
         };
         assert_eq!(event_lines(&unstamped)[0].at_ms, None);
     }
@@ -3357,6 +3364,7 @@ mod tests {
                 options: vec!["a".into(), "b".into()],
                 child_id: Some("explorer-1".into()),
                 answer: None,
+                origin: None,
             }),
             assistant_message(Block::Reasoning {
                 text: "thinking".into(),
@@ -3373,6 +3381,7 @@ mod tests {
             Event::State {
                 at_ms,
                 state: SessionState::Running,
+                interrupt_cause: None,
             },
             Event::Permission {
                 at_ms,
@@ -3617,6 +3626,7 @@ mod tests {
         let event = Event::State {
             at_ms: None,
             state: SessionState::Running,
+            interrupt_cause: None,
         };
         assert!(state.apply_event(5, &event));
         assert_eq!(state.last_seq, 5);
@@ -3651,6 +3661,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             child_id: Some("child-1".into()),
             answer: None,
+            origin: None,
         };
         assert!(state.apply_event(1, &ask_event(ask.clone(), Some(1_700_000_000_000))));
         assert_eq!(
@@ -3671,6 +3682,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             child_id: Some("child-1".into()),
             answer: Some("yes".into()),
+            origin: None,
         };
         assert!(state.apply_event(2, &ask_event(answered, Some(1_700_000_005_000))));
         assert_eq!(state.live_ask, None, "a resolved ask is not live");
@@ -3688,6 +3700,7 @@ mod tests {
             options: vec!["a".into(), "b".into()],
             child_id: None,
             answer: None,
+            origin: None,
         };
         assert!(state.apply_event(1, &ask_event(ask, None)));
         assert!(state.live_ask.is_some());

@@ -311,6 +311,7 @@ async fn seed_ask_session(store: &Store) {
                 options: vec!["first".into(), "second".into()],
                 child_id: Some(ASK_CHILD.into()),
                 answer: None,
+                origin: None,
             },
         )
         .await
@@ -372,6 +373,7 @@ async fn seed_pending_ask_session(store: &Store) {
             options: vec!["first".into(), "second".into()],
             child_id: Some(ASK_CHILD.into()),
             answer: None,
+            origin: None,
         },
     )
     .await;
@@ -517,6 +519,7 @@ async fn seed_kinds_session(store: &Store) {
             options: vec!["yes".into(), "no".into()],
             child_id: None,
             answer: Some("yes".into()),
+            origin: None,
         },
     )
     .await;
@@ -588,6 +591,7 @@ async fn seed_open_ask_session(store: &Store) {
             options: vec![],
             child_id: None,
             answer: None,
+            origin: None,
         },
     )
     .await;
@@ -748,6 +752,7 @@ async fn ask(store: &Store, session: &str, question: &str, child: Option<&str>) 
                 options: vec!["Pin 2.12".into(), "Move to 3".into()],
                 child_id: child.map(str::to_string),
                 answer: None,
+                origin: None,
             },
         )
         .await

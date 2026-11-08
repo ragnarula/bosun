@@ -996,24 +996,28 @@ mod tests {
     #[test]
     fn a_surfaced_question_draws_its_path_and_the_answer_to_the_leaf() {
         let mut crew = deep_crew();
-        crew.apply(6, "leaf", &ask("which db?", None, None));
+        crew.apply(6, "leaf", &ask("which db?", None, "leaf", None));
         crew.apply(
             7,
             "mid",
             &child_event("leaf", ChildEventKind::Ask, "which db?", Some("leaf")),
         );
-        crew.apply(8, "mid", &ask("which db?", Some("leaf"), None));
+        crew.apply(8, "mid", &ask("which db?", Some("leaf"), "leaf", None));
         crew.apply(
             9,
             "root",
             &child_event("mid", ChildEventKind::Ask, "which db?", Some("leaf")),
         );
-        crew.apply(10, "root", &ask("which db?", Some("mid"), None));
+        crew.apply(10, "root", &ask("which db?", Some("mid"), "leaf", None));
         let chat = texts(&chat_lines(&crew, 80)).join("\n");
         assert!(chat.contains("Researcher › Builder › Lead › You"), "{chat}");
 
         crew.apply(11, "leaf", &text(Role::User, "postgres"));
-        crew.apply(12, "root", &ask("which db?", Some("mid"), Some("postgres")));
+        crew.apply(
+            12,
+            "root",
+            &ask("which db?", Some("mid"), "leaf", Some("postgres")),
+        );
         assert_eq!(flow(&crew)[0].kind, FlowKind::Answer);
         assert_eq!(flow(&crew)[0].to, Party::Member { id: "leaf".into() });
     }
@@ -1086,7 +1090,7 @@ mod tests {
             "root",
             &child_event("child", ChildEventKind::Report, "built", None),
         );
-        crew.apply(17, "root", &ask("ship it?", None, None));
+        crew.apply(17, "root", &ask("ship it?", None, "root", None));
         crew.apply(18, "root", &text(Role::User, "yes"));
         let items: Vec<(FlowKind, Party, Party)> = flow(&crew)
             .into_iter()
@@ -1249,6 +1253,7 @@ mod tests {
             &Event::State {
                 at_ms: None,
                 state: SessionState::WaitingForInput,
+                interrupt_cause: None,
             },
         );
         crew.apply(

@@ -522,6 +522,7 @@ mod tests {
                     options: vec!["yes".into()],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             },
             Message {
@@ -768,6 +769,7 @@ mod tests {
                 options: vec!["yes".into(), "no".into()],
                 child_id: child_id.map(String::from),
                 answer: None,
+                origin: None,
             },
         };
 
@@ -811,6 +813,7 @@ mod tests {
                 options: vec!["yes".into()],
                 child_id: Some("child-1".into()),
                 answer: Some("yes, push to main".into()),
+                origin: None,
             },
         };
 
@@ -843,6 +846,7 @@ mod tests {
                 options: vec!["yes".into(), "no".into()],
                 child_id: None,
                 answer: None,
+                origin: None,
             },
         };
 

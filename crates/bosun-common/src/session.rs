@@ -196,14 +196,19 @@ pub enum Block {
         /// The direct child whose question this ask carries: a session that
         /// surfaced a child's question waits with this block at the end of
         /// its thread, and its model reads the name to know which child it
-        /// can message to answer, deny, or cancel the question. The origin
-        /// leaf the answer routes to lives on the pending-ask binding, not
-        /// here. None for a question the session asks on its own behalf.
+        /// can message to answer, deny, or cancel the question. None for a
+        /// question the session asks on its own behalf.
         /// Skipped when None, so an unbound ask serializes byte-identically
         /// to the pre-binding transcript format.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child_id: Option<String>,
         answer: Option<String>,
+        /// The session whose own question this is: the asking session for
+        /// its own question, or the origin leaf of the pending-ask binding for
+        /// one it passes on. The loop stamps it, never the model. None on an
+        /// ask stored before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     Summary {
         text: String,
@@ -322,6 +327,11 @@ pub enum Event {
     State {
         at_ms: Option<u64>,
         state: SessionState,
+        /// Why the session was interrupted, on the event that interrupts it.
+        /// None on every other state change: the session row keeps the cause
+        /// it last recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interrupt_cause: Option<InterruptCause>,
     },
     Permission {
         at_ms: Option<u64>,
@@ -551,6 +561,7 @@ mod tests {
                 options: vec!["yes".into(), "no".into()],
                 child_id: None,
                 answer: None,
+                origin: None,
             },
             Block::Summary {
                 text: "summarized".into(),
@@ -594,6 +605,7 @@ mod tests {
             options: vec!["yes".into()],
             child_id: Some("child-1".into()),
             answer: Some("yes".into()),
+            origin: Some("leaf-1".into()),
         };
         assert_round_trips(&block);
     }
@@ -606,10 +618,14 @@ mod tests {
             r#"{"kind":"ask","message":"continue?","options":[],"answer":null}"#,
         )
         .unwrap();
-        let Block::Ask { child_id, .. } = &ask else {
+        let Block::Ask {
+            child_id, origin, ..
+        } = &ask
+        else {
             panic!("expected an ask block");
         };
         assert!(child_id.is_none());
+        assert!(origin.is_none());
     }
 
     #[test]
@@ -622,6 +638,7 @@ mod tests {
             options: vec![],
             child_id: None,
             answer: None,
+            origin: None,
         })
         .unwrap();
         assert_eq!(json["kind"], "ask");
@@ -636,6 +653,7 @@ mod tests {
             options: vec![],
             child_id: Some("child-1".into()),
             answer: None,
+            origin: None,
         })
         .unwrap();
         assert_eq!(json["kind"], "ask");
@@ -680,6 +698,7 @@ mod tests {
             options: vec![],
             child_id: Some("child-1".into()),
             answer: None,
+            origin: None,
         })
         .unwrap();
         assert_eq!(json["kind"], "ask");
@@ -711,6 +730,7 @@ mod tests {
             Event::State {
                 at_ms: Some(1_700_000_000_000),
                 state: SessionState::WaitingForInput,
+                interrupt_cause: None,
             },
             Event::Permission {
                 at_ms: Some(1_700_000_000_000),
@@ -787,6 +807,7 @@ mod tests {
         let json = serde_json::to_value(Event::State {
             at_ms: Some(1_700_000_000_000),
             state: SessionState::Running,
+            interrupt_cause: None,
         })
         .unwrap();
         assert_eq!(json["kind"], "state");
@@ -858,6 +879,7 @@ mod tests {
             Event::State {
                 at_ms: Some(1_700_000_000_002),
                 state: SessionState::Running,
+                interrupt_cause: None,
             },
             Event::Permission {
                 at_ms: Some(1_700_000_000_003),

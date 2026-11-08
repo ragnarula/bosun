@@ -727,9 +727,9 @@ struct PendingCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OpenQuestion {
     item_id: String,
-    /// The member below the root that first asked it; None for the root's own
-    /// question.
-    leaf: Option<String>,
+    /// The member whose own question it is: the root, or the leaf below it
+    /// that first asked it.
+    origin: String,
 }
 
 /// What one event changed in a crew.
@@ -838,8 +838,11 @@ impl Crew {
     /// The route of the question the root passed to the reader from a member
     /// below it.
     fn question_route(&self) -> Option<QuestionRoute> {
-        let leaf = self.question.as_ref()?.leaf.as_deref()?;
-        let leaf = self.member(leaf)?;
+        let origin = &self.question.as_ref()?.origin;
+        if *origin == self.root_id {
+            return None;
+        }
+        let leaf = self.member(origin)?;
         Some(QuestionRoute {
             path: path_to_root(&self.members, &leaf.id),
             leaf_name: leaf.name.clone(),
@@ -911,12 +914,18 @@ impl Crew {
                 self.tasks = items.iter().filter_map(parse_todo).collect();
                 self.change.tasks = true;
             }
-            // The event carries no cause. The store keeps the recorded cause
-            // across later state changes, so the row's cause stays until the
-            // next poll.
-            Event::State { state, .. } => {
+            // Only an interrupt carries a cause. The store keeps the recorded
+            // cause across later state changes, so the row's cause stays.
+            Event::State {
+                state,
+                interrupt_cause,
+                ..
+            } => {
                 if let Some(view) = self.view_mut(session_id) {
                     view.session.state = *state;
+                    if interrupt_cause.is_some() {
+                        view.session.interrupt_cause = *interrupt_cause;
+                    }
                 }
                 if is_root {
                     self.chat_delta = None;
@@ -1013,8 +1022,19 @@ impl Crew {
                     options,
                     child_id,
                     answer,
+                    origin,
                 },
-            ) => self.apply_ask(id, session_id, message, options, child_id, answer, at_ms),
+            ) => {
+                // An ask stored before asks named their origin comes from
+                // the child it names, or from the member itself.
+                let origin = origin
+                    .as_deref()
+                    .or(child_id.as_deref())
+                    .unwrap_or(session_id);
+                self.apply_ask(
+                    id, session_id, message, options, child_id, origin, answer, at_ms,
+                )
+            }
             (
                 _,
                 Block::ChildEvent {
@@ -1119,6 +1139,7 @@ impl Crew {
         message: &str,
         options: &[String],
         child_id: &Option<String>,
+        origin: &str,
         answer: &Option<String>,
         at_ms: Option<u64>,
     ) {
@@ -1132,22 +1153,20 @@ impl Crew {
                     ItemBody::Question {
                         message: asked,
                         answer: slot @ None,
-                        origin,
                         ..
-                    } if written && asked == message => Some((&item.id, slot, origin.clone())),
+                    } if written && asked == message => Some((&item.id, slot)),
                     _ => None,
                 }
             });
-            if let Some((item_id, slot, origin)) = open {
+            if let Some((item_id, slot)) = open {
                 *slot = Some(answer.clone());
                 self.change.items.push(item_id.clone());
                 if is_root {
-                    let to = Party::member(origin.as_deref().unwrap_or(thread));
                     self.push_flow(
                         id,
                         thread,
                         at_ms,
-                        Flow::new(Party::You, to),
+                        Flow::new(Party::You, Party::member(origin)),
                         ItemBody::Answer {
                             text: answer.clone(),
                         },
@@ -1156,43 +1175,23 @@ impl Crew {
                 return;
             }
         }
-        // A passed-on question carries the origin of the child's ask event
-        // that raised it.
-        let leaf = child_id.as_ref().map(|child| {
-            self.items
-                .iter()
-                .rev()
-                .find_map(|item| match &item.body {
-                    ItemBody::Report {
-                        child: from,
-                        kind: ChildEventKind::Ask,
-                        origin,
-                        ..
-                    } if item.written_by(thread) && from == child => {
-                        Some(origin.clone().unwrap_or_else(|| child.clone()))
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| child.clone())
-        });
-        let origin = leaf.clone().unwrap_or_else(|| thread.to_string());
         if is_root && answer.is_none() {
             self.question = Some(OpenQuestion {
                 item_id: id.to_string(),
-                leaf,
+                origin: origin.to_string(),
             });
         }
         let question = ItemBody::Question {
             message: message.to_string(),
             options: options.to_vec(),
             raised_from: child_id.clone(),
-            origin: Some(origin.clone()),
+            origin: Some(origin.to_string()),
             answer: answer.clone(),
         };
         // A child's question to its parent is in the flow as the parent's
         // report of kind ask.
         if is_root {
-            let flow = Flow::new(Party::member(&origin), Party::You);
+            let flow = Flow::new(Party::member(origin), Party::You);
             self.push_flow(id, thread, at_ms, flow, question);
         } else {
             self.push(id, thread, at_ms, question);
@@ -1821,7 +1820,8 @@ pub mod fixtures {
         )
     }
 
-    pub fn ask(text: &str, child_id: Option<&str>, answer: Option<&str>) -> Event {
+    /// A question whose own asker is `origin`, passed on from `child_id`.
+    pub fn ask(text: &str, child_id: Option<&str>, origin: &str, answer: Option<&str>) -> Event {
         message(
             Role::Assistant,
             Block::Ask {
@@ -1829,6 +1829,7 @@ pub mod fixtures {
                 options: vec!["yes".into(), "no".into()],
                 child_id: child_id.map(str::to_string),
                 answer: answer.map(str::to_string),
+                origin: Some(origin.into()),
             },
         )
     }
@@ -1896,7 +1897,11 @@ mod tests {
     }
 
     fn state(state: SessionState) -> Event {
-        Event::State { at_ms: None, state }
+        Event::State {
+            at_ms: None,
+            state,
+            interrupt_cause: None,
+        }
     }
 
     #[test]
@@ -2055,6 +2060,29 @@ mod tests {
         );
         assert!(change.members);
         assert_eq!(crew.members[1].permission, Permission::ReadOnly);
+    }
+
+    #[test]
+    fn an_interrupt_event_shows_a_crash_before_the_next_poll() {
+        let mut crew = crew();
+        let interrupted = |cause| Event::State {
+            at_ms: None,
+            state: SessionState::Interrupted,
+            interrupt_cause: Some(cause),
+        };
+        let change = crew.apply(1, "child", &interrupted(InterruptCause::Crash));
+        assert!(change.members);
+        assert_eq!(crew.members[1].status.word, StateWord::Stopped);
+        assert_eq!(crew.members[1].interrupt_cause, Some(InterruptCause::Crash));
+
+        crew.apply(2, "child", &state(SessionState::Running));
+        assert_eq!(
+            crew.members[1].interrupt_cause,
+            Some(InterruptCause::Crash),
+            "a later state change keeps the recorded cause"
+        );
+        crew.apply(3, "child", &interrupted(InterruptCause::User));
+        assert_eq!(crew.members[1].status.word, StateWord::Done);
     }
 
     #[test]
@@ -2455,7 +2483,7 @@ mod tests {
     fn a_passed_question_asks_you_from_its_leaf_and_waits_between() {
         let mut crew = deep_crew();
         crew.apply(1, "leaf", &state(SessionState::WaitingForInput));
-        crew.apply(2, "leaf", &ask("which db?", None, None));
+        crew.apply(2, "leaf", &ask("which db?", None, "leaf", None));
         assert_eq!(
             crew.members[2].status.word,
             StateWord::Waiting,
@@ -2466,13 +2494,13 @@ mod tests {
             "mid",
             &child_event("leaf", ChildEventKind::Ask, "which db?", Some("leaf")),
         );
-        crew.apply(4, "mid", &ask("which db?", Some("leaf"), None));
+        crew.apply(4, "mid", &ask("which db?", Some("leaf"), "leaf", None));
         crew.apply(
             5,
             "root",
             &child_event("mid", ChildEventKind::Ask, "which db?", Some("leaf")),
         );
-        let change = crew.apply(6, "root", &ask("which db?", Some("mid"), None));
+        let change = crew.apply(6, "root", &ask("which db?", Some("mid"), "leaf", None));
         assert!(change.question && change.members);
 
         let question = crew.item("6").unwrap();
@@ -2506,7 +2534,11 @@ mod tests {
         // The store routes the reader's answer to the leaf and appends the
         // answered question to the root.
         crew.apply(7, "leaf", &text(Role::User, "postgres"));
-        let change = crew.apply(8, "root", &ask("which db?", Some("mid"), Some("postgres")));
+        let change = crew.apply(
+            8,
+            "root",
+            &ask("which db?", Some("mid"), "leaf", Some("postgres")),
+        );
         assert_eq!(
             change.items,
             vec!["6", "8"],
@@ -2541,14 +2573,30 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_event_without_an_origin_names_its_child() {
+    fn a_question_takes_its_leaf_from_the_asks_origin() {
+        let mut crew = deep_crew();
+        crew.apply(1, "root", &ask("which db?", Some("mid"), "leaf", None));
+        assert_eq!(question_path(&crew), vec!["leaf", "mid", "root"]);
+        assert_eq!(crew.members[2].status.word, StateWord::AsksYou);
+    }
+
+    #[test]
+    fn an_ask_without_an_origin_names_its_child() {
         let mut crew = crew();
         crew.apply(
-            1,
+            2,
             "root",
-            &child_event("child", ChildEventKind::Ask, "push?", None),
+            &message(
+                Role::Assistant,
+                Block::Ask {
+                    message: "push?".into(),
+                    options: Vec::new(),
+                    child_id: Some("child".into()),
+                    answer: None,
+                    origin: None,
+                },
+            ),
         );
-        crew.apply(2, "root", &ask("push?", Some("child"), None));
         assert_eq!(question_path(&crew), vec!["child", "root"]);
         assert_eq!(crew.members[1].status.word, StateWord::AsksYou);
 
@@ -2585,7 +2633,7 @@ mod tests {
             "root",
             &child_event("child", ChildEventKind::Report, "built", None),
         );
-        crew.apply(5, "root", &ask("ship it?", None, None));
+        crew.apply(5, "root", &ask("ship it?", None, "root", None));
         crew.apply(6, "root", &text(Role::User, "yes"));
         assert_eq!(
             newest_exchange(&crew, "child"),
@@ -2598,7 +2646,7 @@ mod tests {
         let mut crew = crew();
         crew.apply(1, "child", &text(Role::User, "build it"));
         crew.apply(2, "child", &text(Role::Assistant, "built"));
-        crew.apply(3, "child", &ask("push?", None, None));
+        crew.apply(3, "child", &ask("push?", None, "child", None));
         crew.apply(
             4,
             "root",
@@ -2664,7 +2712,7 @@ mod tests {
     #[test]
     fn the_readers_answer_joins_the_roots_own_question() {
         let mut crew = crew();
-        let change = crew.apply(1, "root", &ask("push?", None, None));
+        let change = crew.apply(1, "root", &ask("push?", None, "root", None));
         assert!(change.question);
         assert_eq!(crew.members[0].status.word, StateWord::NeedsYou);
         let question = crew.item("1").unwrap();
@@ -2996,7 +3044,7 @@ mod tests {
             "root",
             &child_event("mid", ChildEventKind::Ask, "db?", Some("mid")),
         );
-        crew.apply(7, "root", &ask("db?", Some("mid"), None));
+        crew.apply(7, "root", &ask("db?", Some("mid"), "mid", None));
         crew.apply(
             8,
             "root",

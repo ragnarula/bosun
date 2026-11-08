@@ -2172,10 +2172,10 @@ async fn run_turn_inner(
                         options,
                         // The surfaced ask names the direct child whose
                         // question it carries — the session the raiser's own
-                        // model can message to answer, deny, or cancel it. The
-                        // origin leaf stays internal, on the pending row.
+                        // model can message to answer, deny, or cancel it.
                         child_id: child_id.clone(),
                         answer: None,
+                        origin: Some(bound_leaf.clone().unwrap_or_else(|| session.id.clone())),
                     },
                 )
                 .await?;
@@ -3915,6 +3915,7 @@ fn render_block(block: &Block, ask_recipient: AskRecipient) -> String {
             options,
             child_id,
             answer,
+            ..
         } => {
             let origin = child_id
                 .as_deref()
@@ -5586,7 +5587,7 @@ mod tests {
             )),
             "the ask tool call is recorded"
         );
-        let (message, options, child_id, answer) = messages
+        let (message, options, child_id, answer, origin) = messages
             .iter()
             .find_map(|(_, message)| match &message.block {
                 Block::Ask {
@@ -5594,7 +5595,8 @@ mod tests {
                     options,
                     child_id,
                     answer,
-                } => Some((message, options, child_id, answer)),
+                    origin,
+                } => Some((message, options, child_id, answer, origin)),
                 _ => None,
             })
             .expect("an ask block is recorded");
@@ -5605,6 +5607,11 @@ mod tests {
             "a root's own ask is not bound to a child"
         );
         assert!(answer.is_none());
+        assert_eq!(
+            origin.as_deref(),
+            Some("s-ask"),
+            "a session's own ask names itself"
+        );
 
         let calls = store.model_calls("s-ask").await.unwrap();
         assert_eq!(calls.len(), 1);
@@ -5636,6 +5643,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             child_id: None,
             answer: None,
+            origin: None,
         };
         assert_eq!(
             render_block(&ask, AskRecipient::Parent),
@@ -5650,6 +5658,7 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             child_id: Some("child-1".into()),
             answer: None,
+            origin: None,
         };
         assert_eq!(
             render_block(&ask, AskRecipient::User),
@@ -15253,6 +15262,7 @@ mod tests {
                     options: vec![],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             )
             .await
@@ -15529,6 +15539,7 @@ mod tests {
                     options: vec!["yes".into(), "no".into()],
                     child_id: None,
                     answer: None,
+                    origin: None,
                 },
             )
             .await
@@ -16263,21 +16274,43 @@ mod tests {
         assert_eq!(pending.origin_leaf, "leaf-s7deep");
         assert_eq!(pending.question, "may I push?");
         let root_messages = store.messages("root-s7deep", false).await.unwrap();
-        let bound_asks: Vec<(&str, i64, &str)> = root_messages
+        let bound_asks: Vec<(&str, i64, &str, Option<&str>)> = root_messages
             .iter()
             .filter_map(|(id, message)| match &message.block {
                 Block::Ask {
                     child_id: Some(child_id),
                     message,
+                    origin,
                     ..
-                } => Some((child_id.as_str(), *id, message.as_str())),
+                } => Some((child_id.as_str(), *id, message.as_str(), origin.as_deref())),
                 _ => None,
             })
             .collect();
         assert_eq!(
             bound_asks,
-            [("mid-s7deep", root_messages.last().unwrap().0, "may I push?")],
-            "the surfaced ask block names the direct child the root can message"
+            [(
+                "mid-s7deep",
+                root_messages.last().unwrap().0,
+                "may I push?",
+                Some("leaf-s7deep")
+            )],
+            "the surfaced ask block names the direct child the root can message \
+             and the leaf whose question it is"
+        );
+        let mid_origins: Vec<Option<String>> = store
+            .messages("mid-s7deep", false)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, message)| match message.block {
+                Block::Ask { origin, .. } => Some(origin),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mid_origins,
+            [Some("leaf-s7deep".to_string())],
+            "a passed-on ask names the leaf at every level"
         );
         assert_eq!(
             pending.ask_message_id, bound_asks[0].1,
