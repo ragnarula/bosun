@@ -1,7 +1,6 @@
-//! The crew of a session tree: its members, their threads, the orders and
-//! reports between them, the task list and the files changed, built from the
-//! tree's event stream. Both the terminal client and the control plane run
-//! this reducer, so there is one copy of the rules.
+//! The crew of a session tree, built from the tree's events: its members,
+//! their threads, the orders and reports between them, the task list and the
+//! files changed. It holds no drawing code, so any client can run it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

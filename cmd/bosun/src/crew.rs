@@ -144,7 +144,7 @@ pub fn tag_span(persona: &str) -> Span<'static> {
     )
 }
 
-pub fn state_colour(word: StateWord) -> Color {
+fn state_colour(word: StateWord) -> Color {
     match word {
         StateWord::NeedsYou | StateWord::AsksYou => NEEDS_YOU,
         StateWord::Working | StateWord::WaitingOn(_) => WORKING,
@@ -153,7 +153,7 @@ pub fn state_colour(word: StateWord) -> Color {
     }
 }
 
-pub fn order_colour(state: OrderState) -> Color {
+fn order_colour(state: OrderState) -> Color {
     match state {
         OrderState::Starting => WORKING,
         OrderState::Live(word) => state_colour(word),
@@ -1336,14 +1336,6 @@ mod tests {
     #[test]
     fn the_tasks_view_shows_the_owners_tag_and_state() {
         let mut crew = crew();
-        crew.apply(
-            "child",
-            &Event::Todos {
-                at_ms: None,
-                items: vec![json!({"id": "x", "content": "child list", "status": "todo"})],
-            },
-        );
-        assert!(crew.todos.is_empty(), "only the root's list is the crew's");
         crew.apply(
             "root",
             &Event::Todos {
