@@ -676,7 +676,16 @@ pub async fn read_file_at_ref(
     git_ref: &str,
 ) -> Result<String, ToolError> {
     let resolved = resolve_path(session_dir, path)?;
-    let relative = resolved.strip_prefix(session_dir).unwrap_or(&resolved);
+    // `resolve_path` canonicalises, so the prefix to strip is the canonical
+    // folder: a folder reached through a symlink, such as macOS's `/var`,
+    // would otherwise leave an absolute path that git cannot read at a ref.
+    let root = session_dir.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize session dir {}",
+            session_dir.display()
+        )
+    })?;
+    let relative = resolved.strip_prefix(&root).unwrap_or(&resolved);
     let spec = format!("{git_ref}:{}", relative.to_string_lossy());
     let output = tokio::process::Command::new("git")
         .arg("show")
