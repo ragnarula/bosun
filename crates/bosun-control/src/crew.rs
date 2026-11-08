@@ -63,7 +63,7 @@ pub async fn crew(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<CrewView>, ApiError> {
     let root = tree_root(&state, &id).await?;
-    let (crew, _) = build_crew(&state, &root).await?;
+    let (crew, _) = build_crew(&state, &id, &root).await?;
     Ok(Json(crew.view()))
 }
 
@@ -85,7 +85,7 @@ async fn follow_crew(
     polls: CrewPolls,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
     let root = tree_root(&state, id).await?;
-    let (crew, last_seq) = build_crew(&state, &root).await?;
+    let (crew, last_seq) = build_crew(&state, id, &root).await?;
     let snapshot = frame("snapshot", &crew.view());
     let follower = CrewFollower::new(state, crew, last_seq, polls);
     let changes = stream::unfold(follower, |mut follower| async move {
@@ -137,17 +137,15 @@ async fn refresh_sessions(state: &AppState, crew: &mut Crew) -> Result<bool, Api
     Ok(true)
 }
 
-/// The crew of tree `root`, built from its session rows, then the newest
-/// `HISTORY_PAGE_MAX` messages of its events, its task list and its files.
-/// Returns the crew and the seq of the newest event read. The rows are read
-/// before the events, so each event read applies on top of a row at least as
-/// old.
-async fn build_crew(state: &AppState, root: &str) -> Result<(Crew, i64), ApiError> {
+/// The crew of tree `root`, which session `id` belongs to, built from its
+/// session rows, then the newest `HISTORY_PAGE_MAX` messages of its events,
+/// its task list and its files. Returns the crew and the seq of the newest
+/// event read. The rows are read before the events, so each event read
+/// applies on top of a row at least as old.
+async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64), ApiError> {
     let mut crew = Crew::new(root);
     if !refresh_sessions(state, &mut crew).await? {
-        return Err(ApiError::SessionNotFound {
-            id: root.to_string(),
-        });
+        return Err(ApiError::SessionNotFound { id: id.to_string() });
     }
     let page = state
         .store
@@ -322,6 +320,7 @@ impl CrewFollower {
         };
         self.last_seq = read.last_seq.unwrap_or(self.last_seq);
         if read.events.is_empty() {
+            self.subscribe_missing(Vec::new());
             return Vec::new();
         }
         let mut frames = Vec::new();
@@ -1033,7 +1032,7 @@ mod tests {
         let state = test_state(&dir);
         let store = state.store.clone();
         store.create_session(&session("root")).await.unwrap();
-        let (crew, last_seq) = build_crew(&state, "root").await.unwrap();
+        let (crew, last_seq) = build_crew(&state, "root", "root").await.unwrap();
         let mut follower = CrewFollower::new(state.clone(), crew, last_seq, EVENTS_ONLY);
 
         // The kid is no member of the crew and writes no event: only the

@@ -1561,80 +1561,88 @@ impl Store {
     /// question, and its task list counted by status. Each part reads one row
     /// or one aggregate, so a list of sessions costs a few small queries each.
     pub async fn session_overview(&self, id: &str) -> Result<SessionOverview, StoreError> {
-        self.with_session(id, move |conn, session_id| {
-            let cost: f64 = conn
-                .query_row(
-                    "SELECT COALESCE(SUM(cost), 0) FROM model_calls WHERE session_id = ?1",
-                    [session_id],
-                    |row| row.get(0),
-                )
-                .context("failed to sum the session's cost")?;
-            // The index walks back from the newest event to the first activity,
-            // and activity is most of what a working session writes.
-            let activity: Option<String> = conn
-                .query_row(
-                    "SELECT payload FROM events
+        let (overview, bad_activity) = self
+            .with_session(id, move |conn, session_id| {
+                let cost: f64 = conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(cost), 0) FROM model_calls WHERE session_id = ?1",
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .context("failed to sum the session's cost")?;
+                // The index walks back from the newest event to the first activity,
+                // and activity is most of what a working session writes.
+                let activity: Option<String> = conn
+                    .query_row(
+                        "SELECT payload FROM events
                      WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'activity'
                      ORDER BY seq DESC LIMIT 1",
-                    [session_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("failed to read the newest activity")?;
-            let activity = match activity.map(|payload| serde_json::from_str(&payload)) {
-                Some(Ok(Event::Activity { at_ms, phase })) => Some(ActivityAt { at_ms, phase }),
-                Some(Err(error)) => {
-                    warn!(
-                        session_id = %session_id,
-                        error = %error,
-                        "skipped an activity whose payload does not parse"
-                    );
-                    None
-                }
-                _ => None,
-            };
-            let newest: Option<String> = conn
-                .query_row(
-                    "SELECT block FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
-                    [session_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("failed to read the newest message")?;
-            let asking = match newest {
-                Some(block) => matches!(
-                    serde_json::from_str(&block).context("failed to parse a block")?,
-                    Block::Ask { answer: None, .. }
-                ),
-                None => false,
-            };
-            let todos: Option<String> = conn
-                .query_row(
-                    "SELECT todos FROM sessions WHERE id = ?1",
-                    [session_id],
-                    |row| row.get(0),
-                )
-                .context("failed to read the task list")?;
-            let items: Vec<Value> = match todos {
-                Some(text) => {
-                    serde_json::from_str(&text).context("failed to parse the task list")?
-                }
-                None => Vec::new(),
-            };
-            let status =
-                |wanted: &str| items.iter().filter(|item| item["status"] == wanted).count();
-            Ok(SessionOverview {
-                cost,
-                activity,
-                asking,
-                tasks: TaskCounts {
-                    total: items.len(),
-                    done: status("done"),
-                    in_progress: status("in_progress"),
-                },
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("failed to read the newest activity")?;
+                let mut bad_activity = None;
+                let activity = match activity.map(|payload| serde_json::from_str(&payload)) {
+                    Some(Ok(Event::Activity { at_ms, phase })) => Some(ActivityAt { at_ms, phase }),
+                    Some(Err(error)) => {
+                        bad_activity = Some(error.to_string());
+                        None
+                    }
+                    _ => None,
+                };
+                let newest: Option<String> = conn
+                    .query_row(
+                        "SELECT block FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("failed to read the newest message")?;
+                let asking = match newest {
+                    Some(block) => matches!(
+                        serde_json::from_str(&block).context("failed to parse a block")?,
+                        Block::Ask { answer: None, .. }
+                    ),
+                    None => false,
+                };
+                let todos: Option<String> = conn
+                    .query_row(
+                        "SELECT todos FROM sessions WHERE id = ?1",
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .context("failed to read the task list")?;
+                let items: Vec<Value> = match todos {
+                    Some(text) => {
+                        serde_json::from_str(&text).context("failed to parse the task list")?
+                    }
+                    None => Vec::new(),
+                };
+                let status =
+                    |wanted: &str| items.iter().filter(|item| item["status"] == wanted).count();
+                let overview = SessionOverview {
+                    cost,
+                    activity,
+                    asking,
+                    tasks: TaskCounts {
+                        total: items.len(),
+                        done: status("done"),
+                        in_progress: status("in_progress"),
+                    },
+                };
+                Ok((overview, bad_activity))
             })
-        })
-        .await
+            .await?;
+        // Logged after the blocking read, so the line carries the caller's span.
+        if let Some(error) = bad_activity {
+            warn!(
+                session_id = %id,
+                error = %error,
+                "skipped an activity whose payload does not parse"
+            );
+        }
+        Ok(overview)
     }
 
     /// Every persona that has an avatar row: a seed someone shuffled, or a
