@@ -111,7 +111,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
   - `tasks`: the root's task list, from `Store::todos`.
   - `files`: one entry per changed path, newest first, from `tree_files`.
   - `now`: the leading edit, or `null`.
-  - `question`: the reader's open question, `{item_id, origin, path, caption}`, or `null`. `path` lists the members from the leaf to the root.
+  - `question`: the reader's open question, `{item_id, origin, path, caption}`, or `null`. `path` lists the members from the leaf to the root. `caption` is the first line of the question, cut to 120 characters. The question comes from the root's newest message, so it is complete even when the root asked before the tail starts.
 - **Items come from a tail, and there is no scroll-back.** An item whose source is older than the tail is left out: a `diff` whose call is older, an order whose `spawn` call is older, an answer whose question is older, and a fold that started before the tail begins with the calls inside it. Tasks, files and the open question are always complete, because they do not come from the tail. The session's Log keeps the full history with paging.
 - **The reducer moves to `bosun-common`.** The model and the reducer leave `cmd/bosun/src/crew.rs` for a module `bosun_common::crew`, with `Serialize` and `Deserialize` on every type. The control plane runs it. The terminal client keeps only its drawing code and reads the same types from the wire. The pane's `crew.js` keeps only its drawing code.
 
@@ -231,7 +231,7 @@ No command or flag changes. `bosun open`, `bosun list`, `bosun map`, `bosun clon
   - `2026-10-08-push-notifications-from-the-control-plane.md`: the push routes move under `/api/v1/`.
 - **`docs/developer/error-handling.md`** shows the plain-text error response, and changes to the JSON format.
 - **Bounded cost.** A connection holds one crew, capped as the terminal client caps it today: `MAX_CHAT_ENTRIES` (5,000) items, `MAX_FILES` (500) paths and `MAX_DIFF_LINES` lines per diff, the oldest dropping first. It holds one `broadcast` receiver per live member, and runs the session poll every 2 seconds. A `file` frame carries one path, never the whole list.
-- **Fault isolation.** A crew is built per connection. An event the reducer cannot read is skipped and logged at `warn` with `session_id` and `seq`. It does not end the stream or touch another crew.
+- **Fault isolation.** A crew is built per connection. The store skips an event whose payload does not parse and logs it at `warn` with `session_id` and `seq`, for every reader of events: the crew, `/events`, `/tree-events` and the history routes. A cursor moves past the skipped row, so it is logged once per read and does not end the stream or touch another crew.
 - **The engineering principles.** The reducer stays plain functions over plain data, as in `crew.rs` today, with no service object.
 - **The pane principles.** `docs/developer/web-ui-principles.md` is unchanged. The pane draws the same views. The terminal client's words change to the pane's.
 
@@ -272,7 +272,7 @@ As a UI implementor, I want to read a crew in one request and follow it on one s
 - Every 2 seconds it reads the tree's session rows and overviews again, computes every member, and sends a `members` frame when the list changed, including when a row is gone. When the root's row is gone, it sends `ended` and closes the stream.
 - After it applies an `edit`, `file_write` or `shell` result, it reads those paths from `tree_files` and sends a `file` frame for each.
 - It subscribes to every member's live output at start, to a child's when the `spawn` result names it, and on each poll to any member without a receiver. It sends `delta` frames.
-- An event the reducer cannot read is skipped and logged at `warn` with `session_id` and `seq`. The stream continues.
+- An event whose payload does not parse is skipped by the store and logged at `warn` with `session_id` and `seq`, also for `/events`, `/tree-events` and the history routes. The cursor moves past it, and the stream continues. A session overview skips an activity that does not parse in the same way.
 - Tests: a snapshot of a crew with a child, a grandchild, an order, a report, an open question, tasks and files. One frame per change. An `Activity` event gives a `members` frame before the next session poll, and several events in one poll give one `members` frame. A reconnect gets a new snapshot. A spawned child's deltas arrive from its first one. A stopped subtree gives a `members` frame without its members. A stopped root gives `ended`. A bad event is skipped.
 - Note: the crew is built per connection, so two clients on one crew run the reducer twice. See [Revisit when](#revisit-when).
 - Note: `/sessions/{id}/tree-events` and `/sessions/{id}/tree-history` stay in this story, because the pane and the terminal client still read them. S4 removes them once both clients read the crew stream.

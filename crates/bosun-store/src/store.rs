@@ -187,11 +187,22 @@ pub struct ScopedEvent {
     pub event: Event,
 }
 
+/// A scope's events in seq order. `last_seq` is the newest seq read, counting
+/// the rows skipped because their payload does not parse, so a cursor set to
+/// it moves past them. None when no row was read.
+#[derive(Debug, Clone)]
+pub struct ScopedEvents {
+    pub events: Vec<ScopedEvent>,
+    pub last_seq: Option<i64>,
+}
+
 /// A page of a scope's events, as `EventsPage` is for one session.
 #[derive(Debug, Clone)]
 pub struct ScopedEventsPage {
     pub events: Vec<ScopedEvent>,
     pub more: bool,
+    /// As `ScopedEvents::last_seq`.
+    pub last_seq: Option<i64>,
 }
 
 /// What routing a user's answer to a pending raised ask did.
@@ -692,6 +703,27 @@ impl Store {
         .await
     }
 
+    /// The sessions of the tree `root_id`, the root included, ordered by id.
+    pub async fn tree_sessions(&self, root_id: &str) -> Result<Vec<Session>, StoreError> {
+        let root_id = root_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE owner_id = ?1 ORDER BY id"
+                ))
+                .context("failed to prepare the tree's session query")?;
+            let mut rows = stmt
+                .query([root_id])
+                .context("failed to query the tree's sessions")?;
+            let mut sessions = Vec::new();
+            while let Some(row) = rows.next().context("failed to read session row")? {
+                sessions.push(session_from_row(row)?);
+            }
+            Ok(sessions)
+        })
+        .await
+    }
+
     /// The sessions `parent_id` spawned, ordered by id. The loop reads this
     /// per wake to build the parent's manifest of live children.
     pub async fn child_sessions(&self, parent_id: &str) -> Result<Vec<Session>, StoreError> {
@@ -1030,6 +1062,7 @@ impl Store {
             .scoped_events_after(EventScope::Session(session_id.to_string()), after)
             .await?;
         Ok(events
+            .events
             .into_iter()
             .map(|event| (event.seq, event.event))
             .collect())
@@ -1042,21 +1075,49 @@ impl Store {
         &self,
         scope: EventScope,
         after: i64,
-    ) -> Result<Vec<ScopedEvent>, StoreError> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT seq, session_id, payload FROM events
-                     WHERE {} AND seq > ?2 ORDER BY seq",
-                    scope.filter()
-                ))
-                .context("failed to prepare event query")?;
-            let mut rows = stmt
-                .query(params![scope.key(), after])
-                .context("failed to query events")?;
-            read_scoped_events(&mut rows)
+    ) -> Result<ScopedEvents, StoreError> {
+        let read = self
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT seq, session_id, payload FROM events
+                         WHERE {} AND seq > ?2 ORDER BY seq",
+                        scope.filter()
+                    ))
+                    .context("failed to prepare event query")?;
+                let mut rows = stmt
+                    .query(params![scope.key(), after])
+                    .context("failed to query events")?;
+                read_event_rows(&mut rows)
+            })
+            .await?;
+        read.log_skipped();
+        Ok(ScopedEvents {
+            events: read.events,
+            last_seq: read.last_seq,
         })
-        .await
+    }
+
+    /// The newest message event of session `id`, with its seq.
+    pub async fn newest_message_event(&self, id: &str) -> Result<Option<ScopedEvent>, StoreError> {
+        let id = id.to_string();
+        let read = self
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, session_id, payload FROM events
+                         WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'message'
+                         ORDER BY seq DESC LIMIT 1",
+                    )
+                    .context("failed to prepare the newest message query")?;
+                let mut rows = stmt
+                    .query([id])
+                    .context("failed to query the newest message")?;
+                read_event_rows(&mut rows)
+            })
+            .await?;
+        read.log_skipped();
+        Ok(read.events.into_iter().next())
     }
 
     /// The last `messages` message events before `before`, and every other
@@ -1101,45 +1162,51 @@ impl Store {
     ) -> Result<ScopedEventsPage, StoreError> {
         let before = before.unwrap_or(i64::MAX);
         let offset = i64::try_from(messages.max(1) - 1).unwrap_or(i64::MAX);
-        self.with_conn(move |conn| {
-            let filter = scope.filter();
-            let key = scope.key();
-            // The page starts at the oldest message it holds. When the scope
-            // has fewer messages than the page, it starts at the first event.
-            let start: Option<i64> = conn
-                .query_row(
-                    &format!(
-                        "SELECT seq FROM events
+        let (read, more) = self
+            .with_conn(move |conn| {
+                let filter = scope.filter();
+                let key = scope.key();
+                // The page starts at the oldest message it holds. When the scope
+                // has fewer messages than the page, it starts at the first event.
+                let start: Option<i64> = conn
+                    .query_row(
+                        &format!(
+                            "SELECT seq FROM events
                          WHERE {filter} AND seq < ?2
                            AND json_extract(payload, '$.kind') = 'message'
                          ORDER BY seq DESC LIMIT 1 OFFSET ?3"
-                    ),
-                    params![key, before, offset],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("failed to find the page's first message")?;
-            let start = start.unwrap_or(0);
-            let more: bool = conn
-                .query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM events WHERE {filter} AND seq < ?2)"),
-                    params![key, start],
-                    |row| row.get(0),
-                )
-                .context("failed to check for older events")?;
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT seq, session_id, payload FROM events
+                        ),
+                        params![key, before, offset],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("failed to find the page's first message")?;
+                let start = start.unwrap_or(0);
+                let more: bool = conn
+                    .query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM events WHERE {filter} AND seq < ?2)"),
+                        params![key, start],
+                        |row| row.get(0),
+                    )
+                    .context("failed to check for older events")?;
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT seq, session_id, payload FROM events
                      WHERE {filter} AND seq >= ?2 AND seq < ?3 ORDER BY seq"
-                ))
-                .context("failed to prepare event page query")?;
-            let mut rows = stmt
-                .query(params![key, start, before])
-                .context("failed to query event page")?;
-            let events = read_scoped_events(&mut rows)?;
-            Ok(ScopedEventsPage { events, more })
+                    ))
+                    .context("failed to prepare event page query")?;
+                let mut rows = stmt
+                    .query(params![key, start, before])
+                    .context("failed to query event page")?;
+                Ok((read_event_rows(&mut rows)?, more))
+            })
+            .await?;
+        read.log_skipped();
+        Ok(ScopedEventsPage {
+            events: read.events,
+            more,
+            last_seq: read.last_seq,
         })
-        .await
     }
 
     /// Returns the session's messages with their row ids, in insertion order.
@@ -1514,14 +1581,17 @@ impl Store {
                 )
                 .optional()
                 .context("failed to read the newest activity")?;
-            let activity = match activity {
-                Some(payload) => match serde_json::from_str(&payload)
-                    .context("failed to parse an activity event")?
-                {
-                    Event::Activity { at_ms, phase } => Some(ActivityAt { at_ms, phase }),
-                    _ => None,
-                },
-                None => None,
+            let activity = match activity.map(|payload| serde_json::from_str(&payload)) {
+                Some(Ok(Event::Activity { at_ms, phase })) => Some(ActivityAt { at_ms, phase }),
+                Some(Err(error)) => {
+                    warn!(
+                        session_id = %session_id,
+                        error = %error,
+                        "skipped an activity whose payload does not parse"
+                    );
+                    None
+                }
+                _ => None,
             };
             let newest: Option<String> = conn
                 .query_row(
@@ -3080,30 +3150,53 @@ fn ensure_mcp_server_exists(conn: &rusqlite::Connection, name: &str) -> Result<(
     }
 }
 
-/// Reads `seq, session_id, payload` rows into events.
-/// Reads event rows in order. A row whose payload does not parse is skipped,
-/// so one bad row does not stop every later read of its scope.
-fn read_scoped_events(rows: &mut rusqlite::Rows<'_>) -> Result<Vec<ScopedEvent>, anyhow::Error> {
-    let mut events = Vec::new();
-    while let Some(row) = rows.next().context("failed to read event row")? {
-        let seq: i64 = row.get("seq")?;
-        let session_id: String = row.get("session_id")?;
-        let payload: String = row.get("payload")?;
-        match serde_json::from_str(&payload) {
-            Ok(event) => events.push(ScopedEvent {
-                seq,
-                session_id,
-                event,
-            }),
-            Err(error) => warn!(
+/// Event rows as `read_event_rows` read them.
+struct EventRows {
+    events: Vec<ScopedEvent>,
+    last_seq: Option<i64>,
+    /// The rows whose payload does not parse: seq, session and the error.
+    skipped: Vec<(i64, String, String)>,
+}
+
+impl EventRows {
+    /// Logs the skipped rows. It runs after the blocking read returns, so the
+    /// lines carry the caller's span.
+    fn log_skipped(&self) {
+        for (seq, session_id, error) in &self.skipped {
+            warn!(
                 session_id = %session_id,
                 seq,
                 error = %error,
                 "skipped an event whose payload does not parse"
-            ),
+            );
         }
     }
-    Ok(events)
+}
+
+/// Reads event rows in order. A row whose payload does not parse is skipped,
+/// so one bad row does not stop every later read of its scope, and its seq
+/// still counts in `last_seq`, so a cursor moves past it.
+fn read_event_rows(rows: &mut rusqlite::Rows<'_>) -> Result<EventRows, anyhow::Error> {
+    let mut read = EventRows {
+        events: Vec::new(),
+        last_seq: None,
+        skipped: Vec::new(),
+    };
+    while let Some(row) = rows.next().context("failed to read event row")? {
+        let seq: i64 = row.get("seq")?;
+        let session_id: String = row.get("session_id")?;
+        let payload: String = row.get("payload")?;
+        read.last_seq = Some(seq);
+        match serde_json::from_str(&payload) {
+            Ok(event) => read.events.push(ScopedEvent {
+                seq,
+                session_id,
+                event,
+            }),
+            Err(error) => read.skipped.push((seq, session_id, error.to_string())),
+        }
+    }
+    Ok(read)
 }
 
 /// Whether `column` is one of `table`'s columns, for additive migrations.
@@ -3793,7 +3886,8 @@ mod tests {
         let events = store
             .scoped_events_after(EventScope::Tree("root".into()), 0)
             .await
-            .unwrap();
+            .unwrap()
+            .events;
         let read: Vec<(i64, &str)> = events
             .iter()
             .map(|event| (event.seq, event.session_id.as_str()))
@@ -3803,7 +3897,8 @@ mod tests {
         let after = store
             .scoped_events_after(EventScope::Tree("root".into()), 1)
             .await
-            .unwrap();
+            .unwrap()
+            .events;
         assert_eq!(after.len(), 1, "the cursor is the global seq");
         assert_eq!(after[0].session_id, "kid");
     }
@@ -3830,11 +3925,159 @@ mod tests {
 
         let scope = EventScope::Tree("root".into());
         let after = store.scoped_events_after(scope.clone(), 0).await.unwrap();
-        let seqs: Vec<i64> = after.iter().map(|event| event.seq).collect();
+        let seqs: Vec<i64> = after.events.iter().map(|event| event.seq).collect();
         assert_eq!(seqs, [2]);
         let page = store.scoped_events_page(scope, None, 5).await.unwrap();
         let seqs: Vec<i64> = page.events.iter().map(|event| event.seq).collect();
         assert_eq!(seqs, [2]);
+    }
+
+    /// Writes a payload that is not an event.
+    async fn write_bad_event(store: &Store, session_id: &str) {
+        let session_id = session_id.to_string();
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO events (session_id, payload) VALUES (?1, '{\"kind\":\"nope\"}')",
+                    [session_id],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A writer the log subscriber shares with the test that reads it.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_newest_event_moves_the_cursor_past_it_and_is_logged_once() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .append_message("root", Role::User, &Block::Text { text: "go".into() })
+            .await
+            .unwrap();
+        write_bad_event(&store, "root").await;
+        let scope = EventScope::Tree("root".into());
+
+        let page = store
+            .scoped_events_page(scope.clone(), None, 5)
+            .await
+            .unwrap();
+        assert_eq!((page.events.len(), page.last_seq), (1, Some(2)));
+        let read = store.scoped_events_after(scope.clone(), 1).await.unwrap();
+        assert_eq!((read.events.len(), read.last_seq), (0, Some(2)));
+        let read = store.scoped_events_after(scope.clone(), 2).await.unwrap();
+        assert_eq!((read.events.len(), read.last_seq), (0, None));
+        store
+            .append_message(
+                "root",
+                Role::User,
+                &Block::Text {
+                    text: "more".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let read = store.scoped_events_after(scope, 2).await.unwrap();
+        let seqs: Vec<i64> = read.events.iter().map(|event| event.seq).collect();
+        assert_eq!((seqs, read.last_seq), (vec![3], Some(3)));
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<&str> = log.lines().filter(|line| line.contains(" WARN ")).collect();
+        assert_eq!(
+            warnings.len(),
+            2,
+            "one for the page, one for the poll: {log}"
+        );
+        assert!(
+            warnings[0].contains("seq=2") && warnings[0].contains("session_id=root"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_lists_its_own_sessions_only() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .create_session(&child_session("kid", "root"))
+            .await
+            .unwrap();
+        store.create_session(&session("other")).await.unwrap();
+        let ids: Vec<String> = store
+            .tree_sessions("root")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(ids, ["kid", "root"]);
+    }
+
+    #[tokio::test]
+    async fn the_newest_message_event_is_read_with_its_seq() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root")).await.unwrap();
+        assert!(store.newest_message_event("root").await.unwrap().is_none());
+        for text in ["one", "two"] {
+            store
+                .append_message("root", Role::User, &Block::Text { text: text.into() })
+                .await
+                .unwrap();
+        }
+        store
+            .set_todos("root", &[json!({ "content": "a", "status": "todo" })])
+            .await
+            .unwrap();
+        let newest = store.newest_message_event("root").await.unwrap().unwrap();
+        assert_eq!(newest.seq, 2);
+        assert!(matches!(
+            newest.event,
+            Event::Message { message: Message { block: Block::Text { text }, .. }, .. } if text == "two"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_overview_skips_an_activity_that_does_not_parse() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO events (session_id, payload) VALUES ('root', '{\"kind\":\"activity\",\"at_ms\":\"x\"}')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let overview = store.session_overview("root").await.unwrap();
+        assert_eq!(overview.activity, None);
     }
 
     #[tokio::test]

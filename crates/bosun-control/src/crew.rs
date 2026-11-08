@@ -16,6 +16,7 @@ use axum::response::sse::Sse;
 use bosun_common::crew::Crew;
 use bosun_common::crew::CrewView;
 use bosun_common::crew::ItemBody;
+use bosun_common::crew::Member;
 use bosun_common::crew::PersonaLook;
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Block;
@@ -43,8 +44,17 @@ use crate::api::HISTORY_PAGE_MAX;
 use crate::api::persona_summaries;
 use crate::api::session_view;
 
-/// How often the crew stream reads the tree's session rows again.
-const SESSIONS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a crew stream reads the tree's events, and its session rows.
+#[derive(Debug, Clone, Copy)]
+struct CrewPolls {
+    events: Duration,
+    sessions: Duration,
+}
+
+const CREW_POLLS: CrewPolls = CrewPolls {
+    events: EVENTS_POLL_INTERVAL,
+    sessions: Duration::from_secs(2),
+};
 
 /// The crew of the tree session `id` belongs to.
 #[instrument(skip(state))]
@@ -66,21 +76,18 @@ pub async fn crew_stream(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let root = tree_root(&state, &id).await?;
+    follow_crew(state, &id, CREW_POLLS).await
+}
+
+async fn follow_crew(
+    state: Arc<AppState>,
+    id: &str,
+    polls: CrewPolls,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
+    let root = tree_root(&state, id).await?;
     let (crew, last_seq) = build_crew(&state, &root).await?;
     let snapshot = frame("snapshot", &crew.view());
-    let mut follower = CrewFollower {
-        sent_members: members_json(&crew),
-        crew,
-        last_seq,
-        live: SelectAll::new(),
-        live_members: HashSet::new(),
-        events_tick: ticks(EVENTS_POLL_INTERVAL),
-        sessions_tick: ticks(SESSIONS_POLL_INTERVAL),
-        ended: false,
-        state,
-    };
-    follower.subscribe_missing(Vec::new());
+    let follower = CrewFollower::new(state, crew, last_seq, polls);
     let changes = stream::unfold(follower, |mut follower| async move {
         let frames = follower.next_frames().await?;
         Some((stream::iter(frames), follower))
@@ -100,10 +107,8 @@ async fn tree_root(state: &AppState, id: &str) -> Result<String, ApiError> {
 /// The sessions of tree `root` with their overviews.
 async fn tree_views(state: &AppState, root: &str) -> Result<Vec<SessionView>, ApiError> {
     let mut views = Vec::new();
-    for session in state.store.list_sessions().await? {
-        if session.owner_id == root {
-            views.push(session_view(state, session).await?);
-        }
+    for session in state.store.tree_sessions(root).await? {
+        views.push(session_view(state, session).await?);
     }
     Ok(views)
 }
@@ -120,34 +125,58 @@ async fn persona_looks(state: &AppState) -> Result<Vec<PersonaLook>, ApiError> {
         .collect())
 }
 
-/// Reads the tree's session rows into the crew's members.
-async fn refresh_sessions(state: &AppState, crew: &mut Crew) -> Result<(), ApiError> {
+/// Reads the tree's session rows into the crew's members. Returns false, and
+/// leaves the crew as it was, when the root's row is gone.
+async fn refresh_sessions(state: &AppState, crew: &mut Crew) -> Result<bool, ApiError> {
     let personas = persona_looks(state).await?;
     let views = tree_views(state, &crew.root_id).await?;
+    if !views.iter().any(|view| view.session.id == crew.root_id) {
+        return Ok(false);
+    }
     crew.set_sessions(&views, state.default_persona.as_deref(), &personas);
-    Ok(())
+    Ok(true)
 }
 
 /// The crew of tree `root`, built from its session rows, then the newest
 /// `HISTORY_PAGE_MAX` messages of its events, its task list and its files.
-/// Returns the crew and the seq of the newest event it applied. The rows are
-/// read before the events, so each event read applies on top of a row at
-/// least as old.
+/// Returns the crew and the seq of the newest event read. The rows are read
+/// before the events, so each event read applies on top of a row at least as
+/// old.
 async fn build_crew(state: &AppState, root: &str) -> Result<(Crew, i64), ApiError> {
     let mut crew = Crew::new(root);
-    refresh_sessions(state, &mut crew).await?;
+    if !refresh_sessions(state, &mut crew).await? {
+        return Err(ApiError::SessionNotFound {
+            id: root.to_string(),
+        });
+    }
     let page = state
         .store
         .scoped_events_page(EventScope::Tree(root.to_string()), None, HISTORY_PAGE_MAX)
         .await?;
-    let mut last_seq = 0;
+    // The root's open question is its newest message, and the rest of the
+    // tree can write a whole page after it.
+    if let Some(newest) = state.store.newest_message_event(root).await?
+        && is_open_ask(&newest.event)
+        && page
+            .events
+            .first()
+            .is_none_or(|first| newest.seq < first.seq)
+    {
+        crew.apply(newest.seq, root, &newest.event);
+    }
     for event in &page.events {
         crew.apply(event.seq, &event.session_id, &event.event);
-        last_seq = event.seq;
     }
     crew.set_tasks(&state.store.todos(root).await?);
     crew.set_files(state.store.tree_files(root).await?);
-    Ok((crew, last_seq))
+    Ok((crew, page.last_seq.unwrap_or(0)))
+}
+
+fn is_open_ask(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Message { message, .. } if matches!(message.block, Block::Ask { answer: None, .. })
+    )
 }
 
 /// One SSE frame: its type in the `event:` field, and its body as JSON.
@@ -156,10 +185,6 @@ fn frame(kind: &'static str, body: &impl Serialize) -> SseEvent {
         .event(kind)
         .json_data(body)
         .expect("a crew frame serializes")
-}
-
-fn members_json(crew: &Crew) -> String {
-    serde_json::to_string(&crew.members).expect("crew members serialize")
 }
 
 fn ticks(period: Duration) -> Interval {
@@ -230,7 +255,7 @@ struct CrewFollower {
     crew: Crew,
     last_seq: i64,
     /// The member list as the last `members` frame sent it.
-    sent_members: String,
+    sent_members: Vec<Member>,
     live: SelectAll<BoxStream<'static, Live>>,
     /// The members `live` holds a receiver for.
     live_members: HashSet<String>,
@@ -240,6 +265,24 @@ struct CrewFollower {
 }
 
 impl CrewFollower {
+    /// Follows `crew` from the event after `last_seq`, subscribed to every
+    /// member's live output.
+    fn new(state: Arc<AppState>, crew: Crew, last_seq: i64, polls: CrewPolls) -> Self {
+        let mut follower = CrewFollower {
+            sent_members: crew.members.clone(),
+            crew,
+            last_seq,
+            live: SelectAll::new(),
+            live_members: HashSet::new(),
+            events_tick: ticks(polls.events),
+            sessions_tick: ticks(polls.sessions),
+            ended: false,
+            state,
+        };
+        follower.subscribe_missing(Vec::new());
+        follower
+    }
+
     /// The frames of the next change, or None once the stream has ended.
     async fn next_frames(&mut self) -> Option<Vec<SseEvent>> {
         if self.ended {
@@ -265,23 +308,26 @@ impl CrewFollower {
 
     async fn poll_events(&mut self) -> Vec<SseEvent> {
         let root = self.crew.root_id.clone();
-        let events = match self
+        let read = match self
             .state
             .store
             .scoped_events_after(EventScope::Tree(root.clone()), self.last_seq)
             .await
         {
-            Ok(events) => events,
+            Ok(read) => read,
             Err(error) => {
                 warn!(root_id = %root, error = %error.display_chain(), "failed to read the crew's events");
                 return Vec::new();
             }
         };
+        self.last_seq = read.last_seq.unwrap_or(self.last_seq);
+        if read.events.is_empty() {
+            return Vec::new();
+        }
         let mut frames = Vec::new();
         let mut files_changed = false;
         let mut writers = Vec::new();
-        for event in events {
-            self.last_seq = event.seq;
+        for event in read.events {
             let change = self.crew.apply(event.seq, &event.session_id, &event.event);
             files_changed |= changes_files(&event.event);
             let mut sent = HashSet::new();
@@ -340,15 +386,7 @@ impl CrewFollower {
 
     async fn poll_sessions(&mut self) -> Vec<SseEvent> {
         let root = self.crew.root_id.clone();
-        let result = async {
-            if self.state.store.get_session(&root).await?.is_none() {
-                return Ok(false);
-            }
-            refresh_sessions(&self.state, &mut self.crew).await?;
-            Ok::<_, ApiError>(true)
-        }
-        .await;
-        match result {
+        match refresh_sessions(&self.state, &mut self.crew).await {
             Ok(true) => {}
             Ok(false) => {
                 self.ended = true;
@@ -365,13 +403,11 @@ impl CrewFollower {
 
     /// A `members` frame when the member list differs from the last one sent.
     fn members_frame(&mut self) -> Option<SseEvent> {
-        let members = members_json(&self.crew);
-        if members == self.sent_members {
+        if self.crew.members == self.sent_members {
             return None;
         }
-        let frame = SseEvent::default().event("members").data(&members);
-        self.sent_members = members;
-        Some(frame)
+        self.sent_members = self.crew.members.clone();
+        Some(frame("members", &self.sent_members))
     }
 
     /// Subscribes to the live output of every member, and of each session in
@@ -506,6 +542,35 @@ mod tests {
             }
             frames
         }
+    }
+
+    /// Polls that never read the session rows while a test runs, so only the
+    /// event poll sends frames.
+    const EVENTS_ONLY: CrewPolls = CrewPolls {
+        events: EVENTS_POLL_INTERVAL,
+        sessions: Duration::from_secs(3600),
+    };
+
+    /// Serves the crew stream with `polls`.
+    async fn serve_polls(state: Arc<AppState>, polls: CrewPolls) -> SocketAddr {
+        let app =
+            axum::Router::new()
+                .route(
+                    "/api/v1/sessions/{id}/crew/stream",
+                    axum::routing::get(
+                        move |State(state): State<Arc<AppState>>,
+                              AxumPath(id): AxumPath<String>| async move {
+                            follow_crew(state, &id, polls).await
+                        },
+                    ),
+                )
+                .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
     }
 
     fn kinds(frames: &[Frame]) -> Vec<&str> {
@@ -687,7 +752,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve_polls(state, EVENTS_ONLY).await;
         store.create_session(&session("root")).await.unwrap();
         let mut frames = Frames::open(addr, "root").await;
         assert_eq!(kinds(&frames.until(|f| !f.is_empty()).await), ["snapshot"]);
@@ -735,8 +800,7 @@ mod tests {
         assert_eq!(read[1].data["origin"], "root");
         assert_eq!(read[2].data[0]["status"]["word"], "needs you");
 
-        // The session poll finds the rows as the events left them.
-        assert!(frames.during(Duration::from_millis(2500)).await.is_empty());
+        assert!(frames.during(Duration::from_millis(700)).await.is_empty());
     }
 
     #[tokio::test]
@@ -771,7 +835,7 @@ mod tests {
         );
 
         let read = frames.until(|f| !f.is_empty()).await;
-        assert!(opened.elapsed() < SESSIONS_POLL_INTERVAL);
+        assert!(opened.elapsed() < CREW_POLLS.sessions);
         assert_eq!(kinds(&read), ["members"]);
         assert_eq!(read[0].data[0]["status"]["caption"], "editing c.rs");
         assert!(
@@ -814,11 +878,11 @@ mod tests {
             text_chunk("one"),
             text_chunk("two"),
         ]])));
-        let (provider, _, _) = delayed_scripted_provider(scripts, Duration::from_secs(1)).await;
+        let (provider, _, _) = delayed_scripted_provider(scripts, Duration::ZERO).await;
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
         let store = state.store.clone();
-        let addr = serve(state.clone()).await;
+        let addr = serve_polls(state.clone(), EVENTS_ONLY).await;
         store.create_session(&session("root")).await.unwrap();
         let mut frames = Frames::open(addr, "root").await;
         frames.until(|f| !f.is_empty()).await;
@@ -848,6 +912,12 @@ mod tests {
             content: json!({ "child_id": "kid" }),
         };
         say(&store, "root", Role::User, spawned).await;
+        frames
+            .until(|f| {
+                f.iter()
+                    .any(|frame| frame.kind == "item" && frame.data["child"] == "kid")
+            })
+            .await;
         say(&store, "kid", Role::User, text("check")).await;
         state.loops.wake("kid");
 
@@ -899,7 +969,8 @@ mod tests {
         let addr = serve(state).await;
         store.create_session(&session("root")).await.unwrap();
         let bad = r#"{"kind":"nope"}"#.to_string();
-        write_events(&dir, "root", std::slice::from_ref(&bad));
+        let bad_activity = r#"{"kind":"activity","at_ms":"x"}"#.to_string();
+        write_events(&dir, "root", &[bad.clone(), bad_activity]);
         let response = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
             .await
             .unwrap();
@@ -912,5 +983,88 @@ mod tests {
         let read = frames.until(|f| !f.is_empty()).await;
         assert_eq!(kinds(&read), ["item"]);
         assert_eq!(read[0].data["text"], "after");
+    }
+
+    #[tokio::test]
+    async fn the_roots_open_question_is_complete_behind_a_full_page() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .create_session(&child_session("kid", "root"))
+            .await
+            .unwrap();
+        let ask = Block::Ask {
+            message: "which db?\nsee the notes".into(),
+            options: Vec::new(),
+            child_id: None,
+            answer: None,
+            origin: Some("root".into()),
+        };
+        say(&store, "root", Role::Assistant, ask).await;
+        for index in 0..HISTORY_PAGE_MAX + 1 {
+            say(&store, "kid", Role::Assistant, text(&format!("m{index}"))).await;
+        }
+
+        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            (&crew["question"]["item_id"], &crew["question"]["caption"]),
+            (&json!("1"), &json!("which db?"))
+        );
+        assert_eq!(crew["question"]["path"], json!(["root"]));
+        assert_eq!(crew["members"][0]["status"]["word"], "needs you");
+        let mut frames = Frames::open(addr, "root").await;
+        let snapshot = frames.until(|f| !f.is_empty()).await.remove(0);
+        assert_eq!(snapshot.data["question"], crew["question"]);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_result_subscribes_to_the_child_it_names() {
+        let scripts = Arc::new(Mutex::new(VecDeque::new()));
+        let (provider, _, _) = delayed_scripted_provider(scripts, Duration::ZERO).await;
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        store.create_session(&session("root")).await.unwrap();
+        let (crew, last_seq) = build_crew(&state, "root").await.unwrap();
+        let mut follower = CrewFollower::new(state.clone(), crew, last_seq, EVENTS_ONLY);
+
+        // The kid is no member of the crew and writes no event: only the
+        // spawn result names it.
+        store
+            .create_session(&child_session("kid", "root"))
+            .await
+            .unwrap();
+        state.loops.start(
+            "kid",
+            store.clone(),
+            openai_provider(provider),
+            state.tunnels.clone(),
+            "test",
+        );
+        let spawn = Block::ToolCall {
+            id: "c1".into(),
+            name: "spawn".into(),
+            args: json!({ "persona": "reviewer", "instructions": "check" }),
+            continues_completion: false,
+        };
+        say(&store, "root", Role::Assistant, spawn).await;
+        let spawned = Block::ToolResult {
+            id: "c1".into(),
+            name: "spawn".into(),
+            is_error: false,
+            content: json!({ "child_id": "kid" }),
+        };
+        say(&store, "root", Role::User, spawned).await;
+        follower.poll_events().await;
+        assert!(follower.live_members.contains("kid"));
+        state.loops.stop("kid");
     }
 }

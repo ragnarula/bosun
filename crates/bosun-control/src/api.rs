@@ -2421,27 +2421,28 @@ async fn scoped_stream(
 
     // A cursor always wins over `tail`: a reconnect resumes where it left off
     // rather than replaying the tail again.
-    let (history, replayed) = match (cursor, query.tail) {
+    let (history, replayed, read_to) = match (cursor, query.tail) {
         (None, Some(tail)) => {
             let page = state
                 .store
                 .scoped_events_page(scope.clone(), None, tail.min(HISTORY_PAGE_MAX))
                 .await?;
             let before = page.events.first().map(|event| event.seq);
-            (Some(history_frame(before, page.more)), page.events)
+            (
+                Some(history_frame(before, page.more)),
+                page.events,
+                page.last_seq,
+            )
         }
-        _ => (
-            None,
-            state
+        _ => {
+            let read = state
                 .store
                 .scoped_events_after(scope.clone(), cursor.unwrap_or(0))
-                .await?,
-        ),
+                .await?;
+            (None, read.events, read.last_seq)
+        }
     };
-    let last_seq = replayed
-        .last()
-        .map(|event| event.seq)
-        .unwrap_or(cursor.unwrap_or(0));
+    let last_seq = read_to.unwrap_or(cursor.unwrap_or(0));
     let replay = stream::iter(history.into_iter().map(Ok))
         .chain(stream::iter(
             replayed
@@ -2458,17 +2459,14 @@ async fn scoped_stream(
         (store, scope, last_seq),
         move |(store, scope, mut last_seq)| async move {
             tokio::time::sleep(EVENTS_POLL_INTERVAL).await;
-            let events = store
-                .scoped_events_after(scope.clone(), last_seq)
-                .await
-                .unwrap_or_default();
             let mut frames = Vec::new();
-            for event in events {
-                if event.seq <= last_seq {
-                    continue;
+            if let Ok(read) = store.scoped_events_after(scope.clone(), last_seq).await {
+                for event in read.events {
+                    if event.seq > last_seq {
+                        frames.push(durable_frame(event, tagged));
+                    }
                 }
-                last_seq = event.seq;
-                frames.push(durable_frame(event, tagged));
+                last_seq = read.last_seq.unwrap_or(last_seq).max(last_seq);
             }
             Some((stream::iter(frames), (store, scope, last_seq)))
         },
