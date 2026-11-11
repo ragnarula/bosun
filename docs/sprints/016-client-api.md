@@ -289,6 +289,10 @@ As a developer, I want both clients to draw the crew they receive, so the rules 
 - `bosun open` reads the same stream and the `bosun_common::crew` types. Its Log opens the session's `/events` while it is shown. It keeps its drawing code and its keys.
 - `/sessions/{id}/tree-events` and `/sessions/{id}/tree-history` are removed, because no client reads them.
 - `crates/bosun-control/tests/browser/pane.py` passes with no change to what it checks on screen. The terminal client's view tests pass with the words S2 changed.
+- Note: `GET /api/v1/sessions` arrives in this story, beside the old `GET /sessions`, which S6 removes. Home reads it too, because Home and the Projects tab share one list. `activity.js` draws the header's label from the root member's `status` and reads no list. Until S5 gives Home its cards, Home and the Projects tab keep their own `treeMembers` and the avatar seed rule in `session-list.js`; they read each session's `status` instead of computing a state or a caption.
+- Note: the pane still reads `GET /sessions/{id}` when a session opens, only to close a session the control plane does not have. The header draws nothing from it.
+- Note: Home's list poll stops while a session screen covers Home. From 900px Home stays beside the session as a rail, so the poll runs there.
+- Note: a `tools` item carries only its text, so the pane's folded line no longer lists the calls on a tap, and its words are `fold_text`'s. A `file_write` card shows no lines, and a failed edit draws no card, because the reducer builds no `diff` item for them.
 
 - [ ] **S5 — Trees for Home**
 

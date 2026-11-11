@@ -59,18 +59,19 @@ async function loadEarlier() {
       '/sessions/' + encodeURIComponent(s.id) + '/history?before=' + read.before +
         '&messages=' + EARLIER_MESSAGES
     );
-    // A page for a session the pane has left draws nothing.
-    if (opened !== s) return;
+    // A page for a session the pane has left, or for a Log it has closed,
+    // draws nothing.
+    if (opened !== s || s.earlier !== read) return;
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const page = await response.json();
-    if (opened !== s) return;
+    if (opened !== s || s.earlier !== read) return;
     prependEvents(s, page.events);
     if (page.events.length) read.before = page.events[0].seq;
     read.more = page.more && page.events.length > 0;
   } catch (error) {
-    if (opened === s) toastError('earlier messages: ' + error.message);
+    if (opened === s && s.earlier === read) toastError('earlier messages: ' + error.message);
   } finally {
-    if (opened === s) {
+    if (opened === s && s.earlier === read) {
       read.loading = false;
       syncEarlierRow(s);
     }

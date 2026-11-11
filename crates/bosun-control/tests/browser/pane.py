@@ -309,11 +309,11 @@ COUNT_STREAMS = """
   window.EventSource = class extends Real {
     constructor(...args) { super(...args); all.push(this); }
   };
-  // The crew's one tree stream is counted apart: the session and panel
-  // checks are about the per-session streams.
+  // The crew's one stream is counted apart: the session and panel checks
+  // are about the per-session streams.
   const open = () => all.filter(es => es.readyState !== Real.CLOSED).map(es => es.url);
-  window.__openStreams = () => open().filter(url => !url.includes('/tree-events'));
-  window.__openTreeStreams = () => open().filter(url => url.includes('/tree-events'));
+  window.__openStreams = () => open().filter(url => !url.includes('/crew/stream'));
+  window.__openTreeStreams = () => open().filter(url => url.includes('/crew/stream'));
 })();
 """
 
@@ -796,7 +796,16 @@ def check_what_a_closed_session_leaves_behind(browser, errors):
     check('a read-back that lands after its session closed draws nothing',
           held and not until(page, foreign, timeout=1500), f'{len(held)} read-backs held')
 
-    # The label counts every second, not only when the session list is polled.
+    # The label counts every second, not only when a member frame arrives.
+    # The crew stream is held after its snapshot, so the next check can send
+    # the state that follows.
+    crew = page.request.get(f'{BASE}/api/v1/sessions/{RUNNING}/crew').json()
+    waiting = json.loads(json.dumps(crew))
+    for member in waiting['members']:
+        if member['id'] == RUNNING:
+            member['session_state'] = 'waiting_for_input'
+            member['status'].update({'state': 'idle', 'word': 'ready', 'caption': 'ready'})
+    release = staged_crew_stream(page, RUNNING, [('snapshot', crew)], [('snapshot', waiting)])
     leave_session(page)
     open_from_list(page, RUNNING_ROW)
     page.wait_for_selector(TRANSCRIPT_LINE)
@@ -811,23 +820,14 @@ def check_what_a_closed_session_leaves_behind(browser, errors):
           until(page, '() => window.__labels.size >= 3', timeout=5000),
           page.evaluate('() => [...window.__labels]'))
 
-    # The session list reports a state that no stream event carried. The real
-    # server sends a state event with each change, so this rewrite forces a
-    # race between the list and the stream in the list's favour, which runs
-    # the list-poll path in session-list.js. The label's one-second count must
-    # follow the list, not the state the session opened with.
-    def stopped(route):
-        response = route.fetch()
-        listed = response.json()
-        for session in listed:
-            if session['id'] == RUNNING:
-                session['state'] = 'waiting_for_input'
-        route.fulfill(response=response, json=listed)
-    page.route('**/sessions', stopped)
+    # The crew stream reports a state the session had not when it opened. The
+    # label's one-second count must follow the stream, not the state the
+    # session opened with.
+    release()
     page.wait_for_function(f"() => document.querySelector('{STATUS_LABEL}').hidden", timeout=5000)
-    check('the header follows a state the session list reports',
+    check('the header follows a state the crew stream reports',
           not until(page, f"() => !document.querySelector('{STATUS_LABEL}').hidden", timeout=2500))
-    page.unroute('**/sessions')
+    page.unroute(f'**/api/v1/sessions/{RUNNING}/crew/stream')
 
     leave_session(page)
     open_from_list(page, ASK_ROW)
@@ -912,6 +912,37 @@ def staged_stream(page, session_id, first, later):
     def release():
         wait_for(page, lambda: held)
         held[0].fulfill(status=200, content_type='text/event-stream', body=sse(*later))
+    return release
+
+
+def crew_sse(*frames, retry=600000):
+    """A crew stream body carrying `frames`, each a frame type and its body."""
+    return f'retry: {retry}\n\n' + ''.join(
+        f'event: {kind}\ndata: {json.dumps(body)}\n\n' for kind, body in frames)
+
+
+def staged_crew_stream(page, session_id, first, later):
+    """Answers the session's crew stream with `first` at once, and holds the
+    reconnect that follows it. The returned function answers the held
+    reconnect with `later`."""
+    held = []
+    served = [0]
+
+    def handle(route):
+        served[0] += 1
+        if served[0] == 1:
+            body = crew_sse(*first, retry=50)
+        elif served[0] == 2:
+            held.append(route)
+            return
+        else:
+            body = crew_sse()
+        route.fulfill(status=200, content_type='text/event-stream', body=body)
+    page.route(f'**/api/v1/sessions/{session_id}/crew/stream', handle)
+
+    def release():
+        wait_for(page, lambda: held)
+        held[0].fulfill(status=200, content_type='text/event-stream', body=crew_sse(*later))
     return release
 
 
@@ -1344,15 +1375,13 @@ def check_addresses(browser, errors):
           until(page, closed) and list_showing(page) and 'ended' in page.inner_text('#status'))
     page.unroute(f'**/sessions/{EMPTY}')
 
+    crew = page.request.get(f'{BASE}/api/v1/sessions/{EMPTY}/crew').json()
+    release = staged_crew_stream(page, EMPTY, [('snapshot', crew)], [('ended', {})])
     open_from_list(page, EMPTY_ROW)
-
-    def without(route):
-        response = route.fetch()
-        route.fulfill(response=response, json=[s for s in response.json() if s['id'] != EMPTY])
-    page.route('**/sessions', without)
-    check('a session the list no longer shows closes, and the address stops naming it',
+    release()
+    check('a session whose crew ends closes, and the address stops naming it',
           until(page, closed, timeout=7000) and list_showing(page))
-    page.unroute('**/sessions')
+    page.unroute(f'**/api/v1/sessions/{EMPTY}/crew/stream')
 
     page.route('**/stop', lambda route: route.fulfill(status=200, content_type='application/json', body='{}'))
     open_from_list(page, EMPTY_ROW)

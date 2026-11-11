@@ -311,7 +311,7 @@ async fn seed_ask_session(store: &Store) {
                 options: vec!["first".into(), "second".into()],
                 child_id: Some(ASK_CHILD.into()),
                 answer: None,
-                origin: None,
+                origin: Some(ASK_CHILD.into()),
             },
         )
         .await
@@ -333,7 +333,7 @@ async fn seed_ask_session(store: &Store) {
 }
 
 /// The state change is recorded before the first message, so the stream's tail
-/// does not replay it: the pane learns the state from the session list only.
+/// does not replay it: the pane learns the state from the session row only.
 async fn seed_running_session(store: &Store) {
     create(store, RUNNING, None, Some("the running session"), 1_999_993).await;
     store
@@ -715,7 +715,7 @@ async fn seed_chain_session(store: &Store) {
     )
     .await;
     let question = "Pin WinSW 2.12, or move to 3?";
-    ask(store, CHAIN_RESEARCHER, question, None).await;
+    ask(store, CHAIN_RESEARCHER, question, None, CHAIN_RESEARCHER).await;
     child_event(
         store,
         CHAIN_BUILDER,
@@ -725,7 +725,14 @@ async fn seed_chain_session(store: &Store) {
         Some(CHAIN_RESEARCHER),
     )
     .await;
-    ask(store, CHAIN_BUILDER, question, Some(CHAIN_RESEARCHER)).await;
+    ask(
+        store,
+        CHAIN_BUILDER,
+        question,
+        Some(CHAIN_RESEARCHER),
+        CHAIN_RESEARCHER,
+    )
+    .await;
     child_event(
         store,
         CHAIN,
@@ -735,14 +742,29 @@ async fn seed_chain_session(store: &Store) {
         Some(CHAIN_RESEARCHER),
     )
     .await;
-    let ask_id = ask(store, CHAIN, question, Some(CHAIN_BUILDER)).await;
+    let ask_id = ask(
+        store,
+        CHAIN,
+        question,
+        Some(CHAIN_BUILDER),
+        CHAIN_RESEARCHER,
+    )
+    .await;
     store
         .set_pending_ask(CHAIN, CHAIN_BUILDER, CHAIN_RESEARCHER, question, ask_id)
         .await
         .unwrap();
 }
 
-async fn ask(store: &Store, session: &str, question: &str, child: Option<&str>) -> i64 {
+/// A question `session` asks: its own when `origin` is the session itself,
+/// or one `child` passed up from the leaf `origin`.
+async fn ask(
+    store: &Store,
+    session: &str,
+    question: &str,
+    child: Option<&str>,
+    origin: &str,
+) -> i64 {
     store
         .append_message(
             session,
@@ -752,7 +774,7 @@ async fn ask(store: &Store, session: &str, question: &str, child: Option<&str>) 
                 options: vec!["Pin 2.12".into(), "Move to 3".into()],
                 child_id: child.map(str::to_string),
                 answer: None,
-                origin: None,
+                origin: Some(origin.into()),
             },
         )
         .await

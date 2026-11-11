@@ -18,6 +18,7 @@ import {
 } from './dom.js';
 import { post, toastError } from './common.js';
 import { coarsePointer, opened } from './session-view.js';
+import { openQuestion } from './crew.js';
 import { jumpToBottom } from './scroll.js';
 
 export { USER_REJECTED_TEXT, loadDraft, saveDraft, scheduleAskSync };
@@ -106,21 +107,22 @@ function renderAskComposer(ask) {
 // A blur is the moment the refusal above can be retried.
 input.addEventListener('blur', scheduleAskSync);
 
+// The ask composer answers the root's open question, which the crew stream
+// carries.
 function applyAskComposer() {
   if (!opened || view.hidden || inputRow.hidden) return;
-  const block = opened.lastMsg;
-  const live = block && block.kind === 'ask' && !block.answer ? block : null;
-  if (live) {
-    renderAskComposer(live);
+  const question = openQuestion(opened);
+  if (question) {
+    renderAskComposer(question);
   } else {
     showChatComposer();
   }
 }
 
-// A replay or live burst can deliver many messages quickly; the ask composer
-// only reflects the settled end of the stream, so a resolved question never
-// flashes as live mid-replay. The timer is the open session's, so closing the
-// session clears it.
+// A burst of frames can open and close a question quickly; the ask composer
+// only reflects the settled end of the burst, so a resolved question never
+// flashes as live. The timer is the open session's, so closing the session
+// clears it.
 function scheduleAskSync() {
   const s = opened;
   if (!s) return;
@@ -182,8 +184,8 @@ btnAskType.addEventListener('click', () => {
 btnAskBack.addEventListener('click', () => {
   askFree.hidden = true;
   btnAskBack.hidden = true;
-  const block = opened ? opened.lastMsg : null;
-  if (block && block.options && block.options.length > 0) {
+  const question = openQuestion(opened);
+  if (question && question.options.length > 0) {
     askChips.hidden = false;
     btnAskType.hidden = false;
   }

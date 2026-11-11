@@ -1,34 +1,23 @@
 // The open session's status label and its activity console.
 
 import { activityLog, viewWaiting } from './dom.js';
-import { sessions } from './session-list.js';
 import { opened } from './session-view.js';
 
 export {
   MAX_ACTIVITIES,
   appendActivityRow,
-  liveChildrenLabel,
   refreshStatusLabel,
   renderActivityConsole,
   updateStatusLabel,
 };
 
 // The open session's loop-activity frames, its `activities`, feed the debug
-// console and the status indicator. Activity never enters the transcript.
+// console. Activity never enters the transcript.
 // The buffer is capped and drops the oldest; the store holds the full record.
 const MAX_ACTIVITIES = 5000;
 
-// The count of a session's direct children that can still act. A child is
-// live for display when its state is not stopped.
-function liveChildCount(session) {
-  return sessions.filter(
-    (s) => s.parent_id === session.id && s.state !== 'stopped'
-  ).length;
-}
-
-// The visible label for a loop-activity phase. Activity detail fields flatten
-// beside `phase` on the wire. `wake_dropped` has no phase to show, so the
-// caller falls back to the state name. Mirrors the terminal client's labels.
+// The console's name for a loop-activity phase. Activity detail fields
+// flatten beside `phase` on the wire. Mirrors the terminal client's labels.
 function phaseLabel(activity) {
   switch (activity.phase) {
     case 'wake_started': return 'working';
@@ -43,19 +32,6 @@ function phaseLabel(activity) {
     case 'compaction_finished': return 'finishing compaction';
     default: return null;
   }
-}
-
-// The running status text: the newest phase label plus the elapsed seconds
-// counted from when the frame arrived locally. The wire `at_ms` orders the
-// history; clock skew must not distort the live counter.
-function runningStatus() {
-  if (!opened) return null;
-  const newest = opened.activities[opened.activities.length - 1];
-  if (!newest) return null;
-  const label = phaseLabel(newest);
-  if (!label) return null;
-  const elapsed = Math.max(0, Math.floor((Date.now() - newest.received) / 1000));
-  return label + ' · ' + elapsed + 's';
 }
 
 // The phase's detail, mirroring the terminal console's text.
@@ -83,8 +59,8 @@ function formatDuration(ms) {
   return ms < 1000 ? ms + 'ms' : Math.floor(ms / 1000) + 's';
 }
 
-// The console's phase name. The status hides `wake_dropped`, but the console
-// lists every recorded phase, so a dropped wake still gets a name.
+// The console's phase name. The console lists every recorded phase, so a
+// dropped wake, which `phaseLabel` does not name, gets a name here.
 function activityLabel(activity) {
   return phaseLabel(activity) || 'wake dropped';
 }
@@ -125,32 +101,26 @@ function renderActivityConsole() {
   activityLog.scrollTop = activityLog.scrollHeight;
 }
 
-// A waiting session with live children announces that it is waiting for
-// them; a running session names its newest loop phase when one is known; any
-// other state is named by its dot alone. The freshest list wins, so a child's
-// report is reflected here between polls. A caller with no live phase (the
-// session-list row) passes none and gets the plain state.
-function liveChildrenLabel(session, running = null) {
-  if (session.state === 'running' && running) return running;
-  const count = liveChildCount(session);
-  return session.state === 'waiting_for_input' && count > 0
-    ? 'waiting for children (' + count + ')'
-    : session.state;
-}
-
-// Writes the header's state label. The state dot names the state; this span
-// carries the waiting-for-children or running-phase text, and hides when the
-// state alone says it.
-function updateStatusLabel(session) {
-  const running = runningStatus();
-  const label = liveChildrenLabel(session, running);
-  viewWaiting.hidden = label === session.state;
-  viewWaiting.textContent = label;
-  viewWaiting.classList.toggle('running', session.state === 'running' && !!running);
+// Writes the header's state label from the root's status: what a working
+// root does and the seconds since its newest activity, or what a waiting root
+// waits on. The state dot names every other state, so the label hides.
+function updateStatusLabel(status) {
+  const working = !!status && status.state === 'working';
+  const shown = working || (!!status && status.state === 'waiting');
+  viewWaiting.hidden = !shown;
+  viewWaiting.classList.toggle('running', working);
+  if (!shown) {
+    viewWaiting.textContent = '';
+    return;
+  }
+  const elapsed = working && status.since_ms != null
+    ? ' · ' + Math.max(0, Math.floor((Date.now() - status.since_ms) / 1000)) + 's'
+    : '';
+  viewWaiting.textContent = status.caption + elapsed;
 }
 
 // The elapsed counter advances once a second while a session is open; the
-// state events and the session poll alone would leave it stale.
+// member frames alone would leave it stale.
 function refreshStatusLabel() {
-  if (opened && opened.state) updateStatusLabel({ id: opened.id, state: opened.state });
+  if (opened && opened.status) updateStatusLabel(opened.status);
 }

@@ -1,18 +1,42 @@
 // Home's session list, one card per session tree, and the poll that
 // refreshes it.
 
-import { $, needsYouPill, sessionListEl, view, viewStateDot } from './dom.js';
+import { $, needsYouPill, sessionListEl, view } from './dom.js';
 import { ago, showStatus } from './common.js';
-import { updateStatusLabel } from './activity.js';
-import { markListEntry, openSession } from './history.js';
-import { closeSession, opened } from './session-view.js';
-import { activityCaption, avatarOf, renderCrew, treeMembers } from './crew.js';
-import { memberName, personaLabel } from './signal.js';
+import { openSession } from './history.js';
+import { opened } from './session-view.js';
+import { followCrew } from './crew.js';
+import { home } from './screens.js';
+import { personas } from './new-session.js';
+import { avatar, memberName, personaLabel } from './signal.js';
 import { setBadge } from './device.js';
 
-export { refreshSessions, sessions };
+export { avatarOf, refreshSessions, sessions, treeMembers };
 
+// Every session, each with its status, as `GET /api/v1/sessions` serves them.
 let sessions = [];
+
+// The sessions of the tree `rootId` owns, root first, then in the order they
+// were created.
+function treeMembers(rootId) {
+  return sessions
+    .filter((session) => session.owner_id === rootId || session.id === rootId)
+    .sort((a, b) =>
+      a.id === rootId ? -1 : b.id === rootId ? 1 : (a.created_at_secs || 0) - (b.created_at_secs || 0)
+    );
+}
+
+// The face a listed session shows: the persona's uploaded picture, or the
+// robot its seed draws. A root draws from its persona's stored seed, a child
+// from its own id, as the crew's members do.
+function avatarOf(session, size) {
+  const persona = personas.find((each) => each.name === session.persona);
+  const src = persona && persona.picture_at_secs
+    ? '/personas/' + encodeURIComponent(persona.name) + '/avatar?v=' + persona.picture_at_secs
+    : null;
+  const seed = session.parent_id ? session.id : persona ? persona.avatar_seed : session.persona;
+  return avatar({ seed, persona: session.persona, size, src });
+}
 
 // The groups Home shows, in this order: trees with a question for the reader,
 // trees with a member at work, and the rest.
@@ -32,11 +56,12 @@ function treeGroup(root, members) {
   return 'idle';
 }
 
-// The tree's newest activity, by whichever member did it.
-function newestActivity(members) {
+// The working member whose newest activity is the tree's newest.
+function newestWork(members) {
   let newest = null;
   for (const member of members) {
-    if (member.activity && (!newest || member.activity.at_ms > newest.activity.at_ms)) newest = member;
+    if (member.status.state !== 'working' || member.status.since_ms == null) continue;
+    if (!newest || member.status.since_ms > newest.status.since_ms) newest = member;
   }
   return newest;
 }
@@ -76,15 +101,13 @@ function sessionCard(root, members, group) {
     now.appendChild(text);
     card.appendChild(now);
   } else if (group === 'working') {
-    const busy = newestActivity(members.filter((member) =>
-      member.state === 'running' || member.state === 'creating'));
-    const caption = busy ? activityCaption(busy.activity) : null;
-    if (busy && caption) {
+    const busy = newestWork(members);
+    if (busy) {
       const now = document.createElement('div');
       now.className = 'bs-session__now';
       now.appendChild(avatarOf(busy, 'xs'));
       const text = document.createElement('span');
-      text.textContent = memberName(busy, members) + ' is ' + caption;
+      text.textContent = memberName(busy, members) + ' is ' + busy.status.caption;
       now.appendChild(text);
       card.appendChild(now);
     }
@@ -189,12 +212,14 @@ function showUnreachable() {
 }
 
 let sessionsFetching = false;
+// A session screen draws its crew from the crew stream, so the list is not
+// read while one covers Home.
 async function refreshSessions() {
-  if (sessionsFetching) return;
+  if (sessionsFetching || (!view.hidden && home.hidden)) return;
   sessionsFetching = true;
   let response;
   try {
-    response = await fetch('/sessions');
+    response = await fetch('/api/v1/sessions');
   } catch (error) {
     // fetch rejects only when no answer came: the control plane or the
     // network is down.
@@ -210,21 +235,9 @@ async function refreshSessions() {
     offlineEl.hidden = true;
     renderSessions();
     updateNeedsYouPill();
+    // The pill sits above an open session's views and changes their height.
+    followCrew();
     setBadge(sessions.filter((session) => !session.parent_id && session.asking).length);
-    renderCrew();
-    // The waiting label follows the freshest list too: a child's state
-    // changes without a state event for the open session, so the event
-    // stream alone would leave it stale between fetches.
-    const viewed = opened && sessions.find((session) => session.id === opened.id);
-    if (opened && !viewed) {
-      showStatus('session ' + opened.id + ' ended');
-      markListEntry();
-      closeSession();
-    } else if (viewed && !view.hidden) {
-      viewStateDot.className = 'dot ' + viewed.state;
-      opened.state = viewed.state;
-      updateStatusLabel(viewed);
-    }
   } catch (error) {
     showStatus('sessions: ' + error.message);
   } finally {

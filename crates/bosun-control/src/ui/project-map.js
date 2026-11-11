@@ -9,9 +9,8 @@ import { showStatus, toastOk } from './common.js';
 import { openSession } from './history.js';
 import { nodes } from './machines.js';
 import { leaveScreen, showScreen } from './screens.js';
-import { sessions } from './session-list.js';
+import { avatarOf, sessions, treeMembers } from './session-list.js';
 import { opened } from './session-view.js';
-import { activityCaption, avatarOf, crewState, treeMembers } from './crew.js';
 import { hullOf, icon, memberName, personaLabel } from './signal.js';
 
 export { refreshProjects, updateProjectLink };
@@ -120,7 +119,7 @@ function dirtyTotals(lane) {
 }
 
 function isMoving(lane) {
-  return laneMembers(lane).some((member) => ['working', 'needs-you'].includes(crewState(member)));
+  return laneMembers(lane).some((member) => ['working', 'needs_you'].includes(member.status.state));
 }
 
 // One line on what is happening in the lane now: a question for the reader,
@@ -128,7 +127,7 @@ function isMoving(lane) {
 function nowLine(lane) {
   const line = el('div', 'pm-now');
   const members = laneMembers(lane);
-  const asking = members.find((member) => crewState(member) === 'needs-you');
+  const asking = members.find((member) => member.status.state === 'needs_you');
   if (asking) {
     line.classList.add('is-ask');
     line.appendChild(avatarOf(asking, 'xs'));
@@ -137,14 +136,13 @@ function nowLine(lane) {
   }
   let busy = null;
   for (const member of members) {
-    if (crewState(member) !== 'working' || !member.activity) continue;
-    if (!busy || member.activity.at_ms > busy.activity.at_ms) busy = member;
+    if (member.status.state !== 'working' || member.status.since_ms == null) continue;
+    if (!busy || member.status.since_ms > busy.status.since_ms) busy = member;
   }
-  const caption = busy && activityCaption(busy.activity);
-  if (caption) {
+  if (busy) {
     line.appendChild(avatarOf(busy, 'xs'));
     const owner = busy.owner_id || busy.id;
-    line.appendChild(el('span', null, memberName(busy, treeMembers(owner)) + ' is ' + caption));
+    line.appendChild(el('span', null, memberName(busy, treeMembers(owner)) + ' is ' + busy.status.caption));
     return line;
   }
   line.classList.add('is-quiet');

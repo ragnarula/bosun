@@ -1,5 +1,5 @@
 // The session view: opening and closing a session, its header and actions
-// sheet, and the frames of its event stream.
+// sheet, and the frames of its event stream, which draw its Log.
 
 import {
   activityLog,
@@ -49,7 +49,7 @@ import {
 } from './activity.js';
 import { refreshSessions, sessions } from './session-list.js';
 import { markListEntry, openSession, openTreeAt } from './history.js';
-import { loadDraft, saveDraft, scheduleAskSync } from './composer.js';
+import { loadDraft, saveDraft } from './composer.js';
 import { follow, syncBtnBottom } from './scroll.js';
 import { leaveScreen, showScreen } from './screens.js';
 import {
@@ -60,12 +60,12 @@ import {
   modelCallLine,
 } from './transcript.js';
 import { TAIL_MESSAGES, startEarlier } from './earlier.js';
-import { closeCrew, openCrew, personaChipContent, renderCrew } from './crew.js';
+import { closeCrew, openCrew, personaChipContent } from './crew.js';
+import { currentView } from './views.js';
 import { updateProjectLink } from './project-map.js';
 import { closeNotifications } from './device.js';
-import { personaLabel } from './signal.js';
 
-export { closeSession, coarsePointer, opened, showSession };
+export { closeSession, coarsePointer, opened, showSession, updateHeader };
 
 // The open session, or null while the list shows. Everything the pane holds
 // for one open session is a field of this object, so closing a session drops
@@ -78,20 +78,20 @@ let opened = null;
 function newSessionState(id) {
   return {
     id,
-    // The session's last known state, from the list, the detail fetch or the
-    // stream.
+    // The session's state, persona and status as the root's newest member
+    // frame gives them.
     state: null,
-    // The session's event stream, and the one-second timer that advances the
-    // header's elapsed count.
+    persona: null,
+    status: null,
+    // The session's event stream, open while its Log or its activity console
+    // shows, and the one-second timer that advances the header's elapsed
+    // count.
     es: null,
     statusTick: null,
     // Whether the transcript follows its newest line.
     stick: true,
     // The assistant paragraph live deltas stream into.
     liveEl: null,
-    // The last durable message block drawn: it decides whether a question is
-    // live on screen.
-    lastMsg: null,
     // The transcript's record for the block renderers: its latest question's
     // box and the arguments of its unanswered `message_child` calls.
     askBox: null,
@@ -105,8 +105,7 @@ function newSessionState(id) {
     // is in flight, and the row at the transcript's top that asks for it.
     earlier: { before: null, more: false, loading: false, row: null },
     // The crew: the session's whole tree on one stream, drawn in the Chat,
-    // Crew, Tasks and Files views; null until the session's tree root is
-    // known.
+    // Crew, Tasks and Files views, and the header.
     crew: null,
     // The crew member whose screen is open over the session, and the stream
     // of that member's Log; null while no member's screen is open.
@@ -145,33 +144,13 @@ function showSession(id) {
   const s = newSessionState(id);
   opened = s;
   showScreen(view);
-  if (session) {
-    updateHeader(session);
-    openCrew(s, session.owner_id || session.id);
-  }
+  // The crew stream resolves a session the list does not hold yet to its tree.
+  openCrew(s, session ? session.owner_id || session.id : id);
   // The reader has the tree on screen, so its notification has done its job.
   closeNotifications(session ? session.owner_id || session.id : id);
   updateProjectLink();
   fetchSession(s);
-  // EventSource reconnects automatically; durable frames carry the event seq
-  // as their SSE id, so the browser resumes with Last-Event-ID.
-  // The stream replays only the newest messages; older ones are read back as
-  // the reader scrolls up. A long session would otherwise render its whole
-  // history before the reader sees anything.
-  s.es = new EventSource(
-    '/sessions/' + encodeURIComponent(id) + '/events?tail=' + TAIL_MESSAGES
-  );
-  s.es.onmessage = (event) => {
-    if (opened !== s) return;
-    try {
-      handleFrame(s, JSON.parse(event.data));
-    } catch (error) {
-      showStatus('events: ' + error.message);
-    }
-  };
-  s.es.onerror = () => {
-    if (opened === s) showStatus('events: stream lost, reconnecting');
-  };
+  syncLogStream();
   s.statusTick = window.setInterval(refreshStatusLabel, 1000);
   // The chat draft survives closing the session; restore it here so the
   // resumed session starts where the user left off.
@@ -180,6 +159,55 @@ function showSession(id) {
   // path a phone had before, and the keyboard comes up with the session.
   input.focus();
 }
+
+// The session's own stream draws its Log and feeds its activity console, so
+// it is open only while one of them shows. Closing it drops what it drew.
+function syncLogStream() {
+  const s = opened;
+  if (!s) return;
+  const wanted = currentView() === 'log' || !activityLog.hidden;
+  if (wanted && !s.es) openLogStream(s);
+  if (!wanted && s.es) closeLogStream(s);
+}
+
+function openLogStream(s) {
+  // EventSource reconnects automatically; durable frames carry the event seq
+  // as their SSE id, so the browser resumes with Last-Event-ID.
+  // The stream replays only the newest messages; older ones are read back as
+  // the reader scrolls up. A long session would otherwise render its whole
+  // history before the reader sees anything.
+  const es = new EventSource(
+    '/sessions/' + encodeURIComponent(s.id) + '/events?tail=' + TAIL_MESSAGES
+  );
+  s.es = es;
+  es.onmessage = (event) => {
+    if (opened !== s || s.es !== es) return;
+    try {
+      handleFrame(s, JSON.parse(event.data));
+    } catch (error) {
+      showStatus('events: ' + error.message);
+    }
+  };
+  es.onerror = () => {
+    if (opened === s && s.es === es) showStatus('events: stream lost, reconnecting');
+  };
+}
+
+function closeLogStream(s) {
+  s.es.close();
+  s.es = null;
+  transcript.textContent = '';
+  activityLog.textContent = '';
+  s.stick = true;
+  s.liveEl = null;
+  s.askBox = null;
+  s.callArgs = new Map();
+  s.activities = [];
+  s.earlier = { before: null, more: false, loading: false, row: null };
+  syncBtnBottom();
+}
+
+view.addEventListener('viewchange', syncLogStream);
 
 function closeSession() {
   if (opened) stopSession(opened);
@@ -249,12 +277,7 @@ async function fetchSession(s) {
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const session = await response.json();
     if (opened !== s) return;
-    if (session.parent_id) {
-      openTreeAt(session.owner_id, session.id);
-      return;
-    }
-    updateHeader(session);
-    if (!s.crew) openCrew(s, session.owner_id || session.id);
+    if (session.parent_id) openTreeAt(session.owner_id, session.id);
   } catch (error) {
     // A failure for a session the pane has left is not this screen's to
     // report.
@@ -263,35 +286,40 @@ async function fetchSession(s) {
   }
 }
 
-function updateHeader(session) {
-  viewStateDot.className = 'dot ' + session.state;
-  opened.state = session.state;
+// The header and the ⋯ sheet draw the root member of the open session's
+// crew, as its newest member frame gives it.
+function updateHeader(root) {
+  const s = opened;
+  viewStateDot.className = 'dot ' + root.session_state;
+  s.state = root.session_state;
+  s.status = root.status;
   // The session's own one-line description names it; until its model writes
   // one, the node does.
-  viewSummary.textContent = session.summary || session.node;
-  chipPersona.textContent = '';
-  if (session.persona) chipPersona.appendChild(personaChipContent(session.persona));
-  viewNode.textContent = session.node;
-  viewDir.textContent = session.dir;
-  viewIdCopy.textContent = session.id;
-  updateStatusLabel(session);
-  updatePermissionBadge(session.permission);
-  // Model and persona are session facts, shown once in the ⋯ sheet; the
-  // transcript never repeats them as separator lines.
-  viewSheetMeta.textContent = [session.persona, session.model]
+  viewSummary.textContent = root.summary || root.node;
+  viewNode.textContent = root.node;
+  viewDir.textContent = root.dir;
+  viewIdCopy.textContent = root.id;
+  updateStatusLabel(root.status);
+  updatePermissionBadge(root.permission);
+  // Model, persona and cost are session facts, shown once in the ⋯ sheet;
+  // the transcript never repeats them as separator lines.
+  viewSheetMeta.textContent = [root.persona, root.model, root.cost > 0 ? '$' + root.cost.toFixed(2) : null]
     .filter((part) => part)
     .join(' · ');
+  syncStopButton(root.session_state);
+  // A member frame arrives with every change of any member, so the persona
+  // controls are written only when the persona changes: the reader may be
+  // choosing one in the sheet.
+  if (root.persona === s.persona) return;
+  s.persona = root.persona;
+  chipPersona.textContent = '';
+  chipPersona.appendChild(personaChipContent(root.persona));
   // The switch dropdown preselects the session's current persona, so the
   // "switch persona" action reads as a dropdown rather than a blank field.
-  if (session.persona && personas.some((persona) => persona.name === session.persona)) {
-    personaName.value = session.persona;
-  } else {
-    personaName.value = '';
-  }
-  chipPersona.hidden = !session.persona;
+  personaName.value = personas.some((persona) => persona.name === root.persona) ? root.persona : '';
+  chipPersona.hidden = false;
   // Every message goes to the root, which runs its crew.
-  input.placeholder = 'Message ' + (personaLabel(session.persona) || 'the lead') + '…';
-  syncStopButton(session.state);
+  input.placeholder = 'Message ' + root.name + '…';
 }
 
 // Stop is in the header while the crew works, where the thumb finds it at
@@ -408,7 +436,6 @@ btnPersona.addEventListener('click', async () => {
   try {
     await post('/sessions/' + encodeURIComponent(s.id) + '/persona', { persona: name });
     personaName.value = '';
-    await fetchSession(s);
   } catch (error) {
     toastError('persona: ' + error.message);
   }
@@ -440,6 +467,7 @@ btnBack.addEventListener('click', () => history.back());
 // buffered activity rows, so a session watched after the fact shows history.
 viewTitle.addEventListener('click', () => {
   activityLog.hidden = !activityLog.hidden;
+  syncLogStream();
   if (!activityLog.hidden) renderActivityConsole();
 });
 
@@ -485,12 +513,10 @@ btnCopyId.addEventListener('click', async () => {
   }
 });
 
-// One durable message of the open session. The session's own state moves with
-// it: the last message, the live paragraph it replaces, the ask record and the
-// ask composer.
+// One durable message of the open session. The session's Log state moves with
+// it: the live paragraph it replaces and the ask record.
 function drawMessage(s, message, atMs) {
   const block = message.block;
-  s.lastMsg = block;
   // Any message that is not itself the pending ask closes the previous ask's
   // record: it is history once the stream has moved past it.
   if (block.kind !== 'ask') s.askBox = null;
@@ -514,7 +540,6 @@ function drawMessage(s, message, atMs) {
     if (drawn) transcript.appendChild(drawn);
   }
   follow();
-  scheduleAskSync();
 }
 
 // Live deltas stream into one assistant paragraph until the turn's durable
@@ -534,20 +559,10 @@ function handleEvent(s, event) {
       drawMessage(s, event.message, event.at_ms);
       break;
     case 'state':
-      // The current state lives once, in the header dot; a transcript line
-      // would repeat what is already on screen.
-      viewStateDot.className = 'dot ' + event.state;
-      s.state = event.state;
-      updateStatusLabel({ id: s.id, state: event.state });
-      syncStopButton(event.state);
-      renderCrew();
-      break;
     case 'permission':
-      updatePermissionBadge(event.permission);
-      break;
     case 'persona':
-      // The persona lives once, in the ⋯ sheet's metadata row; nothing is
-      // added to the transcript.
+      // The header draws these from the crew stream; a transcript line would
+      // repeat what is already on screen.
       break;
     case 'model_call':
       // Model calls are metering history, not conversation: the line is
@@ -557,9 +572,7 @@ function handleEvent(s, event) {
       break;
     case 'activity': {
       // Loop activity is machinery, not conversation: it feeds the debug
-      // console and the phase indicator, and never the transcript. The local
-      // receipt time is stamped for the elapsed counter.
-      event.received = Date.now();
+      // console, and never the transcript.
       const previous = s.activities[s.activities.length - 1];
       s.activities.push(event);
       if (s.activities.length > MAX_ACTIVITIES) {
@@ -571,7 +584,6 @@ function handleEvent(s, event) {
         appendActivityRow(event, previous);
         activityLog.scrollTop = activityLog.scrollHeight;
       }
-      if (s.state) updateStatusLabel({ id: s.id, state: s.state });
       break;
     }
     case 'warning':

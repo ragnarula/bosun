@@ -60,6 +60,7 @@ function markView(name) {
   save(VIEW_KEY, name);
   // Crew, Tasks or Files picked on a phone is the column a wide screen shows.
   if (SIDES.includes(name)) setSide(name);
+  view.dispatchEvent(new Event('viewchange'));
 }
 
 function setSide(name) {

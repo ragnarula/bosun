@@ -1,35 +1,35 @@
-// The crew: every session in the open session's tree, followed on one stream.
-// The reader talks to the lead, the tree's root, and the lead runs the crew.
-// Chat draws the lead's conversation, Crew draws the chain of command and the
-// flow of orders, reports and questions between agents, a member's screen
-// draws one agent's own thread, and Tasks and Files draw what the whole crew
-// does. The Log view is the open session's own transcript, which
-// session-view.js draws.
+// The crew: every session in the open session's tree, as the control plane
+// builds it and serves it on one stream. The reader talks to the lead, the
+// tree's root, and the lead runs the crew. Chat draws the lead's thread, Crew
+// draws the chain of command and the flow of orders, reports and questions
+// between agents, a member's screen draws one agent's own thread, and Tasks
+// and Files draw what the whole crew does. The Log view is the open session's
+// own transcript, which session-view.js draws.
+//
+// Each frame of the stream carries the complete current value of what it
+// names, and the crew object here replaces its copy. Nothing is computed from
+// earlier frames except a member's live paragraph, which adds up its deltas.
 
 import { $, input, view } from './dom.js';
 import { ago, showStatus } from './common.js';
-import { sessions } from './session-list.js';
-import { personas } from './new-session.js';
-import { opened } from './session-view.js';
-import { closeMember, openMember } from './history.js';
+import { closeSession, opened, updateHeader } from './session-view.js';
+import { closeMember, markListEntry, openMember, openTreeAt } from './history.js';
 import { renderMarkdown } from './markdown.js';
-import { avatar, flag, icon, memberName, personaLabel } from './signal.js';
-import { USER_REJECTED_TEXT } from './composer.js';
+import { avatar, flag, icon, personaLabel } from './signal.js';
+import { scheduleAskSync } from './composer.js';
 import { closeMemberLog, followMemberLog } from './member-log.js';
 import { setView } from './views.js';
 import { follow } from './scroll.js';
 
 export {
-  activityCaption,
-  avatarOf,
   closeCrew,
-  crewState,
+  followCrew,
   hideMember,
   openCrew,
-  renderCrew,
+  openQuestion,
+  personaChipContent,
   showMember,
   shownMember,
-  treeMembers,
 };
 
 const crewBar = $('crew-bar');
@@ -62,16 +62,13 @@ const filesCount = $('files-count');
 // How many items a thread keeps on screen. The store holds everything, and the
 // Log reads it back; a thread is the recent conversation.
 const MAX_THREAD_ITEMS = 600;
+// The control plane's caps on a crew's items and files, so a long connection
+// holds no more than a snapshot would.
+const MAX_ITEMS = 5000;
+const MAX_FILES = 500;
 // How many diff lines a chat card shows before the reader taps for the rest.
 const CARD_LINES = 6;
-// How many messages the tree stream replays when the crew opens. The tail
-// counts every member's messages, and Chat draws only the lead's.
-const TREE_TAIL = 300;
-// How many messages the pane keeps per member, to draw a member's thread when
-// its screen opens.
-const MAX_MEMBER_MESSAGES = 400;
-// How many orders, reports and questions Flow keeps, and how many it draws.
-const MAX_SIGNALS = 300;
+// How many orders, reports and questions Flow draws.
 const FLOW_ROWS = 80;
 
 // The Flow filter the reader chose, kept across sessions for this page load.
@@ -79,86 +76,49 @@ let flowFilter = 'all';
 
 // ---- The crew's members ----
 
-// The sessions of the tree `rootId` owns, root first, then in the order they
-// were created.
-function treeMembers(rootId) {
-  return sessions
-    .filter((session) => session.owner_id === rootId || session.id === rootId)
-    .sort((a, b) =>
-      a.id === rootId ? -1 : b.id === rootId ? 1 : (a.created_at_secs || 0) - (b.created_at_secs || 0)
-    );
+function memberOf(crew, id) {
+  return crew.members.find((member) => member.id === id) || null;
 }
 
-// The face a session shows: the persona's uploaded picture, or the robot its
-// seed draws. A root draws from its persona's stored seed, a child from its
-// own id, so two builders differ but fly the same flag.
-function avatarOf(session, size, state) {
-  const persona = personas.find((each) => each.name === session.persona);
-  const src = persona && persona.picture_at_secs
-    ? '/personas/' + encodeURIComponent(persona.name) + '/avatar?v=' + persona.picture_at_secs
-    : null;
-  const seed = session.parent_id ? session.id : persona ? persona.avatar_seed : session.persona;
-  return avatar({ seed, persona: session.persona, state, size, src });
+function nameOf(crew, id) {
+  const member = memberOf(crew, id);
+  return member ? member.name : String(id || '').slice(0, 8);
 }
 
-// What a member's ring shows from the session list alone. A question waiting
-// on the user is the root's; a working loop, a parent waiting on its
-// children, a crash and a member with nothing to do each have their own.
-function crewState(session) {
-  if (session.state === 'interrupted' && session.interrupt_cause === 'crash') return 'stopped';
-  if (session.asking && !session.parent_id) return 'needs-you';
-  if (session.state === 'running' || session.state === 'creating') return 'working';
-  if (session.state === 'waiting_for_input' && liveChildren(session) > 0) return 'waiting';
-  return 'idle';
+// The ring a member's face and pill show, in the stylesheet's names.
+function ringOf(member) {
+  if (!member) return null;
+  return member.status.state === 'needs_you' ? 'needs-you' : member.status.state;
 }
 
-function liveChildren(session) {
-  return sessions.filter((each) => each.parent_id === session.id && each.state !== 'stopped').length;
+// The face a member shows: the picture or the robot its avatar names.
+function avatarOf(crew, id, size, state) {
+  const member = memberOf(crew, id);
+  if (!member) return avatar({ seed: id, size });
+  return avatar({
+    seed: member.avatar.seed,
+    persona: member.persona,
+    state,
+    size,
+    src: member.avatar.picture_url,
+  });
 }
 
-// Whether `ancestorId` is above `id` in the tree.
-function isAbove(ancestorId, id) {
-  let session = sessionOf(id);
-  while (session.parent_id) {
-    if (session.parent_id === ancestorId) return true;
-    session = sessionOf(session.parent_id);
-  }
-  return false;
+function pill(state, word) {
+  const el = document.createElement('span');
+  el.className = 'bs-status';
+  el.dataset.state = state;
+  el.textContent = word;
+  return el;
 }
 
-// What a member's ring shows in the open crew. While the root waits on a
-// question it surfaced, the member that asked it waits on the reader, and
-// each member between them waits on the question.
-function memberState(crew, session) {
-  const question = crew.question;
-  if (question && question.leaf !== crew.rootId && sessionOf(crew.rootId).asking) {
-    if (session.id === question.leaf) return 'needs-you';
-    if (session.id !== crew.rootId && isAbove(session.id, question.leaf)) return 'waiting';
-  }
-  return crewState(session);
+function statePill(member) {
+  const ring = ringOf(member);
+  return pill(ring === 'idle' && member.status.word === 'done' ? 'done' : ring, member.status.word);
 }
 
-// The word a state pill prints for a member.
-function stateWord(session, state) {
-  switch (state) {
-    case 'needs-you': return session.parent_id ? 'asks you' : 'needs you';
-    case 'working': return 'working';
-    case 'waiting': return 'waiting';
-    case 'stopped': return 'stopped';
-    default: return session.parent_id ? 'done' : 'ready';
-  }
-}
-
-function statePill(session, state) {
-  const pill = document.createElement('span');
-  pill.className = 'bs-status';
-  pill.dataset.state = state === 'idle' ? (session.parent_id ? 'done' : 'idle') : state;
-  pill.textContent = stateWord(session, state);
-  return pill;
-}
-
-// The sessions under `id`, in the order they were created. A member whose
-// parent the list no longer holds stays in the tree under the root.
+// The members under `id`, in the order they were created. A member whose
+// parent the crew no longer holds stays in the tree under the root.
 function childrenOf(members, id, rootId) {
   const known = new Set(members.map((member) => member.id));
   return members.filter((member) =>
@@ -167,120 +127,50 @@ function childrenOf(members, id, rootId) {
   );
 }
 
-// The names from `id` up to the root, root first: "Lead › Builder".
+// The names from the root down to `id`: "Lead › Builder". The walk stops after
+// as many steps as the crew has members.
 function pathNames(crew, id) {
   const names = [];
-  let session = sessionOf(id);
-  for (;;) {
-    names.unshift(nameOf(crew, session.id));
-    if (!session.parent_id || session.id === crew.rootId) break;
-    session = sessionOf(session.parent_id);
+  let member = memberOf(crew, id);
+  names.unshift(nameOf(crew, id));
+  while (member && member.parent_id && member.id !== crew.rootId && names.length <= crew.members.length) {
+    names.unshift(nameOf(crew, member.parent_id));
+    member = memberOf(crew, member.parent_id);
   }
   return names;
 }
 
-// The verb a tool's activity reads as, in a crew caption.
-const VERBS = {
-  edit: 'editing',
-  file_write: 'writing',
-  file_read: 'reading',
-  grep: 'searching for',
-  glob: 'looking for',
-  shell: 'running',
-  webfetch: 'reading',
-  skill: 'loading skill',
-  spawn: 'starting a',
-  message_child: 'messaging',
-  history_read: 'reading history',
-  ask: 'asking',
-  todowrite: 'updating tasks',
-};
-
-// The last part of a path: a caption has room for a file's name, not its
-// directory.
-function basename(path) {
-  const parts = String(path).split('/').filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : String(path);
-}
-
-// What an activity says a member is doing, in a few words, from the event
-// alone: "editing winsw.ts", "running npm test", "thinking".
-function activityCaption(activity) {
-  if (!activity) return null;
-  switch (activity.phase) {
-    case 'tool_started': {
-      const verb = VERBS[activity.name] || 'using ' + activity.name;
-      if (!activity.target || activity.name === 'todowrite' || activity.name === 'ask') return verb;
-      const target = ['edit', 'file_write', 'file_read'].includes(activity.name)
-        ? basename(activity.target)
-        : activity.target;
-      return verb + ' ' + target;
-    }
-    case 'wake_started':
-    case 'request_sent':
-    case 'first_token':
-    case 'response_complete':
-    case 'tool_finished':
-    case 'empty_retry':
-      return 'thinking';
-    case 'compaction_started':
-    case 'compaction_finished':
-      return 'tidying its notes';
-    default:
-      return null;
-  }
-}
-
-// One line saying what a member is doing now.
-function memberCaption(crew, session, state) {
-  switch (state) {
-    case 'stopped': return 'stopped';
-    case 'needs-you':
-      return session.id === crew.rootId && crew.question && crew.question.leaf !== crew.rootId
-        ? 'passed a question from ' + nameOf(crew, crew.question.leaf) + ' to you'
-        : 'asks you';
-    case 'waiting': {
-      const live = liveChildren(session);
-      return live ? 'waiting on ' + live : 'waiting for your answer';
-    }
-    case 'working': {
-      const activity = crew.activity.get(session.id) || session.activity;
-      return activityCaption(activity) || 'working';
-    }
-    default:
-      return session.parent_id ? 'done' : 'ready';
-  }
+// What a crew screen draws from member to member: names, faces and the shape
+// of the tree. A change to any of these redraws the threads.
+function membersLook(members) {
+  return members
+    .map((member) => [member.id, member.name, member.persona, member.parent_id,
+      member.avatar.seed, member.avatar.picture_url].join(':'))
+    .join('|');
 }
 
 // ---- Opening and closing ----
 
-// A thread draws one member's conversation into `list`: Chat is the root's
-// thread, and a member's screen is that member's.
+// A thread draws one member's items into `list`: Chat is the root's thread,
+// and a member's screen is that member's.
 function newThread(list, scroller, memberId) {
   return {
     list,
     scroller,
     memberId,
-    // The last post a post by the same author joins, the open fold of tool
-    // calls, the Orders card the next order joins, and each call's card or
-    // order row by call id.
+    // The post a post by the same author joins, and the Orders card the next
+    // order joins.
     last: null,
-    fold: null,
     orders: null,
-    calls: new Map(),
-    // The root's reply as it streams, which the durable text replaces.
+    // The element each item drew, by item id, which a newer copy replaces.
+    pieces: new Map(),
+    // Each child's question line, by child: a question the member passes on
+    // to the reader replaces it.
+    askLines: new Map(),
+    // The member's live paragraph.
     live: null,
     // Whether the thread follows its newest item.
     stick: true,
-    // The order rows still waiting on a report, by the child they name.
-    openRows: new Map(),
-    // The newest question card, which its answered copy fills in place.
-    askCard: null,
-    // A child's own question that its next instruction answers.
-    pendingAsk: null,
-    // Each child's question to this member, by child: a question the member
-    // passes on to the reader replaces it.
-    askLines: new Map(),
   };
 }
 
@@ -288,62 +178,45 @@ function newCrew(rootId) {
   return {
     rootId,
     es: null,
-    // Each member's newest activity from the stream, by session id.
-    activity: new Map(),
-    // Each member's recent messages, by session id, to draw its thread when
-    // its screen opens.
-    messages: new Map(),
+    // The crew as the stream's frames give it.
+    members: [],
+    look: '',
+    items: new Map(),
+    tasks: [],
+    files: [],
+    now: null,
+    question: null,
+    // Each member's live paragraph, by member id.
+    live: new Map(),
     chat: newThread(chatList, chatView, rootId),
     // The open member screen's thread, or null.
     member: null,
-    // Every order, report and question between agents, oldest first.
-    signals: [],
-    // The spawn calls whose result has not named their child yet.
-    spawns: new Map(),
-    // The origin of each child's newest question to the root, by child.
-    askOrigins: new Map(),
-    // The question the root put to the reader and the member that asked it.
-    question: null,
-    // The edit and write calls whose result has not arrived, by call id.
-    fileCalls: new Map(),
-    // The task list, as the root's newest `todos` event wrote it.
-    tasks: [],
-    // Each changed file by path: what happened to it, its lines, who, when,
-    // and its newest diff lines.
-    files: new Map(),
-    // The newest file change, for the Files view's "now" block.
-    latest: null,
     renderTimer: null,
   };
 }
 
-// Follows the tree the open session belongs to on one stream. The crew's
-// view state lives on the open session, so closing the session drops it.
-function openCrew(s, rootId) {
-  const crew = newCrew(rootId);
+// Follows the tree session `id` belongs to on one stream. The crew's view
+// state lives on the open session, so closing the session drops it.
+function openCrew(s, id) {
+  const crew = newCrew(id);
   s.crew = crew;
-  chatList.textContent = '';
-  tasksList.textContent = '';
-  filesList.textContent = '';
-  filesNow.textContent = '';
+  clearViews();
   renderTasks(crew);
   renderFiles(crew);
-  crew.es = new EventSource(
-    '/sessions/' + encodeURIComponent(rootId) + '/tree-events?tail=' + TREE_TAIL
-  );
-  crew.es.onmessage = (event) => {
-    if (opened !== s || s.crew !== crew) return;
-    try {
-      handleTreeFrame(crew, JSON.parse(event.data));
-    } catch (error) {
-      showStatus('crew: ' + error.message);
-    }
-  };
+  crew.es = new EventSource('/api/v1/sessions/' + encodeURIComponent(id) + '/crew/stream');
+  for (const [name, apply] of Object.entries(FRAMES)) {
+    crew.es.addEventListener(name, (event) => {
+      if (opened !== s || s.crew !== crew) return;
+      try {
+        apply(s, crew, JSON.parse(event.data));
+      } catch (error) {
+        showStatus('crew: ' + error.message);
+      }
+    });
+  }
   crew.es.onerror = () => {
     if (opened === s && s.crew === crew) showStatus('crew: stream lost, reconnecting');
   };
-  if (s.memberId) buildMember(crew, s.memberId);
-  renderCrew();
 }
 
 function closeCrew(s) {
@@ -353,6 +226,10 @@ function closeCrew(s) {
     s.crew = null;
   }
   hideMember();
+  clearViews();
+}
+
+function clearViews() {
   crewBar.hidden = true;
   crewBarFaces.textContent = '';
   chatList.textContent = '';
@@ -363,25 +240,108 @@ function closeCrew(s) {
   filesNow.textContent = '';
 }
 
-// ---- Drawing what names members ----
-
-// Redraws everything that names members, from the newest session list. The
-// session poll calls this every few seconds.
-function renderCrew() {
-  const s = opened;
-  if (!s || !s.crew) return;
-  const crew = s.crew;
-  renderMembers(crew);
-  renderTasks(crew);
-  renderFiles(crew);
-  // The crew bar can appear as members join, which moves the bottom of the
-  // transcript and the chat; a reader at the newest line stays there.
-  follow();
-  followThread(crew.chat);
+// The root's open question to the reader, as its thread item, or null.
+function openQuestion(s) {
+  const crew = s && s.crew;
+  if (!crew || !crew.question) return null;
+  const item = crew.items.get(crew.question.item_id);
+  return item && item.type === 'question' && item.answer == null ? item : null;
 }
 
-// The stream changes members' states and adds signals many times a second
-// while it replays, so their views redraw once per burst.
+// ---- The crew stream ----
+
+function addItem(crew, item) {
+  crew.items.set(item.id, item);
+  if (crew.items.size > MAX_ITEMS) crew.items.delete(crew.items.keys().next().value);
+}
+
+function threadsOf(crew) {
+  return crew.member ? [crew.chat, crew.member] : [crew.chat];
+}
+
+const FRAMES = {
+  snapshot(s, crew, view) {
+    // A child's id opens its tree: the root's session with the child's
+    // screen over it.
+    if (view.root_id !== s.id) {
+      openTreeAt(view.root_id, s.id);
+      return;
+    }
+    crew.rootId = view.root_id;
+    crew.members = view.members;
+    crew.look = membersLook(view.members);
+    crew.items = new Map();
+    for (const item of view.items) addItem(crew, item);
+    crew.tasks = view.tasks;
+    crew.files = view.files;
+    crew.now = view.now;
+    crew.question = view.question;
+    crew.live = new Map();
+    for (const thread of threadsOf(crew)) drawThread(crew, thread);
+    if (s.memberId && !crew.member) buildMember(crew, s.memberId);
+    renderMembers(crew);
+    renderTasks(crew);
+    renderFiles(crew);
+    scheduleAskSync();
+  },
+  members(s, crew, members) {
+    crew.members = members;
+    for (const id of [...crew.live.keys()]) {
+      const member = memberOf(crew, id);
+      if (member && member.status.state === 'working') continue;
+      crew.live.delete(id);
+      for (const thread of threadsOf(crew)) if (thread.memberId === id) removeLive(thread);
+    }
+    const look = membersLook(members);
+    if (look !== crew.look) {
+      crew.look = look;
+      for (const thread of threadsOf(crew)) drawThread(crew, thread);
+    } else {
+      for (const thread of threadsOf(crew)) refreshOrders(crew, thread);
+    }
+    renderMembers(crew);
+    renderTasks(crew);
+    renderFiles(crew);
+  },
+  item(s, crew, item) {
+    if (item.type === 'text') crew.live.delete(item.author);
+    addItem(crew, item);
+    for (const thread of threadsOf(crew)) {
+      if (item.threads.includes(thread.memberId)) placeItem(crew, thread, item);
+    }
+    scheduleRender(crew);
+    if (crew.question && crew.question.item_id === item.id) scheduleAskSync();
+  },
+  tasks(s, crew, tasks) {
+    crew.tasks = tasks;
+    renderTasks(crew);
+  },
+  file(s, crew, file) {
+    crew.files = [file, ...crew.files.filter((each) => each.path !== file.path)].slice(0, MAX_FILES);
+    renderFiles(crew);
+  },
+  now(s, crew, now) {
+    crew.now = now;
+    renderNow(crew);
+  },
+  question(s, crew, question) {
+    crew.question = question;
+    chatDot.hidden = !question;
+    scheduleAskSync();
+  },
+  delta(s, crew, { member, text }) {
+    crew.live.set(member, (crew.live.get(member) || '') + text);
+    for (const thread of threadsOf(crew)) if (thread.memberId === member) drawLive(crew, thread);
+  },
+  ended(s) {
+    showStatus('session ' + s.id + ' ended');
+    markListEntry();
+    closeSession();
+  },
+};
+
+// Items arrive many times a second while a crew works, so the views that list
+// them redraw once per burst.
 function scheduleRender(crew) {
   if (crew.renderTimer) return;
   crew.renderTimer = window.setTimeout(() => {
@@ -390,31 +350,39 @@ function scheduleRender(crew) {
   }, 0);
 }
 
+// Redraws everything that names members' states.
 function renderMembers(crew) {
-  const members = treeMembers(crew.rootId);
-  renderBar(crew, members);
-  renderTree(crew, members);
+  const root = memberOf(crew, crew.rootId);
+  if (root) updateHeader(root);
+  renderBar(crew);
+  renderTree(crew);
   renderFlow(crew);
-  refreshRows(crew, crew.chat);
-  if (crew.member) {
-    renderMemberHead(crew, crew.member.memberId, members);
-    refreshRows(crew, crew.member);
-  }
-  chatDot.hidden = !sessionOf(crew.rootId).asking;
+  if (crew.member) renderMemberHead(crew, crew.member.memberId);
+  chatDot.hidden = !crew.question;
+  followCrew();
+}
+
+// The header's label and the crew bar change height as members change, which
+// moves the bottom of the transcript and the threads; a reader at the newest
+// line stays there.
+function followCrew() {
+  follow();
+  const crew = opened && opened.crew;
+  if (!crew) return;
+  for (const thread of threadsOf(crew)) followThread(thread);
 }
 
 // The crew bar under the header of Chat: the children's faces and who works
 // or asks the reader. A tap opens Crew.
-function renderBar(crew, members) {
-  const children = members.filter((member) => member.id !== crew.rootId);
+function renderBar(crew) {
+  const children = crew.members.filter((member) => member.id !== crew.rootId);
   crewBar.hidden = children.length === 0;
   crewBarFaces.textContent = '';
   crewBarText.textContent = '';
   if (!children.length) return;
-  for (const child of children.slice(0, 5)) crewBarFaces.appendChild(avatarOf(child, 'xs'));
-  const states = children.map((child) => memberState(crew, child));
-  const working = states.filter((state) => state === 'working').length;
-  const asking = states.filter((state) => state === 'needs-you').length;
+  for (const child of children.slice(0, 5)) crewBarFaces.appendChild(avatarOf(crew, child.id, 'xs'));
+  const working = children.filter((child) => child.status.state === 'working').length;
+  const asking = children.filter((child) => child.status.state === 'needs_you').length;
   const parts = [];
   if (working) parts.push(document.createTextNode(working + ' working'));
   if (asking) {
@@ -434,10 +402,12 @@ crewBar.addEventListener('click', () => setView('crew'));
 
 // ---- Crew: the chain of command ----
 
-function renderTree(crew, members) {
+function renderTree(crew) {
+  const members = crew.members;
   crewTree.textContent = '';
   crewCount.textContent = members.length > 1 ? 'crew of ' + members.length : '';
-  if (!members.length) return;
+  const root = memberOf(crew, crew.rootId);
+  if (!root) return;
   const you = document.createElement('div');
   you.className = 'tree-node';
   const youRow = document.createElement('div');
@@ -448,79 +418,83 @@ function renderTree(crew, members) {
   youRow.appendChild(badge);
   const youText = document.createElement('span');
   youText.className = 'tree-you__text';
-  youText.textContent = 'You give orders to ' + nameOf(crew, crew.rootId) + ' only.';
+  youText.textContent = 'You give orders to ' + root.name + ' only.';
   youRow.appendChild(youText);
   you.appendChild(youRow);
   const kids = document.createElement('div');
   kids.className = 'tree-kids';
-  kids.appendChild(treeNode(crew, members, sessionOf(crew.rootId)));
+  kids.appendChild(treeNode(crew, root));
   you.appendChild(kids);
   crewTree.appendChild(you);
 }
 
-function treeNode(crew, members, session) {
+function treeNode(crew, member) {
   const node = document.createElement('div');
   node.className = 'tree-node';
-  const state = memberState(crew, session);
   const row = document.createElement('button');
   row.type = 'button';
   row.className = 'tree-row';
-  row.dataset.member = session.id;
-  row.appendChild(avatarOf(session, 'md', state));
+  row.dataset.member = member.id;
+  row.appendChild(avatarOf(crew, member.id, 'md', ringOf(member)));
   const body = document.createElement('span');
   body.className = 'tree-row__body';
   const head = document.createElement('span');
   head.className = 'tree-row__head';
   const name = document.createElement('span');
   name.className = 'tree-row__name';
-  name.textContent = nameOf(crew, session.id);
+  name.textContent = member.name;
   head.appendChild(name);
-  head.appendChild(statePill(session, state));
+  head.appendChild(statePill(member));
   body.appendChild(head);
   const now = document.createElement('span');
   now.className = 'tree-row__line';
-  now.textContent = memberCaption(crew, session, state);
+  now.textContent = member.status.caption;
   body.appendChild(now);
-  const signal = newestSignal(crew, session.id);
-  if (signal) {
+  const exchange = newestExchange(crew, member.id);
+  if (exchange) {
     const line = document.createElement('span');
     line.className = 'tree-row__line';
     const kind = document.createElement('b');
-    kind.textContent = SIGNAL_WORDS[signal.kind];
+    kind.textContent = FLOW_WORDS[exchange.kind];
     line.appendChild(kind);
-    line.appendChild(document.createTextNode(' · ' + firstLine(signal.text)));
+    line.appendChild(document.createTextNode(' · ' + firstLine(exchange.text)));
     body.appendChild(line);
   }
   row.appendChild(body);
   // The root's thread is Chat, so its node opens its Log.
   row.addEventListener('click', () => {
-    if (session.id === crew.rootId) setView('log');
-    else openMember(session.id);
+    if (member.id === crew.rootId) setView('log');
+    else openMember(member.id);
   });
   node.appendChild(row);
-  const children = childrenOf(members, session.id, crew.rootId);
+  const children = childrenOf(crew.members, member.id, crew.rootId);
   if (children.length) {
     const kids = document.createElement('div');
     kids.className = 'tree-kids';
-    for (const child of children) kids.appendChild(treeNode(crew, members, child));
+    for (const child of children) kids.appendChild(treeNode(crew, child));
     node.appendChild(kids);
   }
   return node;
 }
 
-// The newest order a member received or report it sent.
-function newestSignal(crew, id) {
-  for (let i = crew.signals.length - 1; i >= 0; i--) {
-    const signal = crew.signals[i];
-    if (signal.kind === 'order' && signal.to === id) return signal;
-    if (['report', 'ask', 'failure'].includes(signal.kind) && signal.from === id) return signal;
+// The newest order a member received or report it sent; for the root, the
+// reader's newest message.
+function newestExchange(crew, id) {
+  const items = [...crew.items.values()];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.type === 'order' && item.child === id) return { kind: 'order', text: item.text };
+    if (item.type === 'report' && item.child === id) return { kind: item.kind, text: item.text };
+    if (item.type === 'received' && id === crew.rootId && item.author === id) {
+      return { kind: 'order', text: item.text };
+    }
   }
   return null;
 }
 
 // ---- Crew: the flow ----
 
-const SIGNAL_WORDS = {
+const FLOW_WORDS = {
   order: 'Order',
   report: 'Report',
   ask: 'Asked',
@@ -536,83 +510,99 @@ const FLOW_KINDS = {
   question: ['ask', 'question', 'answer'],
 };
 
-function addSignal(crew, signal) {
-  crew.signals.push(signal);
-  if (crew.signals.length > MAX_SIGNALS) crew.signals.shift();
+// What kind of exchange an item with a flow is.
+function flowKind(item) {
+  switch (item.type) {
+    case 'report': return item.kind;
+    case 'question': return 'question';
+    case 'answer': return 'answer';
+    default: return 'order';
+  }
 }
 
+function itemText(item) {
+  return item.type === 'question' ? item.message : item.text || '';
+}
+
+// Flow is the items that pass between two parties, newest first.
 function renderFlow(crew) {
   for (const chip of flowChips.querySelectorAll('[data-flow]')) {
     chip.setAttribute('aria-pressed', String(chip.dataset.flow === flowFilter));
   }
   flowList.textContent = '';
   const kinds = FLOW_KINDS[flowFilter];
+  const items = [...crew.items.values()];
   const shown = [];
-  for (let i = crew.signals.length - 1; i >= 0 && shown.length < FLOW_ROWS; i--) {
-    const signal = crew.signals[i];
-    if (!kinds || kinds.includes(signal.kind)) shown.push(signal);
+  for (let i = items.length - 1; i >= 0 && shown.length < FLOW_ROWS; i--) {
+    const item = items[i];
+    if (item.from && item.to && (!kinds || kinds.includes(flowKind(item)))) shown.push(item);
   }
   if (!shown.length) {
     flowList.appendChild(emptyNote('No orders or reports yet.'));
     return;
   }
-  for (const signal of shown) flowList.appendChild(flowRow(crew, signal));
+  for (const item of shown) flowList.appendChild(flowRow(crew, item));
 }
 
-function flowRow(crew, signal) {
+function flowRow(crew, item) {
+  const kind = flowKind(item);
   const row = document.createElement('button');
   row.type = 'button';
   row.className = 'flow-row';
-  row.dataset.kind = signal.kind;
+  row.dataset.kind = kind;
   const time = document.createElement('span');
   time.className = 'flow-row__time';
-  time.textContent = clockTime(signal.atMs);
+  time.textContent = clockTime(item.at_ms);
   row.appendChild(time);
   const faces = document.createElement('span');
   faces.className = 'flow-row__faces';
-  faces.appendChild(faceOf(signal.from));
+  faces.appendChild(partyFace(crew, item.from));
   const arrow = document.createElement('span');
   arrow.className = 'flow-row__to';
   arrow.textContent = '›';
   arrow.setAttribute('aria-label', 'to');
   faces.appendChild(arrow);
-  faces.appendChild(faceOf(signal.to));
+  faces.appendChild(partyFace(crew, item.to));
   row.appendChild(faces);
   const body = document.createElement('span');
   body.className = 'flow-row__body';
   const head = document.createElement('span');
   head.className = 'flow-row__head';
-  const kind = document.createElement('b');
-  kind.textContent = SIGNAL_WORDS[signal.kind];
-  head.appendChild(kind);
-  head.appendChild(document.createTextNode(' ' + whoName(crew, signal.from) + ' › ' + whoName(crew, signal.to)));
+  const word = document.createElement('b');
+  word.textContent = FLOW_WORDS[kind];
+  head.appendChild(word);
+  head.appendChild(document.createTextNode(' ' + partyName(crew, item.from) + ' › ' + partyName(crew, item.to)));
   body.appendChild(head);
   const text = document.createElement('span');
   text.className = 'flow-row__text';
-  text.textContent = firstLine(signal.text);
+  text.textContent = firstLine(itemText(item));
   body.appendChild(text);
   row.appendChild(body);
-  // A tap opens the agent the signal is about: the child, not the reader or
+  // A tap opens the agent the item is about: the child, not the reader or
   // the root.
-  const target = [signal.from, signal.to].find((id) => id !== 'you' && id !== crew.rootId);
+  const target = [item.from, item.to]
+    .find((party) => party.kind === 'member' && party.id !== crew.rootId);
   row.addEventListener('click', () => {
-    if (target) openMember(target);
+    if (target) openMember(target.id);
   });
   return row;
 }
 
-function faceOf(id) {
-  if (id === 'you') {
+function partyFace(crew, party) {
+  if (party.kind === 'you') {
     const badge = document.createElement('span');
     badge.className = 'you-badge you-badge--xs';
     badge.textContent = 'You';
     return badge;
   }
-  return avatarOf(sessionOf(id), 'xs');
+  if (party.kind === 'persona') return avatar({ seed: party.name, persona: party.name, size: 'xs' });
+  return avatarOf(crew, party.id, 'xs');
 }
 
-function whoName(crew, id) {
-  return id === 'you' ? 'You' : nameOf(crew, id);
+function partyName(crew, party) {
+  if (party.kind === 'you') return 'You';
+  if (party.kind === 'persona') return personaLabel(party.name) || 'Agent';
+  return nameOf(crew, party.id);
 }
 
 for (const chip of flowChips.querySelectorAll('[data-flow]')) {
@@ -650,17 +640,13 @@ function showMember(id) {
 
 function buildMember(crew, id) {
   closeMemberLog();
-  memberThread.textContent = '';
   memberCrew.textContent = '';
   crew.member = newThread(memberThread, memberScroll, id);
-  for (const { message, atMs } of crew.messages.get(id) || []) {
-    drawThreadMessage(crew, crew.member, message, atMs);
-  }
+  drawThread(crew, crew.member);
   setMemberView('thread');
   view.dataset.member = id;
   memberView.hidden = false;
-  renderMemberHead(crew, id, treeMembers(crew.rootId));
-  crew.member.stick = true;
+  renderMemberHead(crew, id);
   followThread(crew.member);
 }
 
@@ -676,57 +662,55 @@ function hideMember() {
   memberCrew.textContent = '';
 }
 
-function renderMemberHead(crew, id, members) {
-  const session = sessionOf(id);
-  const state = memberState(crew, session);
+function renderMemberHead(crew, id) {
+  const member = memberOf(crew, id);
   memberFace.textContent = '';
-  memberFace.appendChild(avatarOf(session, 'md', state));
+  memberFace.appendChild(avatarOf(crew, id, 'md', ringOf(member)));
   const name = nameOf(crew, id);
   memberTitle.textContent = name;
-  memberSub.textContent = [pathNames(crew, id).join(' › '), stateWord(session, state), session.node]
+  memberSub.textContent = [pathNames(crew, id).join(' › '), member && member.status.word, member && member.node]
     .filter(Boolean)
     .join(' · ');
-  const parent = session.parent_id ? nameOf(crew, session.parent_id) : null;
+  const parent = member && member.parent_id ? nameOf(crew, member.parent_id) : null;
   const lead = nameOf(crew, crew.rootId);
   memberFootText.textContent = parent
     ? name + ' takes orders from ' + parent + '. To change its work, tell ' + lead + '.'
     : '';
   btnAskLead.textContent = 'Ask ' + lead;
   memberCrew.textContent = '';
-  const children = childrenOf(members, id, crew.rootId);
+  const children = childrenOf(crew.members, id, crew.rootId);
   if (!children.length) return;
   const label = document.createElement('div');
   label.className = 'bs-label';
   label.textContent = name + '’s crew';
   memberCrew.appendChild(label);
   for (const child of children) {
-    const childState = memberState(crew, child);
-    const signal = newestSignal(crew, child.id);
-    memberCrew.appendChild(memberRow(crew, child, childState, signal ? firstLine(signal.text) : ''));
+    const exchange = newestExchange(crew, child.id);
+    memberCrew.appendChild(memberRow(crew, child, exchange ? firstLine(exchange.text) : ''));
   }
 }
 
 // A row naming a member: its face, its name, a line of text and its state.
 // A tap opens its screen.
-function memberRow(crew, session, state, text) {
+function memberRow(crew, member, text) {
   const row = document.createElement('button');
   row.type = 'button';
   row.className = 'bs-order';
-  row.dataset.member = session.id;
-  row.appendChild(avatarOf(session, 'sm'));
+  row.dataset.member = member.id;
+  row.appendChild(avatarOf(crew, member.id, 'sm'));
   const body = document.createElement('span');
   body.className = 'bs-order__body';
   const name = document.createElement('span');
   name.className = 'bs-order__name';
-  name.textContent = nameOf(crew, session.id);
+  name.textContent = member.name;
   body.appendChild(name);
   const line = document.createElement('span');
   line.className = 'bs-order__text';
   line.textContent = text;
   body.appendChild(line);
   row.appendChild(body);
-  row.appendChild(statePill(session, state));
-  row.addEventListener('click', () => openMember(session.id));
+  row.appendChild(statePill(member));
+  row.addEventListener('click', () => openMember(member.id));
   return row;
 }
 
@@ -736,6 +720,7 @@ function setMemberView(name) {
     chip.setAttribute('aria-pressed', String(chip.dataset.memberView === name));
   }
   if (name === 'log' && opened && opened.memberId) followMemberLog(opened.memberId);
+  else closeMemberLog();
 }
 
 for (const chip of memberView.querySelectorAll('.member-switch [data-member-view]')) {
@@ -758,160 +743,139 @@ btnAskLead.addEventListener('click', () => {
   input.setSelectionRange(input.value.length, input.value.length);
 });
 
-// ---- The tree stream ----
-
-function handleTreeFrame(crew, frame) {
-  if (Object.prototype.hasOwnProperty.call(frame, 'delta')) {
-    if (frame.session_id === crew.rootId) drawDelta(crew.chat, frame.delta);
-    return;
-  }
-  if (!frame.event) return;
-  const event = frame.event;
-  const member = frame.session_id;
-  switch (event.kind) {
-    case 'message': {
-      const message = event.message;
-      keepMessage(crew, member, message, event.at_ms);
-      track(crew, member, message, event.at_ms);
-      if (member === crew.rootId) drawThreadMessage(crew, crew.chat, message, event.at_ms);
-      if (crew.member && crew.member.memberId === member) {
-        drawThreadMessage(crew, crew.member, message, event.at_ms);
-      }
-      scheduleRender(crew);
-      break;
-    }
-    case 'todos':
-      if (member === crew.rootId) {
-        crew.tasks = Array.isArray(event.items) ? event.items : [];
-        renderTasks(crew);
-      }
-      break;
-    case 'activity': {
-      crew.activity.set(member, event);
-      if (event.phase === 'tool_started' || event.phase === 'tool_finished') scheduleRender(crew);
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-function keepMessage(crew, member, message, atMs) {
-  let kept = crew.messages.get(member);
-  if (!kept) {
-    kept = [];
-    crew.messages.set(member, kept);
-  }
-  kept.push({ message, atMs });
-  if (kept.length > MAX_MEMBER_MESSAGES) kept.shift();
-}
-
-// What one message tells the whole crew, whoever's thread is on screen: the
-// orders, reports and questions between agents, the question the reader
-// holds, and the files the crew changed.
-function track(crew, member, message, atMs) {
-  const block = message.block;
-  const isRoot = member === crew.rootId;
-  if (message.role === 'assistant') {
-    if (block.kind === 'tool_call') {
-      const args = block.args || {};
-      if (block.name === 'spawn') {
-        crew.spawns.set(block.id, { from: member, text: String(args.instructions || ''), atMs });
-      } else if (block.name === 'message_child') {
-        addSignal(crew, { kind: 'order', from: member, to: args.id, text: String(args.text || ''), atMs });
-      } else if (block.name === 'edit' || block.name === 'file_write') {
-        const path = String(args.path || '');
-        crew.fileCalls.set(block.id, { name: block.name, path, memberId: member, atMs });
-        noteFileChange(crew, member, path, block.name === 'file_write' ? 'written' : 'edited', null, null, atMs, diffLines(block.name, args));
-      }
-    } else if (block.kind === 'ask' && isRoot) {
-      const leaf = block.child_id ? crew.askOrigins.get(block.child_id) || block.child_id : crew.rootId;
-      if (block.answer) {
-        if (crew.question && crew.question.message === block.message) {
-          addSignal(crew, { kind: 'answer', from: 'you', to: leaf, text: block.answer, atMs });
-          crew.question = null;
-        }
-      } else {
-        addSignal(crew, { kind: 'question', from: leaf, to: 'you', text: block.message, atMs });
-        crew.question = { leaf, message: block.message };
-      }
-    }
-    return;
-  }
-  switch (block.kind) {
-    case 'text':
-      if (!isRoot || block.text === USER_REJECTED_TEXT) {
-        if (isRoot) crew.question = null;
-        return;
-      }
-      // The reader's message answers the root's own question, or is an order.
-      if (crew.question && crew.question.leaf === crew.rootId) {
-        addSignal(crew, { kind: 'answer', from: 'you', to: crew.rootId, text: block.text, atMs });
-      } else {
-        addSignal(crew, { kind: 'order', from: 'you', to: crew.rootId, text: block.text, atMs });
-      }
-      crew.question = null;
-      return;
-    case 'child_event': {
-      const kind = block.event_kind === 'failure' ? 'failure' : block.event_kind === 'ask' ? 'ask' : 'report';
-      addSignal(crew, { kind, from: block.child_id, to: member, text: block.text, atMs });
-      if (kind === 'ask' && isRoot) crew.askOrigins.set(block.child_id, block.origin || block.child_id);
-      return;
-    }
-    case 'tool_result': {
-      const content = block.content || {};
-      const spawn = crew.spawns.get(block.id);
-      if (spawn) {
-        crew.spawns.delete(block.id);
-        if (!block.is_error && content.child_id) {
-          addSignal(crew, { kind: 'order', from: spawn.from, to: content.child_id, text: spawn.text, atMs: spawn.atMs });
-        }
-        return;
-      }
-      const call = crew.fileCalls.get(block.id);
-      if (call) {
-        crew.fileCalls.delete(block.id);
-        if (block.is_error) return;
-        const op = call.name === 'file_write' && content.created ? 'created' : 'edited';
-        noteFileChange(crew, call.memberId, call.path, op, content.added, content.removed, call.atMs, null);
-        return;
-      }
-      // A shell command names the files its run changed.
-      const files = Array.isArray(content.files) ? content.files : [];
-      for (const file of files) {
-        noteFileChange(crew, member, file.path, file.op, null, null, atMs, null, true);
-      }
-      return;
-    }
-    default:
-      return;
-  }
-}
-
 // ---- Threads ----
-
-function sessionOf(id) {
-  return sessions.find((session) => session.id === id) || { id, persona: null };
-}
-
-function nameOf(crew, id) {
-  const members = treeMembers(crew.rootId);
-  const session = members.find((each) => each.id === id) || sessionOf(id);
-  return memberName(session, members.length ? members : [session]);
-}
 
 function clockTime(atMs) {
   if (atMs == null) return '';
   return new Date(atMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 }
 
-// Adds an item to a thread, dropping the oldest past the cap, and keeps the
+// Draws every item of the thread's member from the crew, oldest first.
+function drawThread(crew, thread) {
+  thread.list.textContent = '';
+  thread.last = null;
+  thread.orders = null;
+  thread.pieces = new Map();
+  thread.askLines = new Map();
+  thread.live = null;
+  for (const item of crew.items.values()) {
+    if (item.threads.includes(thread.memberId)) placeItem(crew, thread, item);
+  }
+  drawLive(crew, thread);
+  thread.stick = true;
+  followThread(thread);
+}
+
+// Adds an item to a thread, or replaces the element an earlier copy of it
+// drew.
+function placeItem(crew, thread, item) {
+  const old = thread.pieces.get(item.id);
+  if (old) {
+    const piece = replacement(crew, thread, item);
+    if (piece) {
+      old.replaceWith(piece);
+      thread.pieces.set(item.id, piece);
+    }
+    return;
+  }
+  const piece = drawItem(crew, thread, item);
+  if (piece) thread.pieces.set(item.id, piece);
+  followThread(thread);
+}
+
+// The element that takes an earlier copy's place. A post's body, an order's
+// row and a whole line are each replaced where they stand.
+function replacement(crew, thread, item) {
+  switch (item.type) {
+    case 'text': return markdown(item.text);
+    case 'received':
+      return thread.memberId === crew.rootId ? yourMessage(item.text, item.at_ms) : markdown(item.text);
+    case 'tools': return foldLine(item.text);
+    case 'diff': return diffCard(item.path, item.lines, item.added, item.removed, false);
+    case 'order': return orderRow(crew, item);
+    case 'question':
+      return thread.memberId === crew.rootId ? askCard(crew, item) : childAsk(item);
+    case 'report': return reportLine(crew, item);
+    default: return null;
+  }
+}
+
+// Draws one item of the member a thread draws. Chat is the root's thread: the
+// reader's messages, the root's text, file changes and questions, its orders
+// as cards and its children's reports as lines. A child's thread draws its
+// parent's orders as posts by the parent. Everything else is in the Log.
+function drawItem(crew, thread, item) {
+  const self = thread.memberId;
+  const isRoot = self === crew.rootId;
+  switch (item.type) {
+    case 'received': {
+      if (isRoot) return appendAlone(thread, yourMessage(item.text, item.at_ms));
+      const parent = (memberOf(crew, self) || {}).parent_id || self;
+      return post(crew, thread, parent, item.at_ms, markdown(item.text), 'order');
+    }
+    case 'text': {
+      const body = markdown(item.text);
+      const live = thread.live;
+      if (live && item.author === self) {
+        live.body.replaceWith(body);
+        thread.live = null;
+        return body;
+      }
+      return post(crew, thread, item.author, item.at_ms, body);
+    }
+    case 'tools':
+      return appendAlone(thread, foldLine(item.text));
+    case 'diff':
+      return post(crew, thread, item.author, item.at_ms,
+        diffCard(item.path, item.lines, item.added, item.removed, false));
+    case 'order':
+      return addOrder(crew, thread, item);
+    case 'question': {
+      if (!isRoot) {
+        // A child asks its parent; the answer is drawn under the question.
+        const parent = (memberOf(crew, self) || {}).parent_id;
+        const body = childAsk(item);
+        post(crew, thread, self, item.at_ms, body, 'asked ' + (parent ? nameOf(crew, parent) : ''));
+        thread.last = null;
+        return body;
+      }
+      // A question the root passes on takes the place of the child's line.
+      const raised = item.raised_from ? thread.askLines.get(item.raised_from) : null;
+      if (raised) {
+        raised.remove();
+        thread.askLines.delete(item.raised_from);
+      }
+      return appendAlone(thread, askCard(crew, item));
+    }
+    case 'report': {
+      const line = appendAlone(thread, reportLine(crew, item));
+      if (item.kind === 'ask') thread.askLines.set(item.child, line);
+      return line;
+    }
+    case 'rejected':
+      return appendAlone(thread, note('You dismissed the question', 'muted'));
+    case 'cleared':
+      return appendAlone(thread, note(nameOf(crew, item.author) + ' started fresh: ' + (item.reason || ''), 'muted'));
+    default:
+      // An answer is drawn under its question; Flow lists it.
+      return null;
+  }
+}
+
+// Adds an element to a thread, dropping the oldest past the cap, and keeps the
 // newest in view for a reader who is at the bottom.
-function appendItem(thread, item) {
-  thread.list.appendChild(item);
+function appendItem(thread, el) {
+  thread.list.appendChild(el);
   thread.orders = null;
   while (thread.list.children.length > MAX_THREAD_ITEMS) thread.list.removeChild(thread.list.firstChild);
   followThread(thread);
+}
+
+// Adds an element no later post joins.
+function appendAlone(thread, el) {
+  appendItem(thread, el);
+  thread.last = null;
+  return el;
 }
 
 function followThread(thread) {
@@ -930,20 +894,20 @@ for (const [scroller, threadOf] of [
 }
 
 // A post by a member: avatar, a head naming the member, a word saying what
-// the post is, and the body. A post by the author of the item above, of the
-// same kind, joins that item instead of repeating the head.
+// the post is, and the body. A post by the author of the post above, of the
+// same kind, joins that post instead of repeating the head. Returns the body.
 function post(crew, thread, authorId, atMs, body, label) {
   const last = thread.last;
   thread.orders = null;
-  if (last && last.authorId === authorId && last.label === label && !thread.fold) {
+  if (last && last.authorId === authorId && last.label === label) {
     last.body.appendChild(body);
     followThread(thread);
-    return last;
+    return body;
   }
-  const item = document.createElement('div');
-  item.className = 'bs-msg';
-  item.dataset.member = authorId;
-  item.appendChild(avatarOf(sessionOf(authorId), 'sm'));
+  const el = document.createElement('div');
+  el.className = 'bs-msg';
+  el.dataset.member = authorId;
+  el.appendChild(avatarOf(crew, authorId, 'sm'));
   const column = document.createElement('div');
   column.className = 'bs-msg__column';
   const head = document.createElement('div');
@@ -964,11 +928,10 @@ function post(crew, thread, authorId, atMs, body, label) {
   bodyEl.className = 'bs-msg__body';
   bodyEl.appendChild(body);
   column.appendChild(bodyEl);
-  item.appendChild(column);
-  appendItem(thread, item);
-  thread.last = { authorId, label, body: bodyEl };
-  thread.fold = null;
-  return thread.last;
+  el.appendChild(column);
+  appendItem(thread, el);
+  thread.last = { authorId, label, el, body: bodyEl };
+  return body;
 }
 
 function markdown(text) {
@@ -986,117 +949,37 @@ function plain(text) {
 }
 
 // Your own message: the only bubble in the chat.
-function yourMessage(thread, text, atMs) {
-  const item = document.createElement('div');
-  item.className = 'bs-msg bs-msg--you';
-  item.dataset.member = 'you';
+function yourMessage(text, atMs) {
+  const el = document.createElement('div');
+  el.className = 'bs-msg bs-msg--you';
+  el.dataset.member = 'you';
   const column = document.createElement('div');
   const body = document.createElement('div');
   body.className = 'bs-msg__body';
   body.textContent = text;
   body.title = clockTime(atMs);
   column.appendChild(body);
-  item.appendChild(column);
-  appendItem(thread, item);
-  thread.last = null;
-  thread.fold = null;
+  el.appendChild(column);
+  return el;
 }
 
-// A note across a thread: a cleared context, a summary.
-function note(thread, text, kind) {
-  const item = document.createElement('div');
-  item.className = 'chat-note' + (kind ? ' ' + kind : '');
-  item.textContent = text;
-  appendItem(thread, item);
-  thread.last = null;
-  thread.fold = null;
+// A note across a thread: a cleared context, a dismissed question.
+function note(text, kind) {
+  const el = document.createElement('div');
+  el.className = 'chat-note' + (kind ? ' ' + kind : '');
+  el.textContent = text;
+  return el;
 }
 
-// The words a folded line uses for each kind of call.
-const FOLD_WORDS = {
-  read: ['read', 'file', 'files'],
-  search: ['searched', 'time', 'times'],
-  shell: ['ran', 'command', 'commands'],
-  fetch: ['fetched', 'page', 'pages'],
-  skill: ['loaded', 'skill', 'skills'],
-  tasks: ['updated the task list', '', ''],
-  other: ['used', 'tool', 'tools'],
-};
-
-function foldKind(name) {
-  switch (name) {
-    case 'file_read':
-    case 'history_read':
-      return 'read';
-    case 'grep':
-    case 'glob':
-      return 'search';
-    case 'shell':
-      return 'shell';
-    case 'webfetch':
-      return 'fetch';
-    case 'skill':
-      return 'skill';
-    case 'todowrite':
-      return 'tasks';
-    default:
-      return 'other';
-  }
-}
-
-function foldText(counts) {
-  const parts = [];
-  for (const [kind, count] of Object.entries(counts)) {
-    const [verb, one, many] = FOLD_WORDS[kind];
-    if (kind === 'tasks') parts.push(verb);
-    else parts.push(verb + ' ' + count + ' ' + (count === 1 ? one : many));
-  }
-  return parts.join(' · ');
-}
-
-// A tool call that is neither an order nor a file change joins the thread's
-// folded line: one quiet line per run of calls. A tap lists them.
-function foldCall(thread, name, args) {
-  let fold = thread.fold;
-  if (!fold) {
-    const item = document.createElement('div');
-    item.className = 'bs-activity-wrap';
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'bs-activity';
-    button.appendChild(icon('read'));
-    const label = document.createElement('span');
-    button.appendChild(label);
-    const list = document.createElement('div');
-    list.className = 'bs-activity__calls';
-    list.hidden = true;
-    button.addEventListener('click', () => {
-      list.hidden = !list.hidden;
-    });
-    item.appendChild(button);
-    item.appendChild(list);
-    appendItem(thread, item);
-    fold = { counts: {}, label, list };
-    thread.fold = fold;
-    thread.last = null;
-  }
-  const kind = foldKind(name);
-  fold.counts[kind] = (fold.counts[kind] || 0) + 1;
-  fold.label.textContent = foldText(fold.counts);
-  const line = document.createElement('div');
-  line.className = 'bs-activity__call';
-  line.textContent = name + (callTarget(name, args) ? ' ' + callTarget(name, args) : '');
-  fold.list.appendChild(line);
-}
-
-function callTarget(name, args) {
-  if (!args || typeof args !== 'object') return '';
-  const key = {
-    file_read: 'path', grep: 'pattern', glob: 'pattern', shell: 'command',
-    webfetch: 'url', skill: 'name', history_read: 'op',
-  }[name];
-  const value = key ? args[key] : null;
-  return typeof value === 'string' ? value.split('\n').find((line) => line.trim()) || '' : '';
+// The tool calls a member made between two messages, as one quiet line.
+function foldLine(text) {
+  const el = document.createElement('div');
+  el.className = 'bs-activity';
+  el.appendChild(icon('read'));
+  const label = document.createElement('span');
+  label.textContent = text;
+  el.appendChild(label);
+  return el;
 }
 
 // Line counts as the record prints them: a sign before each number, so the
@@ -1120,20 +1003,8 @@ function countEl(added, removed) {
   return count;
 }
 
-// The diff lines a call's arguments carry: an edit's old and new text, or
-// the start of a new file.
-function diffLines(name, args) {
-  const lines = [];
-  if (name === 'edit') {
-    for (const line of String(args.old || '').split('\n')) if (line !== '') lines.push(['del', line]);
-    for (const line of String(args.new || '').split('\n')) if (line !== '') lines.push(['add', line]);
-  } else if (name === 'file_write') {
-    for (const line of String(args.content || '').split('\n')) if (line !== '') lines.push(['add', line]);
-  }
-  return lines;
-}
-
-function diffCard(path, lines, open) {
+// A changed file's card: its path, its counts and the lines its edit changed.
+function diffCard(path, lines, added, removed, open) {
   const card = document.createElement('div');
   card.className = 'bs-diff';
   const head = document.createElement('div');
@@ -1143,135 +1014,26 @@ function diffCard(path, lines, open) {
   pathEl.className = 'bs-diff__path';
   pathEl.textContent = path;
   head.appendChild(pathEl);
-  const counts = document.createElement('span');
-  head.appendChild(counts);
+  head.appendChild(countEl(added, removed));
   card.appendChild(head);
   const body = document.createElement('div');
   const shown = open ? lines : lines.slice(0, CARD_LINES);
-  for (const [kind, text] of shown) {
-    const line = document.createElement('div');
-    line.className = 'bs-diff__line is-' + kind;
-    line.textContent = text;
-    body.appendChild(line);
+  for (const line of shown) {
+    const el = document.createElement('div');
+    el.className = 'bs-diff__line is-' + (line.added ? 'add' : 'del');
+    el.textContent = line.text;
+    body.appendChild(el);
   }
   if (!open && lines.length > CARD_LINES) {
     const more = document.createElement('button');
     more.type = 'button';
     more.className = 'bs-diff__more';
     more.textContent = (lines.length - CARD_LINES) + ' more lines';
-    more.addEventListener('click', () => card.replaceWith(diffCard(path, lines, true)));
+    more.addEventListener('click', () => card.replaceWith(diffCard(path, lines, added, removed, true)));
     body.appendChild(more);
   }
   card.appendChild(body);
-  return { card, counts };
-}
-
-// One message of the member a thread draws. Chat is the root's thread: the
-// reader's messages, the root's text, file changes and questions, its orders
-// as cards and its children's reports as lines. A child's thread draws its
-// parent's orders as posts by the parent. Everything else is in the Log.
-function drawThreadMessage(crew, thread, message, atMs) {
-  const block = message.block;
-  const self = thread.memberId;
-  const isRoot = self === crew.rootId;
-  if (message.role === 'user') {
-    switch (block.kind) {
-      case 'text':
-        if (isRoot) {
-          if (block.text === USER_REJECTED_TEXT) note(thread, 'You dismissed the question', 'muted');
-          else yourMessage(thread, block.text, atMs);
-        } else if (thread.pendingAsk) {
-          // The text that follows a child's own question answers it.
-          answerAsk(thread.pendingAsk, 'Answer: ' + block.text);
-          thread.pendingAsk = null;
-        } else {
-          const parent = sessionOf(self).parent_id || self;
-          post(crew, thread, parent, atMs, markdown(block.text), 'order');
-        }
-        return;
-      case 'tool_result':
-        drawResult(crew, thread, block);
-        return;
-      case 'child_event':
-        drawChildEvent(crew, thread, block, atMs);
-        return;
-      default:
-        return;
-    }
-  }
-  switch (block.kind) {
-    case 'text': {
-      if (!block.text) return;
-      const live = thread.live;
-      if (live) {
-        live.body.replaceWith(markdown(block.text));
-        thread.live = null;
-        return;
-      }
-      post(crew, thread, self, atMs, markdown(block.text));
-      return;
-    }
-    case 'tool_call':
-      drawCall(crew, thread, block, atMs);
-      return;
-    case 'ask':
-      drawAsk(crew, thread, block, atMs);
-      return;
-    case 'summary':
-      note(thread, nameOf(crew, self) + ' compacted its notes', 'muted');
-      return;
-    case 'context_cleared':
-      note(thread, nameOf(crew, self) + ' started fresh: ' + (block.reason || ''), 'muted');
-      return;
-    default:
-      return;
-  }
-}
-
-function drawCall(crew, thread, block, atMs) {
-  const args = block.args || {};
-  const self = thread.memberId;
-  switch (block.name) {
-    case 'spawn': {
-      const row = orderRow(crew, thread, atMs, null, args.persona, String(args.instructions || ''));
-      thread.calls.set(block.id, { name: 'spawn', row });
-      return;
-    }
-    case 'message_child':
-      orderRow(crew, thread, atMs, args.id, null, String(args.text || ''));
-      return;
-    case 'edit':
-    case 'file_write': {
-      const path = String(args.path || '');
-      const { card, counts } = diffCard(path, diffLines(block.name, args), false);
-      post(crew, thread, self, atMs, card);
-      thread.calls.set(block.id, { name: block.name, counts });
-      return;
-    }
-    case 'ask':
-      // The question itself arrives as its own message.
-      return;
-    default:
-      foldCall(thread, block.name, args);
-  }
-}
-
-function drawResult(crew, thread, block) {
-  const call = thread.calls.get(block.id);
-  if (!call) return;
-  thread.calls.delete(block.id);
-  const content = block.content || {};
-  if (call.name === 'spawn') {
-    if (block.is_error || !content.child_id) setOutcome(call.row, 'failed');
-    else bindRow(crew, thread, call.row, content.child_id);
-    return;
-  }
-  if (block.is_error) {
-    call.counts.className = 'bs-count error';
-    call.counts.textContent = 'failed';
-    return;
-  }
-  call.counts.replaceWith(countEl(content.added, content.removed));
+  return card;
 }
 
 // ---- Orders ----
@@ -1282,211 +1044,175 @@ const OUTCOMES = {
   failed: ['stopped', 'failed'],
 };
 
-// One order in the thread's Orders card: the orders a member gives in a row
-// are one card under its text, a row per child. The row shows the child's
-// live state until the child reports, asks or fails, then that outcome.
-function orderRow(crew, thread, atMs, childId, persona, text) {
+// The orders a member gives in a row are one card under its text, a row per
+// child.
+function addOrder(crew, thread, item) {
   if (!thread.orders) {
     const card = document.createElement('div');
     card.className = 'bs-orders';
     const label = document.createElement('div');
     label.className = 'bs-label';
     card.appendChild(label);
-    post(crew, thread, thread.memberId, atMs, card);
+    post(crew, thread, thread.memberId, item.at_ms, card);
     thread.orders = { card, label, count: 0 };
   }
   const orders = thread.orders;
   orders.count += 1;
   orders.label.textContent = orders.count === 1 ? 'Order' : 'Orders · ' + orders.count;
-  const el = document.createElement('button');
-  el.type = 'button';
-  el.className = 'bs-order';
-  const row = { el, childId: null, persona, face: null, name: null, pill: null, outcome: null };
-  row.face = document.createElement('span');
-  row.face.className = 'bs-order__face';
-  el.appendChild(row.face);
-  const body = document.createElement('span');
-  body.className = 'bs-order__body';
-  row.name = document.createElement('span');
-  row.name.className = 'bs-order__name';
-  body.appendChild(row.name);
-  const line = document.createElement('span');
-  line.className = 'bs-order__text';
-  line.textContent = firstLine(text);
-  body.appendChild(line);
-  el.appendChild(body);
-  row.pill = document.createElement('span');
-  el.appendChild(row.pill);
-  el.addEventListener('click', () => {
-    if (row.childId) openMember(row.childId);
-  });
-  orders.card.appendChild(el);
-  if (childId) bindRow(crew, thread, row, childId);
-  else drawRow(crew, row);
+  const row = orderRow(crew, item);
+  orders.card.appendChild(row);
   followThread(thread);
   return row;
 }
 
-function bindRow(crew, thread, row, childId) {
-  row.childId = childId;
-  row.el.dataset.member = childId;
-  const open = thread.openRows.get(childId) || [];
-  open.push(row);
-  thread.openRows.set(childId, open);
-  drawRow(crew, row);
-}
-
-function drawRow(crew, row) {
-  const session = row.childId ? sessionOf(row.childId) : { id: '', persona: row.persona, parent_id: 'x' };
-  row.face.textContent = '';
-  row.face.appendChild(row.childId ? avatarOf(session, 'sm') : avatar({ seed: row.persona, persona: row.persona, size: 'sm' }));
-  row.name.textContent = row.childId ? nameOf(crew, row.childId) : personaLabel(row.persona) || 'Agent';
-  if (row.outcome) {
-    const [state, word] = OUTCOMES[row.outcome];
-    row.pill.className = 'bs-status';
-    row.pill.dataset.state = state;
-    row.pill.textContent = word;
-    return;
+// One order: the child's face and name, the order's first line, and the
+// child's state until the child reports, asks or fails, then that outcome.
+function orderRow(crew, item) {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = 'bs-order';
+  const face = document.createElement('span');
+  face.className = 'bs-order__face';
+  face.appendChild(item.child
+    ? avatarOf(crew, item.child, 'sm')
+    : avatar({ seed: item.persona, persona: item.persona, size: 'sm' }));
+  el.appendChild(face);
+  const body = document.createElement('span');
+  body.className = 'bs-order__body';
+  const name = document.createElement('span');
+  name.className = 'bs-order__name';
+  name.textContent = item.child ? nameOf(crew, item.child) : personaLabel(item.persona) || 'Agent';
+  body.appendChild(name);
+  const line = document.createElement('span');
+  line.className = 'bs-order__text';
+  line.textContent = firstLine(item.text);
+  body.appendChild(line);
+  el.appendChild(body);
+  const child = item.child ? memberOf(crew, item.child) : null;
+  if (item.outcome) el.appendChild(pill(...OUTCOMES[item.outcome]));
+  else if (child) el.appendChild(statePill(child));
+  else el.appendChild(pill('working', item.child ? 'working' : 'starting'));
+  if (item.child) {
+    el.dataset.member = item.child;
+    el.addEventListener('click', () => openMember(item.child));
   }
-  const state = row.childId ? memberState(crew, session) : 'working';
-  row.pill.replaceWith(statePill(session, state));
-  row.pill = row.el.lastChild;
+  return el;
 }
 
-function setOutcome(row, outcome) {
-  row.outcome = outcome;
-  const [state, word] = OUTCOMES[outcome];
-  row.pill.className = 'bs-status';
-  row.pill.dataset.state = state;
-  row.pill.textContent = word;
-}
-
-// A child's report, question or failure closes the rows of the orders it
-// answers.
-function closeRows(thread, childId, outcome) {
-  for (const row of thread.openRows.get(childId) || []) setOutcome(row, outcome);
-  thread.openRows.delete(childId);
-}
-
-// The open rows follow their child's live state as the session list moves.
-function refreshRows(crew, thread) {
-  for (const rows of thread.openRows.values()) {
-    for (const row of rows) drawRow(crew, row);
+// The open order rows follow their child's state as the members change.
+function refreshOrders(crew, thread) {
+  for (const [id, piece] of thread.pieces) {
+    const item = crew.items.get(id);
+    if (!item || item.type !== 'order' || item.outcome) continue;
+    const row = orderRow(crew, item);
+    piece.replaceWith(row);
+    thread.pieces.set(id, row);
   }
 }
 
 // ---- Reports and questions ----
 
-const EVENT_VERBS = {
+const REPORT_VERBS = {
   report: 'reported to',
   ask: 'asked',
 };
 
-// A child's report, question or failure, as one line in its parent's thread.
-// A long text shows its first lines until the reader taps it.
-function drawChildEvent(crew, thread, block, atMs) {
-  const kind = block.event_kind === 'failure' ? 'failure' : block.event_kind === 'ask' ? 'ask' : 'report';
-  closeRows(thread, block.child_id, kind === 'report' ? 'done' : kind === 'ask' ? 'asked' : 'failed');
+// A child's report, question or failure, as one line. A long text shows its
+// first lines until the reader taps it.
+function reportLine(crew, item) {
   const line = document.createElement('div');
-  line.className = 'bs-signal' + (kind === 'failure' ? ' is-failure' : '');
-  line.dataset.member = block.child_id;
-  line.appendChild(avatarOf(sessionOf(block.child_id), 'xs'));
+  line.className = 'bs-signal' + (item.kind === 'failure' ? ' is-failure' : '');
+  line.dataset.member = item.child;
+  line.appendChild(avatarOf(crew, item.child, 'xs'));
   const text = document.createElement('span');
   text.className = 'bs-signal__text is-clamped';
-  text.title = clockTime(atMs);
+  text.title = clockTime(item.at_ms);
   const who = document.createElement('b');
-  who.textContent = nameOf(crew, block.child_id);
+  who.textContent = nameOf(crew, item.child);
   text.appendChild(who);
-  const verb = kind === 'failure'
+  const verb = item.kind === 'failure'
     ? ' failed: '
-    : ' ' + EVENT_VERBS[kind] + ' ' + nameOf(crew, thread.memberId) + ': ';
-  text.appendChild(document.createTextNode(verb + block.text));
+    : ' ' + REPORT_VERBS[item.kind] + ' ' + partyName(crew, item.to) + ': ';
+  text.appendChild(document.createTextNode(verb + item.text));
   text.addEventListener('click', () => text.classList.toggle('is-clamped'));
   line.appendChild(text);
-  appendItem(thread, line);
-  thread.last = null;
-  thread.fold = null;
-  if (kind === 'ask') thread.askLines.set(block.child_id, line);
+  return line;
 }
 
-function drawAsk(crew, thread, block, atMs) {
-  const card = thread.askCard;
-  // The answered copy of the question on screen fills it in place.
-  if (block.answer && card && !card.answered && card.message === block.message) {
-    answerAsk(card, 'You answered: ' + block.answer);
-    card.answered = true;
-    return;
-  }
-  if (thread.memberId !== crew.rootId) {
-    // A child asks its parent; the next instruction it receives answers it.
-    const parent = sessionOf(thread.memberId).parent_id;
-    const asked = post(crew, thread, thread.memberId, atMs, plain(block.message), 'asked ' + (parent ? nameOf(crew, parent) : ''));
-    thread.pendingAsk = { body: asked.body };
-    thread.last = null;
-    return;
-  }
-  // The root asks the reader: its own question, or one a child raised to it,
-  // which names the member that first asked it and the way it came up.
-  const leaf = block.child_id ? crew.askOrigins.get(block.child_id) || block.child_id : crew.rootId;
-  const raised = block.child_id ? thread.askLines.get(block.child_id) : null;
-  if (raised) {
-    raised.remove();
-    thread.askLines.delete(block.child_id);
-  }
-  const item = document.createElement('div');
-  item.className = 'bs-ask';
-  item.dataset.member = leaf;
+// A child's own question to its parent, with the answer under it once the
+// parent gives one.
+function childAsk(item) {
+  const body = document.createElement('div');
+  body.appendChild(plain(item.message));
+  if (item.answer != null) body.appendChild(askAnswer('Answer: ' + item.answer));
+  return body;
+}
+
+// The root asks the reader: its own question, or one a child raised to it,
+// which names the member that first asked it and the way it came up.
+function askCard(crew, item) {
+  const origin = item.origin || crew.rootId;
+  const el = document.createElement('div');
+  el.className = 'bs-ask';
+  el.dataset.member = origin;
   const who = document.createElement('div');
   who.className = 'bs-ask__who';
-  who.appendChild(avatarOf(sessionOf(leaf), 'xs'));
-  who.appendChild(document.createTextNode(nameOf(crew, leaf) + ' asks you'));
-  item.appendChild(who);
-  if (leaf !== crew.rootId) {
+  who.appendChild(avatarOf(crew, origin, 'xs'));
+  who.appendChild(document.createTextNode(nameOf(crew, origin) + ' asks you'));
+  el.appendChild(who);
+  if (origin !== crew.rootId) {
     const path = document.createElement('div');
     path.className = 'bs-ask__path';
-    path.textContent = pathNames(crew, leaf).reverse().concat('You').join(' › ');
-    item.appendChild(path);
+    path.textContent = pathNames(crew, origin).reverse().concat('You').join(' › ');
+    el.appendChild(path);
   }
   const question = document.createElement('div');
   question.className = 'bs-ask__q';
-  question.textContent = block.message;
-  item.appendChild(question);
-  const next = { body: item, message: block.message, answered: !!block.answer };
-  if (block.answer) {
-    answerAsk(next, 'You answered: ' + block.answer);
-  } else if (leaf !== crew.rootId) {
+  question.textContent = item.message;
+  el.appendChild(question);
+  if (item.answer != null) {
+    el.appendChild(askAnswer('You answered: ' + item.answer));
+  } else if (origin !== crew.rootId) {
     const route = document.createElement('div');
     route.className = 'bs-ask__route';
-    route.textContent = 'Your answer goes to ' + nameOf(crew, leaf) + ' word for word.';
-    item.appendChild(route);
+    route.textContent = 'Your answer goes to ' + nameOf(crew, origin) + ' word for word.';
+    el.appendChild(route);
   }
-  appendItem(thread, item);
-  thread.askCard = next;
-  thread.last = null;
-  thread.fold = null;
+  return el;
 }
 
-function answerAsk(card, text) {
-  const route = card.body.querySelector('.bs-ask__route');
-  if (route) route.remove();
+function askAnswer(text) {
   const answer = document.createElement('div');
   answer.className = 'bs-ask__answer';
   answer.textContent = text;
-  card.body.appendChild(answer);
+  return answer;
 }
 
-// The root's reply as it streams: a post that the durable text replaces.
-function drawDelta(thread, text) {
-  let live = thread.live;
-  if (!live) {
+// ---- Live paragraphs ----
+
+// The member's live paragraph, as a post its next text item replaces.
+function drawLive(crew, thread) {
+  const text = crew.live.get(thread.memberId);
+  if (text == null) return;
+  if (!thread.live) {
     const body = plain('');
     body.classList.add('is-live');
-    post(opened.crew, thread, thread.memberId, Date.now(), body);
-    live = { body };
-    thread.live = live;
+    post(crew, thread, thread.memberId, Date.now(), body);
+    thread.live = { body, post: thread.last };
   }
-  live.body.textContent += text;
+  thread.live.body.textContent = text;
   followThread(thread);
+}
+
+function removeLive(thread) {
+  const live = thread.live;
+  if (!live) return;
+  live.body.remove();
+  if (live.post && !live.post.body.childNodes.length) {
+    live.post.el.remove();
+    if (thread.last === live.post) thread.last = null;
+  }
+  thread.live = null;
 }
 
 // ---- Tasks ----
@@ -1520,9 +1246,8 @@ function renderTasks(crew) {
     tasksList.appendChild(emptyNote('No tasks yet. The lead writes its plan here as it works.'));
     return;
   }
-  const members = treeMembers(crew.rootId);
   for (const [status, title] of TASK_GROUPS) {
-    const group = items.filter((item) => (item.status || 'todo') === status);
+    const group = items.filter((item) => item.status === status);
     if (!group.length) continue;
     const label = document.createElement('div');
     label.className = 'bs-label';
@@ -1538,22 +1263,18 @@ function renderTasks(crew) {
       const text = document.createElement('div');
       const title = document.createElement('div');
       title.className = 'bs-task__title';
-      title.textContent = item.content || '';
+      title.textContent = item.content;
       text.appendChild(title);
-      const owner = item.owner ? members.find((member) => member.id === item.owner) : null;
+      const owner = item.owner ? memberOf(crew, item.owner) : null;
       const meta = document.createElement('div');
       meta.className = 'bs-task__meta';
-      meta.textContent = [item.kind, owner ? memberName(owner, members) : null].filter(Boolean).join(' · ');
+      meta.textContent = [item.kind, owner ? owner.name : null].filter(Boolean).join(' · ');
       if (meta.textContent) text.appendChild(meta);
       row.appendChild(text);
       if (status === 'done') {
-        const pill = document.createElement('span');
-        pill.className = 'bs-status';
-        pill.dataset.state = 'done';
-        pill.textContent = 'Done';
-        row.appendChild(pill);
+        row.appendChild(pill('done', 'Done'));
       } else if (owner) {
-        row.appendChild(avatarOf(owner, 'sm', crewState(owner)));
+        row.appendChild(avatarOf(crew, owner.id, 'sm', ringOf(owner)));
       } else {
         row.appendChild(document.createElement('span'));
       }
@@ -1571,35 +1292,16 @@ function emptyNote(text) {
 
 // ---- Files ----
 
-// Records a change to `path`. Counts add up across a member's edits to one
-// file; a later creation or deletion says what the file is now. `pending`
-// diff lines come with the call, before its result says how it went.
-function noteFileChange(crew, memberId, path, op, added, removed, atMs, lines, fromShell) {
-  if (!path) return;
-  const entry = crew.files.get(path) || { path, op: null, added: 0, removed: 0 };
-  if (op === 'created' || op === 'deleted' || !entry.op || entry.op === 'written') entry.op = op;
-  if (op === 'edited' && entry.op === 'written') entry.op = 'edited';
-  if (added != null) entry.added += added;
-  if (removed != null) entry.removed += removed;
-  entry.memberId = memberId;
-  entry.atMs = atMs || Date.now();
-  entry.fromShell = !!fromShell;
-  if (lines) entry.lines = lines;
-  crew.files.delete(path);
-  crew.files.set(path, entry);
-  if (lines) crew.latest = { path, memberId, lines, atMs: entry.atMs };
-  renderFiles(crew);
-}
-
-const OP_LETTERS = { created: 'C', edited: 'E', written: 'E', deleted: 'D' };
+const OP_LETTERS = { created: 'C', edited: 'E', deleted: 'D' };
 
 function renderFiles(crew) {
-  const entries = [...crew.files.values()].reverse();
+  const entries = crew.files;
   let added = 0;
   let removed = 0;
   for (const entry of entries) {
-    added += entry.added;
-    removed += entry.removed;
+    if (!entry.lines) continue;
+    added += entry.lines[0];
+    removed += entry.lines[1];
   }
   filesCount.textContent = '';
   if (entries.length) {
@@ -1612,16 +1314,15 @@ function renderFiles(crew) {
     filesList.appendChild(emptyNote('No files changed yet.'));
     return;
   }
-  const members = treeMembers(crew.rootId);
   for (const entry of entries) {
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'bs-file';
     const op = document.createElement('span');
     op.className = 'bs-op';
-    op.dataset.op = entry.op === 'written' ? 'edited' : entry.op || 'edited';
-    op.textContent = OP_LETTERS[entry.op] || 'E';
-    op.title = entry.op || 'edited';
+    op.dataset.op = entry.op;
+    op.textContent = OP_LETTERS[entry.op];
+    op.title = entry.op;
     row.appendChild(op);
     const text = document.createElement('div');
     text.style.minWidth = '0';
@@ -1636,43 +1337,43 @@ function renderFiles(crew) {
     }
     path.appendChild(document.createTextNode(entry.path.slice(slash + 1)));
     text.appendChild(path);
-    const who = members.find((member) => member.id === entry.memberId) || sessionOf(entry.memberId);
     const meta = document.createElement('div');
     meta.className = 'bs-file__meta';
-    meta.textContent = memberName(who, members.length ? members : [who])
-      + (entry.fromShell ? ' · by a command' : '')
-      + ' · ' + ago(Math.floor(entry.atMs / 1000));
+    // A path only shell commands changed has no line counts.
+    meta.textContent = [nameOf(crew, entry.by), entry.lines ? null : 'by a command',
+      entry.at_ms != null ? ago(Math.floor(entry.at_ms / 1000)) : null]
+      .filter(Boolean)
+      .join(' · ');
     text.appendChild(meta);
     row.appendChild(text);
-    row.appendChild(countEl(entry.added, entry.removed));
-    if (entry.lines && entry.lines.length) {
+    row.appendChild(entry.lines ? countEl(entry.lines[0], entry.lines[1]) : countEl(null, null));
+    if (entry.diff.length) {
       row.addEventListener('click', () => {
         const next = row.nextElementSibling;
         if (next && next.classList.contains('bs-diff')) {
           next.remove();
           return;
         }
-        row.after(diffCard(entry.path, entry.lines, true).card);
+        row.after(diffCard(entry.path, entry.diff, null, null, true));
       });
     }
     filesList.appendChild(row);
   }
 }
 
-// The newest change, shown the way a person sees a colleague type: the member,
-// the file, and the new text ending in a caret while the member still works on
-// it. The text is the real change, never invented keystrokes.
+function basename(path) {
+  const parts = String(path).split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(path);
+}
+
+// The newest edit, shown the way a person sees a colleague type: the member,
+// the file, and the new text ending in a caret while the edit runs. The text
+// is the real change, never invented keystrokes.
 function renderNow(crew) {
   filesNow.textContent = '';
-  const latest = crew.latest;
-  if (!latest) return;
-  const member = sessionOf(latest.memberId);
-  const state = crewState(member);
-  const activity = crew.activity.get(latest.memberId);
-  const typing = state === 'working'
-    && activity && activity.phase === 'tool_started'
-    && ['edit', 'file_write'].includes(activity.name)
-    && activity.target === latest.path;
+  const now = crew.now;
+  if (!now) return;
+  const typing = !now.finished;
   const label = document.createElement('div');
   label.className = 'bs-label';
   label.textContent = typing ? 'Now' : 'Latest';
@@ -1681,26 +1382,25 @@ function renderNow(crew) {
   live.className = 'bs-live';
   const who = document.createElement('div');
   who.className = 'bs-live__who';
-  who.appendChild(avatarOf(member, 'sm', typing ? 'working' : null));
+  who.appendChild(avatarOf(crew, now.by, 'sm', typing ? 'working' : null));
   const words = document.createElement('span');
   const name = document.createElement('b');
-  name.textContent = nameOf(crew, latest.memberId);
+  name.textContent = nameOf(crew, now.by);
   words.appendChild(name);
   words.appendChild(document.createTextNode(typing ? ' is editing ' : ' edited '));
   const file = document.createElement('span');
   file.className = 'bs-mono';
-  file.textContent = basename(latest.path);
+  file.textContent = basename(now.path);
   words.appendChild(file);
   who.appendChild(words);
   live.appendChild(who);
   const code = document.createElement('div');
   code.className = 'bs-live__code';
-  const added = latest.lines.filter(([kind]) => kind === 'add').slice(-3);
-  added.forEach(([, text], index) => {
+  now.tail.forEach((text, index) => {
     const line = document.createElement('div');
     line.className = 'is-add';
     line.textContent = text;
-    if (typing && index === added.length - 1) {
+    if (typing && index === now.tail.length - 1) {
       const caret = document.createElement('span');
       caret.className = 'bs-caret';
       line.appendChild(caret);
@@ -1713,7 +1413,7 @@ function renderNow(crew) {
 
 // The persona chip on a desktop header names the session's persona with its
 // flag; the session view draws it.
-export function personaChipContent(persona) {
+function personaChipContent(persona) {
   const frag = document.createDocumentFragment();
   if (persona) frag.appendChild(flag(persona));
   frag.appendChild(document.createTextNode(personaLabel(persona) || 'No persona'));
