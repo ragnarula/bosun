@@ -17,6 +17,7 @@ use std::time::SystemTime;
 use anyhow::Context;
 use bosun_common::config::PersonaConfig;
 use bosun_common::crew::tool_file_changes;
+use bosun_common::crew::tool_target;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpCallOutcome;
 use bosun_common::mcp::McpTool;
@@ -1583,30 +1584,6 @@ fn status_changes(
         .collect()
 }
 
-/// The longest target a `ToolStarted` carries. A command or a pattern can be
-/// any length, and the event is read by a caption one line wide.
-const TOOL_TARGET_MAX_CHARS: usize = 120;
-
-/// What a tool call works on, read from its arguments, for the activity event:
-/// a path, the first line of a command, a pattern, a URL, a skill, a persona,
-/// or a child. None for a tool with no such argument, such as an MCP tool.
-fn tool_target(name: &str, args: &Value) -> Option<String> {
-    let key = match name {
-        "file_read" | "file_write" | "edit" => "path",
-        "shell" => "command",
-        "grep" | "glob" => "pattern",
-        "webfetch" => "url",
-        "skill" => "name",
-        "spawn" => "persona",
-        "message_child" => "id",
-        "history_read" => "op",
-        _ => return None,
-    };
-    let text = args.get(key)?.as_str()?;
-    let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
-    Some(line.chars().take(TOOL_TARGET_MAX_CHARS).collect())
-}
-
 fn has_open_todo(todos: &[Value]) -> bool {
     todos
         .iter()
@@ -2744,7 +2721,7 @@ async fn run_turn_inner(
                     "edit" => {
                         json!({ "path": args["path"], "old": args["old"], "new": args["new"] })
                     }
-                    "file_write" => json!({ "path": args["path"] }),
+                    "file_write" => json!({ "path": args["path"], "content": args["content"] }),
                     _ => Value::Null,
                 };
                 let Some(mut outcome) =
@@ -7170,7 +7147,7 @@ mod tests {
                     lines: Some((2, 0)),
                     by: "s-files".into(),
                     at_ms: None,
-                    diff: Vec::new(),
+                    diff: bosun_common::crew::edit_diff("", "a\nb"),
                 },
             ],
             "newest first"
@@ -11330,43 +11307,6 @@ mod tests {
                 json!({ "path": "src/edited.rs", "op": "edited" }),
             ],
             "an unchanged path and one that left the list (notes.txt) are not reported"
-        );
-    }
-
-    #[test]
-    fn a_tool_target_names_what_the_call_works_on() {
-        assert_eq!(
-            tool_target(
-                "edit",
-                &json!({ "path": "src/winsw.ts", "old": "a", "new": "b" })
-            ),
-            Some("src/winsw.ts".into())
-        );
-        assert_eq!(
-            tool_target(
-                "shell",
-                &json!({ "command": "\n  npm test -- winsw\nnpm run lint" })
-            ),
-            Some("npm test -- winsw".into()),
-            "a command's first line that holds anything, trimmed"
-        );
-        assert_eq!(
-            tool_target(
-                "spawn",
-                &json!({ "persona": "builder", "instructions": "go" })
-            ),
-            Some("builder".into())
-        );
-        assert_eq!(tool_target("ask", &json!({ "message": "which?" })), None);
-        assert_eq!(tool_target("mcp__scs__save", &json!({ "path": "x" })), None);
-        assert_eq!(tool_target("file_read", &json!({ "path": 3 })), None);
-        let long = "x".repeat(500);
-        assert_eq!(
-            tool_target("grep", &json!({ "pattern": long }))
-                .unwrap()
-                .chars()
-                .count(),
-            TOOL_TARGET_MAX_CHARS
         );
     }
 

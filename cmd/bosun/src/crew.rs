@@ -18,7 +18,6 @@ use bosun_common::crew::StateWord;
 use bosun_common::crew::TodoStatus;
 use bosun_common::crew::clip;
 use bosun_common::crew::display_name;
-use bosun_common::crew::newest_exchange;
 use bosun_common::crew::order_state;
 use bosun_common::crew::path_to_root;
 use bosun_common::crew::short_id;
@@ -52,6 +51,8 @@ pub const BRASS: Color = Color::Rgb(0xd6, 0xa8, 0x5c);
 
 /// Rows a report, question or failure line shows before it is cut.
 const MAX_EVENT_ROWS: usize = 3;
+/// How many diff lines a chat card shows. The Files view shows them all.
+const CHAT_DIFF_LINES: usize = 6;
 
 /// Columns the body of a chat entry is indented under its head line.
 const CHAT_INDENT: &str = "   ";
@@ -308,7 +309,7 @@ fn party_name(crew: &Crew, party: &Party) -> String {
     match party {
         Party::You => "You".into(),
         Party::Member { id } => who(crew, id).1,
-        Party::Persona { name } => display_name(name),
+        Party::Persona { name, .. } => display_name(name),
     }
 }
 
@@ -326,7 +327,7 @@ fn party_spans(crew: &Crew, party: &Party, colour: Option<Color>) -> Vec<Span<'s
             let (persona, name) = who(crew, id);
             vec![tag_span(&persona), Span::raw(" "), Span::styled(name, bold)]
         }
-        Party::Persona { name } => vec![
+        Party::Persona { name, .. } => vec![
             tag_span(name),
             Span::raw(" "),
             Span::styled(display_name(name), bold),
@@ -502,15 +503,23 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                 path,
                 added,
                 removed,
-                lines: diff,
+                failed,
+                diff,
             } => {
                 let mut spans = vec![
                     Span::raw(CHAT_INDENT),
                     Span::styled(format!("✎ {path}  "), Style::default().fg(ACCENT)),
                 ];
-                spans.extend(counts_spans(*added, *removed));
+                if *failed {
+                    spans.push(Span::styled("failed", Style::default().fg(STOPPED)));
+                } else if let (Some(added), Some(removed)) = (added, removed) {
+                    spans.extend(counts_spans(*added, *removed));
+                }
                 lines.push(TuiLine::from(spans));
-                lines.extend(diff_lines(diff, width));
+                lines.extend(diff_lines(
+                    &diff.lines[..diff.lines.len().min(CHAT_DIFF_LINES)],
+                    width,
+                ));
             }
             ItemBody::Order(order) => {
                 if let Some(flow) = &item.flow {
@@ -550,6 +559,7 @@ pub fn thread_lines(crew: &Crew, id: &str, width: usize) -> Vec<TuiLine<'static>
                 raised_from,
                 origin,
                 answer,
+                ..
             } => {
                 let amber = Style::default().fg(NEEDS_YOU);
                 lines.push(TuiLine::default());
@@ -656,12 +666,12 @@ pub fn crew_lines(crew: &Crew, picked: &str, width: usize) -> Vec<TuiLine<'stati
         spans.push(Span::styled(format!(" {} ", member.name), name_style));
         spans.extend(word_spans(member, true));
         lines.push(clip_spans(spans, width));
-        if let Some((kind, text)) = newest_exchange(crew, &node.id) {
+        if let Some(latest) = &member.latest {
             lines.push(clip_spans(
                 vec![
                     Span::raw("  "),
                     Span::styled(format!("{}   ", node.under), dim()),
-                    Span::styled(format!("{}: {}", kind.label(), first_line(text)), dim()),
+                    Span::styled(format!("{}: {}", latest.kind.label(), latest.text), dim()),
                 ],
                 width,
             ));
@@ -841,13 +851,13 @@ pub fn files_lines(
         }
         spans.push(Span::styled("  (esc back)", dim()));
         lines.push(clip_spans(spans, width));
-        if file.diff.is_empty() {
+        if file.diff.lines.is_empty() {
             lines.push(TuiLine::from(Span::styled(
                 "no diff lines: the file was written whole or changed by a command",
                 dim(),
             )));
         } else {
-            lines.extend(diff_lines(&file.diff, width));
+            lines.extend(diff_lines(&file.diff.lines, width));
         }
         return lines;
     }
@@ -1186,8 +1196,8 @@ mod tests {
             diff,
         };
         crew.set_files(vec![
-            file("made.rs", FileOp::Created, None, "root", Vec::new()),
-            file("gone.rs", FileOp::Deleted, None, "root", Vec::new()),
+            file("made.rs", FileOp::Created, None, "root", Default::default()),
+            file("gone.rs", FileOp::Deleted, None, "root", Default::default()),
             file(
                 "new.md",
                 FileOp::Created,

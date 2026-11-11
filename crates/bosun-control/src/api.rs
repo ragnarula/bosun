@@ -966,12 +966,16 @@ async fn shuffle_avatar(
 /// whether it is asking, and how far its task list has got.
 #[instrument(skip(state))]
 async fn sessions(State(state): State<Arc<AppState>>) -> Result<Json<Vec<SessionView>>, ApiError> {
+    Ok(Json(session_views(&state).await?))
+}
+
+async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
     let sessions = state.store.list_sessions().await?;
     let mut views = Vec::with_capacity(sessions.len());
     for session in sessions {
-        views.push(session_view(&state, session).await?);
+        views.push(session_view(state, session).await?);
     }
-    Ok(Json(views))
+    Ok(views)
 }
 
 /// Every session with its overview and its status, ready to draw.
@@ -979,11 +983,7 @@ async fn sessions(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Session
 async fn client_sessions(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SessionWithStatus>>, ApiError> {
-    let sessions = state.store.list_sessions().await?;
-    let mut views = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        views.push(session_view(&state, session).await?);
-    }
+    let views = session_views(&state).await?;
     let mut origins = HashMap::new();
     for view in &views {
         let root = &view.session.id;

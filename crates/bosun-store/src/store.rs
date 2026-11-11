@@ -6281,7 +6281,7 @@ mod tests {
             lines,
             by: by.into(),
             at_ms: Some(1),
-            diff: Vec::new(),
+            diff: Default::default(),
         }
     }
 

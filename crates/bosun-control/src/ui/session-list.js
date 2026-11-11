@@ -212,10 +212,10 @@ function showUnreachable() {
 }
 
 let sessionsFetching = false;
-// A session screen draws its crew from the crew stream, so the list is not
-// read while one covers Home.
+// While a session screen covers Home, the list feeds only the pill and the
+// app badge: the screen draws its crew from the crew stream.
 async function refreshSessions() {
-  if (sessionsFetching || (!view.hidden && home.hidden)) return;
+  if (sessionsFetching) return;
   sessionsFetching = true;
   let response;
   try {
@@ -233,7 +233,7 @@ async function refreshSessions() {
     sessions = JSON.parse(text);
     keepList(text);
     offlineEl.hidden = true;
-    renderSessions();
+    if (view.hidden || !home.hidden) renderSessions();
     updateNeedsYouPill();
     // The pill sits above an open session's views and changes their height.
     followCrew();

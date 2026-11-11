@@ -450,14 +450,13 @@ function treeNode(crew, member) {
   now.className = 'tree-row__line';
   now.textContent = member.status.caption;
   body.appendChild(now);
-  const exchange = newestExchange(crew, member.id);
-  if (exchange) {
+  if (member.latest) {
     const line = document.createElement('span');
     line.className = 'tree-row__line';
     const kind = document.createElement('b');
-    kind.textContent = FLOW_WORDS[exchange.kind];
+    kind.textContent = FLOW_WORDS[member.latest.kind];
     line.appendChild(kind);
-    line.appendChild(document.createTextNode(' · ' + firstLine(exchange.text)));
+    line.appendChild(document.createTextNode(' · ' + member.latest.text));
     body.appendChild(line);
   }
   row.appendChild(body);
@@ -475,21 +474,6 @@ function treeNode(crew, member) {
     node.appendChild(kids);
   }
   return node;
-}
-
-// The newest order a member received or report it sent; for the root, the
-// reader's newest message.
-function newestExchange(crew, id) {
-  const items = [...crew.items.values()];
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (item.type === 'order' && item.child === id) return { kind: 'order', text: item.text };
-    if (item.type === 'report' && item.child === id) return { kind: item.kind, text: item.text };
-    if (item.type === 'received' && id === crew.rootId && item.author === id) {
-      return { kind: 'order', text: item.text };
-    }
-  }
-  return null;
 }
 
 // ---- Crew: the flow ----
@@ -595,8 +579,13 @@ function partyFace(crew, party) {
     badge.textContent = 'You';
     return badge;
   }
-  if (party.kind === 'persona') return avatar({ seed: party.name, persona: party.name, size: 'xs' });
+  if (party.kind === 'persona') return personaFace(party, 'xs');
   return avatarOf(crew, party.id, 'xs');
+}
+
+// The face of a persona a spawn names before its child exists.
+function personaFace(party, size) {
+  return avatar({ seed: party.avatar.seed, persona: party.name, size, src: party.avatar.picture_url });
 }
 
 function partyName(crew, party) {
@@ -685,8 +674,7 @@ function renderMemberHead(crew, id) {
   label.textContent = name + '’s crew';
   memberCrew.appendChild(label);
   for (const child of children) {
-    const exchange = newestExchange(crew, child.id);
-    memberCrew.appendChild(memberRow(crew, child, exchange ? firstLine(exchange.text) : ''));
+    memberCrew.appendChild(memberRow(crew, child, child.latest ? child.latest.text : ''));
   }
 }
 
@@ -790,8 +778,8 @@ function replacement(crew, thread, item) {
     case 'text': return markdown(item.text);
     case 'received':
       return thread.memberId === crew.rootId ? yourMessage(item.text, item.at_ms) : markdown(item.text);
-    case 'tools': return foldLine(item.text);
-    case 'diff': return diffCard(item.path, item.lines, item.added, item.removed, false);
+    case 'tools': return foldLine(item);
+    case 'diff': return diffCard(item, false);
     case 'order': return orderRow(crew, item);
     case 'question':
       return thread.memberId === crew.rootId ? askCard(crew, item) : childAsk(item);
@@ -824,10 +812,9 @@ function drawItem(crew, thread, item) {
       return post(crew, thread, item.author, item.at_ms, body);
     }
     case 'tools':
-      return appendAlone(thread, foldLine(item.text));
+      return appendAlone(thread, foldLine(item));
     case 'diff':
-      return post(crew, thread, item.author, item.at_ms,
-        diffCard(item.path, item.lines, item.added, item.removed, false));
+      return post(crew, thread, item.author, item.at_ms, diffCard(item, false));
     case 'order':
       return addOrder(crew, thread, item);
     case 'question': {
@@ -971,14 +958,32 @@ function note(text, kind) {
   return el;
 }
 
-// The tool calls a member made between two messages, as one quiet line.
-function foldLine(text) {
+// The tool calls a member made between two messages, as one quiet line. A
+// tap lists them.
+function foldLine(item) {
   const el = document.createElement('div');
-  el.className = 'bs-activity';
-  el.appendChild(icon('read'));
+  el.className = 'bs-activity-wrap';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'bs-activity';
+  button.appendChild(icon('read'));
   const label = document.createElement('span');
-  label.textContent = text;
-  el.appendChild(label);
+  label.textContent = item.text;
+  button.appendChild(label);
+  const list = document.createElement('div');
+  list.className = 'bs-activity__calls';
+  list.hidden = true;
+  for (const call of item.calls) {
+    const line = document.createElement('div');
+    line.className = 'bs-activity__call';
+    line.textContent = call.name + (call.target ? ' ' + call.target : '');
+    list.appendChild(line);
+  }
+  button.addEventListener('click', () => {
+    list.hidden = !list.hidden;
+  });
+  el.appendChild(button);
+  el.appendChild(list);
   return el;
 }
 
@@ -1004,7 +1009,8 @@ function countEl(added, removed) {
 }
 
 // A changed file's card: its path, its counts and the lines its edit changed.
-function diffCard(path, lines, added, removed, open) {
+// An edit still running has no counts yet, and a failed one says so.
+function diffCard(item, open) {
   const card = document.createElement('div');
   card.className = 'bs-diff';
   const head = document.createElement('div');
@@ -1012,28 +1018,47 @@ function diffCard(path, lines, added, removed, open) {
   head.appendChild(icon('edit'));
   const pathEl = document.createElement('span');
   pathEl.className = 'bs-diff__path';
-  pathEl.textContent = path;
+  pathEl.textContent = item.path;
   head.appendChild(pathEl);
-  head.appendChild(countEl(added, removed));
+  if (item.failed) {
+    const failed = document.createElement('span');
+    failed.className = 'bs-count error';
+    failed.textContent = 'failed';
+    head.appendChild(failed);
+  } else {
+    head.appendChild(countEl(item.added, item.removed));
+  }
   card.appendChild(head);
+  card.appendChild(diffBody(item.diff, open, () => card.replaceWith(diffCard(item, true))));
+  return card;
+}
+
+// A diff's lines, the first few until the reader taps for the rest. The
+// lines the control plane left out are counted at the end.
+function diffBody(diff, open, openAll) {
   const body = document.createElement('div');
-  const shown = open ? lines : lines.slice(0, CARD_LINES);
+  const shown = open ? diff.lines : diff.lines.slice(0, CARD_LINES);
   for (const line of shown) {
     const el = document.createElement('div');
     el.className = 'bs-diff__line is-' + (line.added ? 'add' : 'del');
     el.textContent = line.text;
     body.appendChild(el);
   }
-  if (!open && lines.length > CARD_LINES) {
+  const hidden = diff.lines.length - shown.length;
+  if (hidden > 0) {
     const more = document.createElement('button');
     more.type = 'button';
     more.className = 'bs-diff__more';
-    more.textContent = (lines.length - CARD_LINES) + ' more lines';
-    more.addEventListener('click', () => card.replaceWith(diffCard(path, lines, added, removed, true)));
+    more.textContent = (hidden + diff.more) + ' more lines';
+    more.addEventListener('click', openAll);
+    body.appendChild(more);
+  } else if (diff.more > 0) {
+    const more = document.createElement('div');
+    more.className = 'bs-diff__more';
+    more.textContent = diff.more + ' more lines not shown';
     body.appendChild(more);
   }
-  card.appendChild(body);
-  return card;
+  return body;
 }
 
 // ---- Orders ----
@@ -1073,9 +1098,7 @@ function orderRow(crew, item) {
   el.className = 'bs-order';
   const face = document.createElement('span');
   face.className = 'bs-order__face';
-  face.appendChild(item.child
-    ? avatarOf(crew, item.child, 'sm')
-    : avatar({ seed: item.persona, persona: item.persona, size: 'sm' }));
+  face.appendChild(item.to.kind === 'persona' ? personaFace(item.to, 'sm') : avatarOf(crew, item.child, 'sm'));
   el.appendChild(face);
   const body = document.createElement('span');
   body.className = 'bs-order__body';
@@ -1088,10 +1111,11 @@ function orderRow(crew, item) {
   line.textContent = firstLine(item.text);
   body.appendChild(line);
   el.appendChild(body);
+  // A child the crew no longer holds has no state to show.
   const child = item.child ? memberOf(crew, item.child) : null;
   if (item.outcome) el.appendChild(pill(...OUTCOMES[item.outcome]));
   else if (child) el.appendChild(statePill(child));
-  else el.appendChild(pill('working', item.child ? 'working' : 'starting'));
+  else if (!item.child) el.appendChild(pill('working', 'starting'));
   if (item.child) {
     el.dataset.member = item.child;
     el.addEventListener('click', () => openMember(item.child));
@@ -1163,7 +1187,7 @@ function askCard(crew, item) {
   if (origin !== crew.rootId) {
     const path = document.createElement('div');
     path.className = 'bs-ask__path';
-    path.textContent = pathNames(crew, origin).reverse().concat('You').join(' › ');
+    path.textContent = item.path.map((id) => nameOf(crew, id)).concat('You').join(' › ');
     el.appendChild(path);
   }
   const question = document.createElement('div');
@@ -1347,14 +1371,14 @@ function renderFiles(crew) {
     text.appendChild(meta);
     row.appendChild(text);
     row.appendChild(entry.lines ? countEl(entry.lines[0], entry.lines[1]) : countEl(null, null));
-    if (entry.diff.length) {
+    if (entry.diff.lines.length) {
       row.addEventListener('click', () => {
         const next = row.nextElementSibling;
         if (next && next.classList.contains('bs-diff')) {
           next.remove();
           return;
         }
-        row.after(diffCard(entry.path, entry.diff, null, null, true));
+        row.after(diffCard({ path: entry.path, diff: entry.diff, added: null, removed: null }, true));
       });
     }
     filesList.appendChild(row);

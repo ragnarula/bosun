@@ -42,6 +42,7 @@ The control plane uses one set of rules, and both clients draw its result. Where
 | A member waiting on the reader's answer | — | waiting for your answer | waiting for your answer |
 | Two members of one persona | Builder, Builder 2 | Builder 1, Builder 2 | Builder 1, Builder 2 |
 | A child's avatar seed | the persona's seed | the child's session id | the child's session id |
+| A folded line of tool calls | read 3 files, ran npm test once | read 3 files · ran 2 commands, a tap lists the calls | read 3 files · ran 2 commands, with each call's name and target |
 
 ### Members
 
@@ -59,6 +60,7 @@ Each member is:
 | `created_at_secs` | When the session was created |
 | `session_state`, `interrupt_cause` | The session's raw state and why it was interrupted, for controls such as Stop |
 | `status` | `{state, word, caption, since_ms}`, ready to draw |
+| `latest` | `{kind, text}`: the newest order the member received or report it sent, and for the root the reader's newest message, its first line cut to 120 characters; or `null` |
 
 - `status.state` is one of `needs_you`, `working`, `waiting` or `idle`, which picks the ring and the colour, or `stopped` for a crash.
 - `status.word` is the state pill's text: "needs you", "asks you", "working", "waiting", "stopped", "done" or "ready".
@@ -78,10 +80,10 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 |---|---|---|
 | `received` | `text` | A user-role text: the reader's message in the root's thread, an order in a child's |
 | `text` | `text` | The member's own text |
-| `tools` | `text` | The tool calls folded between two messages, as `fold_text` writes them: "read 3 files, ran 2 commands" |
-| `diff` | `path`, `added`, `removed`, `lines` | An `edit` or `file_write` call and its result |
+| `tools` | `text`, `calls` | The tool calls folded between two messages, as `fold_text` writes them: "read 3 files · ran 2 commands". `calls` lists the first eight calls as `{name, target}` |
+| `diff` | `path`, `added`, `removed`, `failed`, `diff` | An `edit` or `file_write` call. The call creates the item, with no counts, and its result sends it again with `added` and `removed`, or with `failed` and no lines. `diff` is `{lines, more}`: at most `MAX_DIFF_LINES` (100) lines, and a count of the lines left out. A write's lines are its whole content |
 | `order` | `child`, `persona`, `text`, `outcome` | A `spawn` or `message_child` call and the child id in its result |
-| `question` | `message`, `options`, `raised_from`, `origin`, `answer` | An `Ask` block |
+| `question` | `message`, `options`, `raised_from`, `origin`, `path`, `answer` | An `Ask` block. `path` lists the members from `origin` to the root |
 | `report` | `child`, `kind` (`report`, `ask` or `failure`), `text`, `origin` | A `ChildEvent` block |
 | `answer` | `to`, `text` | The reader's answer and the member it went to |
 | `rejected` | — | The reader rejected a question |
@@ -91,7 +93,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 - `at_ms` is the creating event's stamp. For a `tools` item it is the stamp of its first call.
 - `author` of a `report` is the child that wrote it. The parent's thread holds it.
 - `threads` holds the rule `in_thread` applies today: a child's report is in its parent's thread and also in the child's own. A member's screen draws the items whose `threads` holds its id.
-- Items of type `order`, `report` and `answer` also carry `from` and `to`. So do a `question` put to the reader, from its origin leaf, and a `received` item that holds the reader's message to the root, from the reader to the root. A child's question to its parent carries neither: the parent's `report` of kind `ask` is its Flow row. Each party is `{kind: "you"}` for the reader, `{kind: "member", id}` for a member, or `{kind: "persona", name}` for a child that a `spawn` call names before its session exists. Flow is exactly the items that carry `from` and `to`, newest first. A client does not resolve parties.
+- Items of type `order`, `report` and `answer` also carry `from` and `to`. So do a `question` put to the reader, from its origin leaf, and a `received` item that holds the reader's message to the root, from the reader to the root. A child's question to its parent carries neither: the parent's `report` of kind `ask` is its Flow row. Each party is `{kind: "you"}` for the reader, `{kind: "member", id}` for a member, or `{kind: "persona", name, avatar}` for a child that a `spawn` call names before its session exists. Flow is exactly the items that carry `from` and `to`, newest first. A client does not resolve parties.
 - An order row's live word is the child member's `status.word`, and "starting" while the order has no `child`. Once a report from the child follows the order, the row shows `outcome`: `done`, `asked` or `failed`.
 
 ### Files
@@ -291,8 +293,8 @@ As a developer, I want both clients to draw the crew they receive, so the rules 
 - `crates/bosun-control/tests/browser/pane.py` passes with no change to what it checks on screen. The terminal client's view tests pass with the words S2 changed.
 - Note: `GET /api/v1/sessions` arrives in this story, beside the old `GET /sessions`, which S6 removes. Home reads it too, because Home and the Projects tab share one list. `activity.js` draws the header's label from the root member's `status` and reads no list. Until S5 gives Home its cards, Home and the Projects tab keep their own `treeMembers` and the avatar seed rule in `session-list.js`; they read each session's `status` instead of computing a state or a caption.
 - Note: the pane still reads `GET /sessions/{id}` when a session opens, only to close a session the control plane does not have. The header draws nothing from it.
-- Note: Home's list poll stops while a session screen covers Home. From 900px Home stays beside the session as a rail, so the poll runs there.
-- Note: a `tools` item carries only its text, so the pane's folded line no longer lists the calls on a tap, and its words are `fold_text`'s. A `file_write` card shows no lines, and a failed edit draws no card, because the reducer builds no `diff` item for them.
+- Note: while a session screen covers Home, the pane still reads `GET /api/v1/sessions` every 3 seconds, but only for the needs-you pill and the app badge. It draws nothing of the crew from it, and it redraws Home when the reader leaves the session.
+- Note: every session has a persona at creation, so the header's persona chip always shows. This is an accepted change.
 
 - [ ] **S5 — Trees for Home**
 

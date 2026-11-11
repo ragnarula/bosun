@@ -65,6 +65,7 @@ CHAIN = 'chain-session'
 CHAIN_ROW = 'the chain session'
 CHAIN_BUILDER = 'chain-builder'
 CHAIN_RESEARCHER = 'chain-researcher'
+FILES = 'files-session'
 # A child's name when it has no summary: the first line of its instructions.
 CHILD_NAME = 'look around'
 ASK_BEFORE = 100
@@ -313,7 +314,6 @@ COUNT_STREAMS = """
   // are about the per-session streams.
   const open = () => all.filter(es => es.readyState !== Real.CLOSED).map(es => es.url);
   window.__openStreams = () => open().filter(url => !url.includes('/crew/stream'));
-  window.__openTreeStreams = () => open().filter(url => url.includes('/crew/stream'));
 })();
 """
 
@@ -1330,6 +1330,37 @@ def check_chain(browser, errors):
     page.context.close()
 
 
+def check_files(browser, errors):
+    """Chat folds tool calls into a line that lists them on a tap, shows a
+    write's lines with a tap for the rest, and says an edit failed. Files
+    opens the written file's lines."""
+    page = new_page(browser, errors, view='chat')
+    page.goto(f'{BASE}/#s={quote(FILES)}')
+    page.wait_for_selector(f'{CHAT} .bs-count.error')
+    fold = page.locator(f'{CHAT} .bs-activity').first
+    check('tool calls fold into one line', fold.inner_text() == 'read 2 files', fold.inner_text())
+    fold.tap()
+    calls = texts(page, f'{CHAT} .bs-activity__call')
+    check('a tap on the folded line lists each call and what it works on',
+          calls == ['file_read a.md', 'file_read b.md'], calls)
+    card = f'{CHAT} .bs-diff:has(.bs-diff__path:text-is("notes.md"))'
+    lines = texts(page, f'{card} .bs-diff__line')
+    more = texts(page, f'{card} .bs-diff__more')
+    check('a write\'s card shows its first lines and how many more there are',
+          lines == [f'note line {i}' for i in range(1, 7)] and more == ['2 more lines'], [lines, more])
+    page.tap(f'{card} .bs-diff__more')
+    lines = texts(page, f'{card} .bs-diff__line')
+    check('a tap on the card shows every line', len(lines) == 8, lines)
+    failed = texts(page, f'{CHAT} .bs-diff:has(.bs-diff__path:text-is("a.md")) .bs-count.error')
+    check('a failed edit\'s card says it failed', failed == ['failed'], failed)
+    page.tap('#view-tabs [data-view="files"]')
+    page.tap('#files-list .bs-file')
+    page.wait_for_selector('#files-list .bs-diff')
+    lines = texts(page, '#files-list .bs-diff .bs-diff__line')
+    check('a tap on a written file in Files shows its lines', len(lines) == 8, lines)
+    page.context.close()
+
+
 def check_addresses(browser, errors):
     page = new_page(browser, errors)
     page.goto(f'{BASE}/#s=%E0%A4%A')
@@ -2156,6 +2187,32 @@ def check_installable(browser, errors):
     page.context.close()
 
 
+def check_needs_you_pill(browser, errors):
+    """While a session is open, the pill names the other trees that need the
+    reader, and follows a tree that starts asking."""
+    page = new_page(browser, errors)
+    open_list(page)
+    open_from_list(page, EMPTY_ROW)
+    pill = '#needs-you-pill'
+    count = "(sel) => { const m = /(\\d+) sessions? needs? you/.exec(document.querySelector(sel).textContent); return m ? +m[1] : 0; }"
+    page.wait_for_function(f'() => ({count})("{pill}") > 0')
+    before = page.evaluate(count, pill)
+
+    def asking(route):
+        response = route.fetch()
+        listed = response.json()
+        for session in listed:
+            if session['id'] == DIAGRAM:
+                session['asking'] = True
+        route.fulfill(response=response, json=listed)
+    page.route('**/api/v1/sessions', asking)
+    check('another tree that starts asking while a session is open shows in the pill',
+          until(page, f'(n) => ({count})("{pill}") === n', before + 1, timeout=7000)
+          and session_showing(page), [before, page.inner_text(pill)])
+    page.unroute('**/api/v1/sessions')
+    page.context.close()
+
+
 def check_polls_follow_visibility(browser, errors):
     """A hidden pane polls nothing, and one that comes back reads the list at
     once."""
@@ -2226,6 +2283,7 @@ CHECKS = [
     check_kinds,
     check_member,
     check_chain,
+    check_files,
     check_addresses,
     check_leaving_clears_the_view,
     check_composer,
@@ -2239,6 +2297,7 @@ CHECKS = [
     check_ask_records,
     check_projects,
     check_installable,
+    check_needs_you_pill,
     check_polls_follow_visibility,
     check_shortcuts,
     check_plain_http,

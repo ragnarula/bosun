@@ -18,6 +18,7 @@ use bosun_common::crew::CrewView;
 use bosun_common::crew::ItemBody;
 use bosun_common::crew::Member;
 use bosun_common::crew::PersonaLook;
+use bosun_common::crew::ask_origin;
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Block;
 use bosun_common::session::Event;
@@ -154,7 +155,7 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
     // The root's open question is its newest message, and the rest of the
     // tree can write a whole page after it.
     if let Some(newest) = state.store.newest_message_event(root).await?
-        && is_open_ask(&newest.event)
+        && open_question_origin(&newest.event, root).is_some()
         && page
             .events
             .first()
@@ -170,16 +171,8 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
     Ok((crew, page.last_seq.unwrap_or(0)))
 }
 
-fn is_open_ask(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Message { message, .. } if matches!(message.block, Block::Ask { answer: None, .. })
-    )
-}
-
 /// The member whose question the root `root` puts to the reader, when its
-/// newest message `event` is an open question. An ask stored without an
-/// origin is read as from the child it names, or from the root.
+/// newest message `event` is an open question.
 pub(crate) fn open_question_origin(event: &Event, root: &str) -> Option<String> {
     let Event::Message { message, .. } = event else {
         return None;
@@ -193,12 +186,7 @@ pub(crate) fn open_question_origin(event: &Event, root: &str) -> Option<String> 
     else {
         return None;
     };
-    Some(
-        origin
-            .clone()
-            .or_else(|| child_id.clone())
-            .unwrap_or_else(|| root.to_string()),
-    )
+    Some(ask_origin(origin.as_deref(), child_id.as_deref(), root).to_string())
 }
 
 /// One SSE frame: its type in the `event:` field, and its body as JSON.
@@ -640,7 +628,7 @@ mod tests {
             lines: Some((1, 1)),
             by: by.into(),
             at_ms: Some(1),
-            diff: Vec::new(),
+            diff: Default::default(),
         }
     }
 
@@ -804,11 +792,17 @@ mod tests {
             .append_tool_result("root", &edit_result("e1"), vec![edit_change("root")])
             .await
             .unwrap();
-        let read = frames.until(|f| f.len() >= 4).await;
-        assert_eq!(kinds(&read), ["now", "item", "now", "file"]);
-        assert_eq!(read[1].data["type"], "diff");
-        assert_eq!(read[2].data["finished"], true);
-        assert_eq!(read[3].data["path"], "src/a.rs");
+        let read = frames.until(|f| f.len() >= 5).await;
+        assert_eq!(kinds(&read), ["item", "now", "item", "now", "file"]);
+        assert_eq!(read[0].data["type"], "diff", "the call starts the card");
+        assert_eq!(read[0].data["added"], serde_json::Value::Null);
+        assert_eq!(
+            (read[2].data["id"].clone(), read[2].data["added"].clone()),
+            (read[0].data["id"].clone(), json!(1)),
+            "the result replaces the card with its counts"
+        );
+        assert_eq!(read[3].data["finished"], true);
+        assert_eq!(read[4].data["path"], "src/a.rs");
 
         let ask = Block::Ask {
             message: "ok?".into(),

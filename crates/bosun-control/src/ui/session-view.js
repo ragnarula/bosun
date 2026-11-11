@@ -229,6 +229,8 @@ function closeSession() {
   viewSheet.hidden = true;
   clearHeader();
   leaveScreen(view);
+  // Home was not redrawn while the session covered it.
+  refreshSessions();
 }
 
 // The header and the ⋯ sheet carry the open session's identity. Clearing them

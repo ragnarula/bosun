@@ -22,6 +22,7 @@ use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
 use bosun_common::session::Event;
+use bosun_common::session::Message;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_common::session::Session;
@@ -75,6 +76,10 @@ const CHAIN: &str = "chain-session";
 const CHAIN_REVIEWER: &str = "chain-reviewer";
 const CHAIN_BUILDER: &str = "chain-builder";
 const CHAIN_RESEARCHER: &str = "chain-researcher";
+/// A session that reads two files, writes one, and fails an edit, so its Chat
+/// holds a folded line, a write's card and a failed card, and its Files view
+/// holds the written file.
+const FILES: &str = "files-session";
 /// The call id the kinds session leaves unanswered and the reuse session
 /// answers.
 const UNANSWERED_CALL: &str = "message-child-open";
@@ -170,6 +175,7 @@ async fn seed(store: &Store) {
     seed_reuse_session(store).await;
     seed_open_ask_session(store).await;
     seed_chain_session(store).await;
+    seed_files_session(store).await;
     for i in 0..FILLER_SESSIONS {
         // A summary with no break in it is what a model writes for a path or
         // an identifier, and the list row must still fit the screen.
@@ -593,6 +599,61 @@ async fn seed_open_ask_session(store: &Store) {
             answer: None,
             origin: None,
         },
+    )
+    .await;
+}
+
+/// The written file has more lines than a card shows before a tap.
+async fn seed_files_session(store: &Store) {
+    create(store, FILES, None, Some("the files session"), 1_999_985).await;
+    text(store, FILES, Role::User, "write the notes").await;
+    for (id, path) in [("read-1", "a.md"), ("read-2", "b.md")] {
+        call(store, FILES, id, "file_read", json!({ "path": path })).await;
+        result(store, FILES, id, "file_read", false, json!("text")).await;
+    }
+    let content = (1..=8)
+        .map(|i| format!("note line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let args = json!({ "path": "notes.md", "content": content });
+    call(store, FILES, "write-1", "file_write", args.clone()).await;
+    let written = json!({ "created": true, "added": 8, "removed": 0 });
+    let files = bosun_common::crew::tool_file_changes(
+        FILES,
+        Some(now_ms()),
+        "file_write",
+        &args,
+        false,
+        &written,
+    );
+    let message = Message {
+        role: Role::User,
+        block: Block::ToolResult {
+            id: "write-1".into(),
+            name: "file_write".into(),
+            is_error: false,
+            content: written,
+        },
+    };
+    store
+        .append_tool_result(FILES, &message, files)
+        .await
+        .unwrap();
+    call(
+        store,
+        FILES,
+        "edit-1",
+        "edit",
+        json!({ "path": "a.md", "old": "x", "new": "y" }),
+    )
+    .await;
+    result(
+        store,
+        FILES,
+        "edit-1",
+        "edit",
+        true,
+        json!({ "error": "no match" }),
     )
     .await;
 }

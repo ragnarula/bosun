@@ -1450,7 +1450,7 @@
 .bs-msg--you .bs-msg__body { background: var(--you-wash); border-radius: var(--radius-lg) 4px var(--radius-lg) var(--radius-lg); padding: 10px 12px; max-width: 85%; }
 
 /* Folded activity line */
-.bs-activity { display: flex; align-items: center; gap: 6px; margin-left: 40px; min-height: 28px; color: var(--ink-muted); font: 400 12px/16px var(--font-sans); }
+.bs-activity { appearance: none; display: flex; align-items: center; gap: 6px; margin-left: 40px; min-height: 28px; padding: 0; border: 0; color: var(--ink-muted); font: 400 12px/16px var(--font-sans); background: transparent; cursor: pointer; text-align: left; }
 .bs-activity .bs-icon { width: 14px; height: 14px; }
 
 /* Diff card */
@@ -1616,6 +1616,9 @@ main { padding: var(--space-3) var(--space-4) var(--space-4); }
 .bs-msg__body .bs-diff { margin-top: var(--space-2); }
 .bs-diff__more { display: block; width: 100%; min-height: 36px; background: none; border: 0; color: var(--accent); font: 500 12px var(--font-sans); cursor: pointer; }
 .bs-count.error { color: var(--stopped); }
+.bs-activity-wrap { display: grid; gap: 4px; }
+.bs-activity__calls { margin-left: 40px; display: grid; gap: 2px; font: 400 12px/18px var(--font-mono); color: var(--ink-muted); }
+.bs-activity__call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bs-ask__answer { color: var(--working); font-weight: 500; }
 .chat-note { text-align: center; font-size: 12px; color: var(--ink-muted); }
 .bs-orders { background: var(--sea-800); border-radius: var(--radius-md); padding: 4px var(--space-3) 6px; display: flex; flex-direction: column; }

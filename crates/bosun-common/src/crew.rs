@@ -38,12 +38,14 @@ pub const MAX_FILES: usize = 500;
 /// Open `edit` and `file_write` calls waiting for their result. A call whose
 /// result never comes is forgotten when the map is cleared at the cap.
 const MAX_PENDING_CALLS: usize = 256;
-/// Diff lines an edit shows under its row.
-pub const MAX_DIFF_LINES: usize = 6;
-/// Distinct kinds of call one folded line counts; further kinds are dropped.
-const MAX_FOLD_ITEMS: usize = 8;
-/// The longest shell command a folded line names.
-const FOLD_COMMAND_CHARS: usize = 40;
+/// Diff lines an item or a file entry carries; the rest are counted in its
+/// diff's `more`.
+pub const MAX_DIFF_LINES: usize = 100;
+/// Calls one folded line lists; further calls are counted, not listed.
+const MAX_FOLD_CALLS: usize = 8;
+/// The longest target `tool_target` gives. A command or a pattern can be any
+/// length, and a caption or a listed call is one line wide.
+pub const TOOL_TARGET_MAX_CHARS: usize = 120;
 
 /// A persona's name as a crew member is called: its first letter capitalised.
 pub fn display_name(persona: &str) -> String {
@@ -72,21 +74,31 @@ pub struct Avatar {
 }
 
 fn avatar(session: &Session, persona: &str, personas: &[PersonaLook]) -> Avatar {
+    let look = persona_avatar(persona, personas);
+    match session.parent_id {
+        Some(_) => Avatar {
+            seed: session.id.clone(),
+            ..look
+        },
+        None => look,
+    }
+}
+
+/// The face of persona `persona`: its stored seed, or its name when the
+/// catalog does not list it, and its uploaded picture.
+pub fn persona_avatar(persona: &str, personas: &[PersonaLook]) -> Avatar {
     let look = personas.iter().find(|look| look.name == persona);
-    let picture_url = look.and_then(|look| {
-        look.picture_at_secs.map(|at| {
-            format!(
-                "/personas/{}/avatar?v={at}",
-                encode_uri_component(&look.name)
-            )
-        })
-    });
-    let seed = match (&session.parent_id, look) {
-        (Some(_), _) => session.id.clone(),
-        (None, Some(look)) => look.avatar_seed.clone(),
-        (None, None) => persona.to_string(),
-    };
-    Avatar { seed, picture_url }
+    Avatar {
+        seed: look.map_or_else(|| persona.to_string(), |look| look.avatar_seed.clone()),
+        picture_url: look.and_then(|look| {
+            look.picture_at_secs.map(|at| {
+                format!(
+                    "/personas/{}/avatar?v={at}",
+                    encode_uri_component(&look.name)
+                )
+            })
+        }),
+    }
 }
 
 /// Percent-encodes `text` as JavaScript's `encodeURIComponent` does.
@@ -347,6 +359,29 @@ pub struct Member {
     pub session_state: SessionState,
     pub interrupt_cause: Option<InterruptCause>,
     pub status: MemberStatus,
+    /// The newest order the member received or report it sent; for the
+    /// root, the reader's newest message. None until the crew's items name
+    /// one.
+    pub latest: Option<Exchange>,
+}
+
+/// One order, report or question between two parties, as a member's newest
+/// line shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Exchange {
+    pub kind: FlowKind,
+    /// The first line of its text, cut to `QUESTION_CAPTION_CHARS`.
+    pub text: String,
+}
+
+/// The member whose own question an ask is. An ask stored before asks named
+/// their origin comes from the child it names, or from `asker` itself.
+pub fn ask_origin<'a>(
+    origin: Option<&'a str>,
+    child_id: Option<&'a str>,
+    asker: &'a str,
+) -> &'a str {
+    origin.or(child_id).unwrap_or(asker)
 }
 
 /// The persona a session with none named runs: the catalog's default, or
@@ -442,6 +477,7 @@ pub fn crew_members(
                     live_children(sessions, &session.id),
                     &names,
                 ),
+                latest: None,
             }
         })
         .collect()
@@ -526,6 +562,7 @@ pub enum Party {
     /// A persona a spawn starts, before the result names the child.
     Persona {
         name: String,
+        avatar: Avatar,
     },
 }
 
@@ -549,15 +586,30 @@ impl Flow {
 }
 
 /// One kind of tool call a folded line counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldItem {
     Read,
     Search,
-    Run(String),
+    Shell,
     Fetch,
-    Skill(String),
+    Skill,
     Tasks,
-    Other(String),
+    Other,
+}
+
+/// One call a folded line lists: the tool and what it works on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldCall {
+    pub name: String,
+    pub target: Option<String>,
+}
+
+/// The lines an edit changed, at most `MAX_DIFF_LINES`, and how many more it
+/// changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diff {
+    pub lines: Vec<DiffLine>,
+    pub more: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,24 +670,31 @@ pub enum ItemBody {
     /// The tool calls the member made between two messages.
     Tools {
         text: String,
+        /// The first `MAX_FOLD_CALLS` calls.
+        calls: Vec<FoldCall>,
         /// The calls counted by kind, which the next call adds to.
         #[serde(skip)]
         counts: Vec<(FoldItem, usize)>,
     },
+    /// An `edit` or `file_write` call. The counts are None until its result
+    /// arrives, and a failed call carries no lines.
     Diff {
         path: String,
-        added: u64,
-        removed: u64,
-        lines: Vec<DiffLine>,
+        added: Option<u64>,
+        removed: Option<u64>,
+        failed: bool,
+        diff: Diff,
     },
     Order(Order),
     /// The member's own question. `raised_from` names the direct child whose
     /// question it passes on, and `origin` the leaf that first asked it.
+    /// `path` lists the members from the origin to the root.
     Question {
         message: String,
         options: Vec<String>,
         raised_from: Option<String>,
         origin: Option<String>,
+        path: Vec<String>,
         answer: Option<String>,
     },
     /// A child's report, question or failure to its parent.
@@ -764,8 +823,9 @@ pub struct FileChange {
     /// The member that changed it last.
     pub by: String,
     pub at_ms: Option<u64>,
-    /// The newest edit's diff lines; empty when no edit changed it.
-    pub diff: Vec<DiffLine>,
+    /// The newest edit's or write's diff; empty when only shell runs
+    /// changed it.
+    pub diff: Diff,
 }
 
 /// The paths one tool result of `by` changed, at `at_ms`: the path of a
@@ -799,14 +859,7 @@ pub fn tool_file_changes(
                 content["added"].as_u64().unwrap_or(0),
                 content["removed"].as_u64().unwrap_or(0),
             );
-            let diff = if name == "edit" {
-                edit_diff(
-                    args["old"].as_str().unwrap_or_default(),
-                    args["new"].as_str().unwrap_or_default(),
-                )
-            } else {
-                Vec::new()
-            };
+            let diff = call_diff(name, args);
             let Some(path) = args["path"].as_str() else {
                 return Vec::new();
             };
@@ -822,10 +875,21 @@ pub fn tool_file_changes(
                     Some("deleted") => FileOp::Deleted,
                     _ => FileOp::Edited,
                 };
-                Some(change(file["path"].as_str()?, op, None, Vec::new()))
+                Some(change(file["path"].as_str()?, op, None, Diff::default()))
             })
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The lines an `edit` or `file_write` call changes, read from its
+/// arguments: a write's whole content is added.
+pub fn call_diff(name: &str, args: &Value) -> Diff {
+    let text = |key: &str| args[key].as_str().unwrap_or_default();
+    match name {
+        "edit" => edit_diff(text("old"), text("new")),
+        "file_write" => edit_diff("", text("content")),
+        _ => Diff::default(),
     }
 }
 
@@ -842,7 +906,7 @@ pub fn record_file(earlier: FileChange, mut change: FileChange) -> FileChange {
         (earlier, None) => earlier,
         (None, now) => now,
     };
-    if change.diff.is_empty() {
+    if change.diff.lines.is_empty() {
         change.diff = earlier.diff;
     }
     change
@@ -869,6 +933,8 @@ struct PendingCall {
     by: String,
     name: String,
     args: Value,
+    /// The diff item the call created.
+    item: String,
 }
 
 /// The root's open question to the reader.
@@ -916,6 +982,9 @@ pub struct Crew {
     /// The members' names, kept in step with `members` by `set_sessions`.
     #[serde(skip)]
     names: Vec<MemberName>,
+    /// The persona catalog's faces, for the persona a spawn names.
+    #[serde(skip)]
+    personas: Vec<PersonaLook>,
     #[serde(skip)]
     question: Option<OpenQuestion>,
     #[serde(skip)]
@@ -990,7 +1059,11 @@ impl Crew {
                 view.overview.activity = Some(earlier.clone());
             }
         }
-        let members = crew_members(&self.root_id, &tree, default_persona, personas);
+        let mut members = crew_members(&self.root_id, &tree, default_persona, personas);
+        self.personas = personas.to_vec();
+        for member in &mut members {
+            member.latest = newest_exchange(self, &member.id);
+        }
         self.sessions = tree;
         let changed = members != self.members;
         self.names = members
@@ -1091,6 +1164,24 @@ impl Crew {
         changed
     }
 
+    /// Reads every member's newest exchange again from the items. Returns
+    /// true when any member's changed.
+    fn refresh_latest(&mut self) -> bool {
+        let latest: Vec<Option<Exchange>> = self
+            .members
+            .iter()
+            .map(|member| newest_exchange(self, &member.id))
+            .collect();
+        let mut changed = false;
+        for (member, latest) in self.members.iter_mut().zip(latest) {
+            if member.latest != latest {
+                member.latest = latest;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn view_mut(&mut self, id: &str) -> Option<&mut SessionView> {
         self.sessions.iter_mut().find(|view| view.session.id == id)
     }
@@ -1149,6 +1240,9 @@ impl Crew {
             _ => {}
         }
         self.change.question = self.question != question;
+        if !self.change.items.is_empty() {
+            self.change.members |= self.refresh_latest();
+        }
         if matches!(
             event,
             Event::Message { .. }
@@ -1156,7 +1250,7 @@ impl Crew {
                 | Event::State { .. }
                 | Event::Permission { .. }
         ) {
-            self.change.members = self.refresh_members();
+            self.change.members |= self.refresh_members();
         }
         std::mem::take(&mut self.change)
     }
@@ -1224,7 +1318,7 @@ impl Crew {
                     is_error,
                     content,
                 },
-            ) => self.apply_result(id, session_id, call, name, *is_error, content, at_ms),
+            ) => self.apply_result(session_id, call, name, *is_error, content),
             (
                 _,
                 Block::Ask {
@@ -1235,12 +1329,7 @@ impl Crew {
                     origin,
                 },
             ) => {
-                // An ask stored before asks named their origin comes from
-                // the child it names, or from the member itself.
-                let origin = origin
-                    .as_deref()
-                    .or(child_id.as_deref())
-                    .unwrap_or(session_id);
+                let origin = ask_origin(origin.as_deref(), child_id.as_deref(), session_id);
                 self.apply_ask(
                     id, session_id, message, options, child_id, origin, answer, at_ms,
                 )
@@ -1396,6 +1485,7 @@ impl Crew {
             options: options.to_vec(),
             raised_from: child_id.clone(),
             origin: Some(origin.to_string()),
+            path: path_to_root(&self.members, origin),
             answer: answer.clone(),
         };
         // A child's question to its parent is in the flow as the parent's
@@ -1427,6 +1517,7 @@ impl Crew {
                     Party::member(session_id),
                     Party::Persona {
                         name: text("persona"),
+                        avatar: persona_avatar(&text("persona"), &self.personas),
                     },
                 ),
                 ItemBody::Order(Order {
@@ -1474,24 +1565,34 @@ impl Crew {
                         by: session_id.to_string(),
                         name: name.to_string(),
                         args: args.clone(),
+                        item: id.to_string(),
+                    },
+                );
+                self.push(
+                    id,
+                    session_id,
+                    at_ms,
+                    ItemBody::Diff {
+                        path: text("path"),
+                        added: None,
+                        removed: None,
+                        failed: false,
+                        diff: call_diff(name, args),
                     },
                 );
             }
             "ask" => {}
-            _ => self.fold(id, session_id, fold_item(name, args), at_ms),
+            _ => self.fold(id, session_id, name, args, at_ms),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_result(
         &mut self,
-        id: &str,
         session_id: &str,
         call: &str,
         name: &str,
         is_error: bool,
         content: &Value,
-        at_ms: Option<u64>,
     ) {
         match name {
             // A spawn's result names the child its order went to; a failed
@@ -1531,29 +1632,33 @@ impl Crew {
                     now.finished = true;
                     self.change.now = true;
                 }
-                let changes = tool_file_changes(
-                    &pending.by,
-                    at_ms,
-                    &pending.name,
-                    &pending.args,
-                    is_error,
-                    content,
-                );
-                let Some(change) = changes.into_iter().next() else {
+                let Some(Item {
+                    id: item_id,
+                    body:
+                        ItemBody::Diff {
+                            added,
+                            removed,
+                            failed,
+                            diff,
+                            ..
+                        },
+                    ..
+                }) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|item| item.id == pending.item)
+                else {
                     return;
                 };
-                let (added, removed) = change.lines.unwrap_or_default();
-                self.push(
-                    id,
-                    &pending.by,
-                    at_ms,
-                    ItemBody::Diff {
-                        path: change.path,
-                        added,
-                        removed,
-                        lines: change.diff,
-                    },
-                );
+                if is_error {
+                    *failed = true;
+                    *diff = Diff::default();
+                } else {
+                    *added = Some(content["added"].as_u64().unwrap_or(0));
+                    *removed = Some(content["removed"].as_u64().unwrap_or(0));
+                }
+                self.change.items.push(item_id.clone());
             }
             _ => {}
         }
@@ -1562,7 +1667,12 @@ impl Crew {
     /// Counts a tool call into the thread's tools item. Only a tools item
     /// that is the thread's newest item counts it, so any other item of the
     /// thread starts a new one.
-    fn fold(&mut self, id: &str, thread: &str, kind: FoldItem, at_ms: Option<u64>) {
+    fn fold(&mut self, id: &str, thread: &str, name: &str, args: &Value, at_ms: Option<u64>) {
+        let kind = fold_item(name);
+        let call = FoldCall {
+            name: name.to_string(),
+            target: tool_target(name, args),
+        };
         let newest = self
             .items
             .iter_mut()
@@ -1570,14 +1680,21 @@ impl Crew {
             .find(|item| item.written_by(thread));
         if let Some(Item {
             id: item_id,
-            body: ItemBody::Tools { text, counts },
+            body:
+                ItemBody::Tools {
+                    text,
+                    calls,
+                    counts,
+                },
             ..
         }) = newest
         {
-            if let Some((_, count)) = counts.iter_mut().find(|(each, _)| *each == kind) {
-                *count += 1;
-            } else if counts.len() < MAX_FOLD_ITEMS {
-                counts.push((kind, 1));
+            match counts.iter_mut().find(|(each, _)| *each == kind) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((kind, 1)),
+            }
+            if calls.len() < MAX_FOLD_CALLS {
+                calls.push(call);
             }
             *text = fold_text(counts);
             self.change.items.push(item_id.clone());
@@ -1590,6 +1707,7 @@ impl Crew {
             at_ms,
             ItemBody::Tools {
                 text: fold_text(&counts),
+                calls: vec![call],
                 counts,
             },
         );
@@ -1746,9 +1864,9 @@ impl From<ChildEventKind> for FlowKind {
 
 /// The newest order a member received or report it sent; for the root, the
 /// reader's newest message.
-pub fn newest_exchange<'a>(crew: &'a Crew, id: &str) -> Option<(FlowKind, &'a str)> {
+pub fn newest_exchange(crew: &Crew, id: &str) -> Option<Exchange> {
     let is_root = id == crew.root_id;
-    crew.items.iter().rev().find_map(|item| match &item.body {
+    let (kind, text) = crew.items.iter().rev().find_map(|item| match &item.body {
         ItemBody::Order(order) if order.child.as_deref() == Some(id) => {
             Some((FlowKind::Order, order.text.as_str()))
         }
@@ -1759,6 +1877,15 @@ pub fn newest_exchange<'a>(crew: &'a Crew, id: &str) -> Option<(FlowKind, &'a st
             Some((FlowKind::Order, text.as_str()))
         }
         _ => None,
+    })?;
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    Some(Exchange {
+        kind,
+        text: clip(first, QUESTION_CAPTION_CHARS),
     })
 }
 
@@ -1778,62 +1905,63 @@ fn last_lines(text: &str, count: usize) -> Vec<String> {
         .collect()
 }
 
-fn fold_item(name: &str, args: &Value) -> FoldItem {
+fn fold_item(name: &str) -> FoldItem {
     match name {
-        "file_read" => FoldItem::Read,
+        "file_read" | "history_read" => FoldItem::Read,
         "grep" | "glob" => FoldItem::Search,
-        "shell" => {
-            let command = args["command"].as_str().unwrap_or_default();
-            let first = command
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or_default()
-                .trim();
-            FoldItem::Run(clip(first, FOLD_COMMAND_CHARS))
-        }
+        "shell" => FoldItem::Shell,
         "webfetch" => FoldItem::Fetch,
-        "skill" => FoldItem::Skill(args["name"].as_str().unwrap_or_default().to_string()),
+        "skill" => FoldItem::Skill,
         "todowrite" => FoldItem::Tasks,
-        other => FoldItem::Other(other.to_string()),
+        _ => FoldItem::Other,
     }
 }
 
-fn times(count: usize) -> String {
-    match count {
-        1 => "once".into(),
-        2 => "twice".into(),
-        n => format!("{n} times"),
-    }
+fn counted(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
-fn plural(count: usize, one: &str, many: &str) -> String {
-    if count == 1 {
-        format!("1 {one}")
-    } else {
-        format!("{count} {many}")
-    }
-}
-
-/// A folded line's text: "read 4 files · ran npm test once".
+/// A folded line's text, each kind in the order it first came: "read 4 files
+/// · ran 1 command".
 pub fn fold_text(items: &[(FoldItem, usize)]) -> String {
     items
         .iter()
         .map(|(item, count)| match item {
-            FoldItem::Read => format!("read {}", plural(*count, "file", "files")),
-            FoldItem::Search => format!("searched {}", times(*count)),
-            FoldItem::Run(command) => format!("ran {command} {}", times(*count)),
-            FoldItem::Fetch => format!("fetched {}", plural(*count, "page", "pages")),
-            FoldItem::Skill(skill) => format!("loaded skill {skill}"),
-            FoldItem::Tasks => "updated the tasks".to_string(),
-            FoldItem::Other(tool) => format!("used {tool} {}", times(*count)),
+            FoldItem::Read => format!("read {}", counted(*count, "file", "files")),
+            FoldItem::Search => format!("searched {}", counted(*count, "time", "times")),
+            FoldItem::Shell => format!("ran {}", counted(*count, "command", "commands")),
+            FoldItem::Fetch => format!("fetched {}", counted(*count, "page", "pages")),
+            FoldItem::Skill => format!("loaded {}", counted(*count, "skill", "skills")),
+            FoldItem::Tasks => "updated the task list".to_string(),
+            FoldItem::Other => format!("used {}", counted(*count, "tool", "tools")),
         })
         .collect::<Vec<_>>()
         .join(" · ")
 }
 
+/// What a tool call works on, read from its arguments: a path, the first line
+/// of a command, a pattern, a URL, a skill, a persona, or a child. None for a
+/// tool with no such argument, such as an MCP tool.
+pub fn tool_target(name: &str, args: &Value) -> Option<String> {
+    let key = match name {
+        "file_read" | "file_write" | "edit" => "path",
+        "shell" => "command",
+        "grep" | "glob" => "pattern",
+        "webfetch" => "url",
+        "skill" => "name",
+        "spawn" => "persona",
+        "message_child" => "id",
+        "history_read" => "op",
+        _ => return None,
+    };
+    let text = args.get(key)?.as_str()?;
+    let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
+    Some(line.chars().take(TOOL_TARGET_MAX_CHARS).collect())
+}
+
 /// The lines an edit changed: the old text's lines after the start and end it
 /// shares with the new text, then the new text's, at most `MAX_DIFF_LINES`.
-pub fn edit_diff(old: &str, new: &str) -> Vec<DiffLine> {
+pub fn edit_diff(old: &str, new: &str) -> Diff {
     let old: Vec<&str> = old.lines().collect();
     let new: Vec<&str> = new.lines().collect();
     let start = old
@@ -1855,7 +1983,10 @@ pub fn edit_diff(old: &str, new: &str) -> Vec<DiffLine> {
         added: true,
         text: text.to_string(),
     });
-    removed.chain(added).take(MAX_DIFF_LINES).collect()
+    let mut lines: Vec<DiffLine> = removed.chain(added).collect();
+    let more = lines.len().saturating_sub(MAX_DIFF_LINES);
+    lines.truncate(MAX_DIFF_LINES);
+    Diff { lines, more }
 }
 
 pub fn clip(text: &str, max: usize) -> String {
@@ -2460,7 +2591,11 @@ mod tests {
             Some(Flow::new(
                 Party::member("root"),
                 Party::Persona {
-                    name: "builder".into()
+                    name: "builder".into(),
+                    avatar: Avatar {
+                        seed: "builder".into(),
+                        picture_url: None
+                    },
                 }
             ))
         );
@@ -2649,8 +2784,9 @@ mod tests {
         let question = crew.item("6").unwrap();
         assert!(matches!(
             &question.body,
-            ItemBody::Question { origin, raised_from, .. }
+            ItemBody::Question { origin, raised_from, path, .. }
                 if origin.as_deref() == Some("leaf") && raised_from.as_deref() == Some("mid")
+                    && path == &["leaf", "mid", "root"]
         ));
         assert_eq!(
             question.flow,
@@ -2778,9 +2914,24 @@ mod tests {
         );
         crew.apply(5, "root", &ask("ship it?", None, "root", None));
         crew.apply(6, "root", &text(Role::User, "yes"));
+        let built = Some(Exchange {
+            kind: FlowKind::Report,
+            text: "built".into(),
+        });
+        assert_eq!(newest_exchange(&crew, "child"), built);
         assert_eq!(
-            newest_exchange(&crew, "child"),
-            Some((FlowKind::Report, "built"))
+            crew.member("child").unwrap().latest,
+            built,
+            "the member carries its newest exchange"
+        );
+        crew.apply(7, "root", &text(Role::User, "next\nthen more"));
+        assert_eq!(
+            crew.member("root").unwrap().latest,
+            Some(Exchange {
+                kind: FlowKind::Order,
+                text: "next".into(),
+            }),
+            "the root's is the reader's newest message"
         );
     }
 
@@ -2841,15 +2992,147 @@ mod tests {
         assert_eq!(crew.items.len(), 2, "one tools item per thread");
         let tools = crew.item("1").unwrap();
         assert_eq!(tools.at_ms, Some(100), "the stamp of its first call");
-        assert!(matches!(
-            &tools.body,
-            ItemBody::Tools { text, .. } if text == "read 4 files · ran npm test once"
-        ));
+        let ItemBody::Tools {
+            text: line, calls, ..
+        } = &tools.body
+        else {
+            panic!("a tools item");
+        };
+        assert_eq!(line, "read 4 files · ran 1 command");
+        let listed = |name: &str, target: &str| FoldCall {
+            name: name.into(),
+            target: Some(target.into()),
+        };
+        assert_eq!(
+            calls,
+            &vec![
+                listed("file_read", "a"),
+                listed("file_read", "a"),
+                listed("file_read", "a"),
+                listed("file_read", "a"),
+                listed("shell", "npm test"),
+            ],
+            "each call with what it works on"
+        );
 
         // A message starts a new tools item.
         crew.apply(7, "child", &text(Role::Assistant, "read them"));
         crew.apply(8, "child", &call("7", "file_read", json!({"path": "b"})));
         assert_eq!(crew.items.len(), 4);
+    }
+
+    #[test]
+    fn a_folded_line_counts_every_call_and_lists_the_first_few() {
+        let mut crew = crew();
+        let tools = [
+            ("grep", json!({"pattern": "x"})),
+            ("glob", json!({"pattern": "*.rs"})),
+            ("webfetch", json!({"url": "https://a"})),
+            ("skill", json!({"name": "s"})),
+            ("todowrite", json!({"todos": []})),
+            ("history_read", json!({"op": "search"})),
+            ("mcp__x__y", json!({})),
+            ("mcp__x__y", json!({})),
+            ("grep", json!({"pattern": "y"})),
+        ];
+        for (seq, (name, args)) in tools.into_iter().enumerate() {
+            crew.apply(seq as i64 + 1, "child", &call(&seq.to_string(), name, args));
+        }
+        let ItemBody::Tools { text, calls, .. } = &crew.item("1").unwrap().body else {
+            panic!("a tools item");
+        };
+        assert_eq!(
+            text,
+            "searched 3 times · fetched 1 page · loaded 1 skill · updated the task list \
+             · read 1 file · used 2 tools"
+        );
+        assert_eq!(calls.len(), MAX_FOLD_CALLS, "the list is capped");
+        assert_eq!(calls[6].target, None, "a tool with no target names none");
+    }
+
+    #[test]
+    fn the_session_list_carries_each_members_status_with_its_trees_question() {
+        let mut root = view("root", "root", None, "lead");
+        root.session.state = SessionState::WaitingForInput;
+        root.overview.asking = true;
+        let mut mid = view("mid", "root", Some("root"), "builder");
+        mid.session.state = SessionState::WaitingForInput;
+        mid.session.created_at_secs = 1;
+        let mut leaf = view("leaf", "root", Some("mid"), "builder");
+        leaf.session.state = SessionState::WaitingForInput;
+        leaf.session.created_at_secs = 2;
+        let other = view("other", "other", None, "lead");
+        let origins = HashMap::from([("root".to_string(), "leaf".to_string())]);
+        let listed = sessions_with_status(vec![other, leaf, root, mid], None, &origins);
+        let words: Vec<(&str, StateWord, &str)> = listed
+            .iter()
+            .map(|entry| {
+                (
+                    entry.view.session.id.as_str(),
+                    entry.status.word,
+                    entry.status.caption.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                ("other", StateWord::Working, "working"),
+                ("leaf", StateWord::AsksYou, "asks you"),
+                (
+                    "root",
+                    StateWord::NeedsYou,
+                    "passed a question from Builder 2 to you"
+                ),
+                ("mid", StateWord::Waiting, "waiting on 1"),
+            ],
+            "each session keeps its place, and the names number within a tree"
+        );
+        let own = HashMap::from([("root".to_string(), "root".to_string())]);
+        let mut asking = view("root", "root", None, "lead");
+        asking.overview.asking = true;
+        let listed = sessions_with_status(vec![asking], None, &own);
+        assert_eq!(
+            listed[0].status.caption, "asks you",
+            "the root's own question"
+        );
+    }
+
+    #[test]
+    fn a_tool_target_names_what_the_call_works_on() {
+        assert_eq!(
+            tool_target(
+                "edit",
+                &json!({ "path": "src/winsw.ts", "old": "a", "new": "b" })
+            ),
+            Some("src/winsw.ts".into())
+        );
+        assert_eq!(
+            tool_target(
+                "shell",
+                &json!({ "command": "\n  npm test -- winsw\nnpm run lint" })
+            ),
+            Some("npm test -- winsw".into()),
+            "a command's first line that holds anything, trimmed"
+        );
+        assert_eq!(
+            tool_target(
+                "spawn",
+                &json!({ "persona": "builder", "instructions": "go" })
+            ),
+            Some("builder".into())
+        );
+        assert_eq!(tool_target("ask", &json!({ "message": "which?" })), None);
+        assert_eq!(tool_target("mcp__scs__save", &json!({ "path": "x" })), None);
+        assert_eq!(tool_target("file_read", &json!({ "path": 3 })), None);
+        let long = "x".repeat(500);
+        assert_eq!(
+            tool_target("grep", &json!({ "pattern": long }))
+                .unwrap()
+                .chars()
+                .count(),
+            TOOL_TARGET_MAX_CHARS
+        );
     }
 
     #[test]
@@ -2939,7 +3222,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_shows_its_counts_and_diff_lines() {
+    fn an_edit_shows_its_diff_at_the_call_and_its_counts_at_the_result() {
         let mut crew = crew();
         let change = crew.apply(
             1,
@@ -2950,10 +3233,35 @@ mod tests {
                 json!({"path": "src/a.rs", "old": "keep\nold line\nend", "new": "keep\nnew line\nend"}),
             ),
         );
-        assert!(change.now && change.items.is_empty());
+        assert!(change.now);
+        assert_eq!(change.items, vec!["1"], "the call starts the card");
         let now = crew.now.clone().expect("the edit is now");
         assert!(!now.finished);
         assert_eq!(now.tail, vec!["new line", "end"]);
+        let diff = Diff {
+            lines: vec![
+                DiffLine {
+                    added: false,
+                    text: "old line".into(),
+                },
+                DiffLine {
+                    added: true,
+                    text: "new line".into(),
+                },
+            ],
+            more: 0,
+        };
+        let card = |added, removed| ItemBody::Diff {
+            path: "src/a.rs".into(),
+            added,
+            removed,
+            failed: false,
+            diff: diff.clone(),
+        };
+        assert_eq!(
+            bodies(thread_items(&crew, "child")),
+            vec![&card(None, None)]
+        );
         let change = crew.apply(
             2,
             "child",
@@ -2964,45 +3272,58 @@ mod tests {
             ),
         );
         assert!(change.now);
-        assert_eq!(change.items, vec!["2"]);
+        assert_eq!(change.items, vec!["1"], "the result changes the card");
         assert!(crew.now.as_ref().unwrap().finished);
         assert_eq!(
             bodies(thread_items(&crew, "child")),
-            vec![&ItemBody::Diff {
-                path: "src/a.rs".into(),
-                added: 1,
-                removed: 1,
-                lines: vec![
-                    DiffLine {
-                        added: false,
-                        text: "old line".into()
-                    },
-                    DiffLine {
-                        added: true,
-                        text: "new line".into()
-                    },
-                ],
-            }]
+            vec![&card(Some(1), Some(1))]
         );
     }
 
     #[test]
-    fn edit_diff_keeps_at_most_six_changed_lines() {
-        let old = (0..10)
+    fn a_write_shows_its_content_as_added_lines() {
+        let mut crew = crew();
+        crew.apply(
+            1,
+            "child",
+            &call(
+                "1",
+                "file_write",
+                json!({"path": "new.md", "content": "one\ntwo"}),
+            ),
+        );
+        let Some(ItemBody::Diff { diff, .. }) = crew.item("1").map(|item| &item.body) else {
+            panic!("a write is a diff item");
+        };
+        assert_eq!(diff, &edit_diff("", "one\ntwo"));
+        assert_eq!(diff.lines.len(), 2);
+        assert!(diff.lines.iter().all(|line| line.added));
+    }
+
+    #[test]
+    fn edit_diff_keeps_its_cap_of_changed_lines_and_counts_the_rest() {
+        const LINES: usize = 70;
+        let old = (0..LINES)
             .map(|i| format!("o{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let new = (0..10)
+        let new = (0..LINES)
             .map(|i| format!("n{i}"))
             .collect::<Vec<_>>()
             .join("\n");
         let diff = edit_diff(&old, &new);
-        assert_eq!(diff.len(), MAX_DIFF_LINES);
+        assert_eq!(diff.lines.len(), MAX_DIFF_LINES);
+        assert_eq!(
+            diff.more,
+            2 * LINES - MAX_DIFF_LINES,
+            "the rest are counted"
+        );
         assert!(
-            diff.iter().all(|line| !line.added),
+            diff.lines[..LINES].iter().all(|line| !line.added),
             "removed lines come first"
         );
-        assert_eq!(edit_diff("same", "same"), Vec::new());
+        assert_eq!(edit_diff("same", "same"), Diff::default());
+        assert_eq!(edit_diff("a", "b").more, 0);
     }
 
     #[test]
@@ -3035,9 +3356,11 @@ mod tests {
             &json!({"created": true, "added": 1, "removed": 0}),
         );
         assert_eq!(
-            (write[0].op, write[0].lines, write[0].diff.len()),
-            (FileOp::Created, Some((1, 0)), 0)
+            (write[0].op, write[0].lines, write[0].diff.clone()),
+            (FileOp::Created, Some((1, 0)), edit_diff("", "a")),
+            "a write's diff adds its whole content"
         );
+        assert_eq!(write[0].diff.lines.len(), 1);
         let failed = tool_file_changes(
             "child",
             None,
@@ -3089,7 +3412,7 @@ mod tests {
 
     #[test]
     fn record_file_sums_a_paths_changes() {
-        let change = |op, lines, by: &str, diff: Vec<DiffLine>| FileChange {
+        let change = |op, lines, by: &str, diff: Diff| FileChange {
             path: "new.md".into(),
             op,
             lines,
@@ -3098,7 +3421,7 @@ mod tests {
             diff,
         };
         let diff = edit_diff("a", "c");
-        let written = change(FileOp::Created, Some((2, 0)), "child", Vec::new());
+        let written = change(FileOp::Created, Some((2, 0)), "child", Diff::default());
         let edited = record_file(
             written,
             change(FileOp::Edited, Some((1, 1)), "child", diff.clone()),
@@ -3108,13 +3431,19 @@ mod tests {
             change(FileOp::Created, Some((3, 1)), "child", diff.clone()),
             "a created file stays created after an edit"
         );
-        let shell = record_file(edited, change(FileOp::Edited, None, "root", Vec::new()));
+        let shell = record_file(
+            edited,
+            change(FileOp::Edited, None, "root", Diff::default()),
+        );
         assert_eq!(
             shell,
             change(FileOp::Created, Some((3, 1)), "root", diff.clone()),
             "a shell change keeps the counts and the diff"
         );
-        let deleted = record_file(shell, change(FileOp::Deleted, None, "root", Vec::new()));
+        let deleted = record_file(
+            shell,
+            change(FileOp::Deleted, None, "root", Diff::default()),
+        );
         assert_eq!(deleted.op, FileOp::Deleted);
     }
 
@@ -3145,14 +3474,14 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_edit_finishes_but_changes_nothing() {
+    fn a_failed_edit_finishes_and_its_card_says_it_failed() {
         let mut crew = crew();
         crew.apply(
             1,
             "child",
             &call("1", "edit", json!({"path": "a", "old": "x", "new": "y"})),
         );
-        crew.apply(
+        let change = crew.apply(
             2,
             "child",
             &message(
@@ -3165,8 +3494,18 @@ mod tests {
                 },
             ),
         );
+        assert_eq!(change.items, vec!["1"]);
         assert!(crew.files.is_empty());
-        assert!(crew.items.is_empty());
+        assert_eq!(
+            bodies(thread_items(&crew, "child")),
+            vec![&ItemBody::Diff {
+                path: "a".into(),
+                added: None,
+                removed: None,
+                failed: true,
+                diff: Diff::default(),
+            }]
+        );
         assert!(crew.now.unwrap().finished);
     }
 
