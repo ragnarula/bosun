@@ -35,7 +35,9 @@ use bosun_agent::agent_loop::RESTART_REPORT_TEXT;
 use bosun_agent::agent_loop::author_child_event;
 use bosun_agent::provider::Provider;
 use bosun_common::config::PersonaConfig;
+use bosun_common::crew::SessionWithStatus;
 use bosun_common::crew::USER_REJECTED_TEXT;
+use bosun_common::crew::sessions_with_status;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
@@ -698,6 +700,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/tree-events", get(tree_events))
         .route("/sessions/{id}/tree-history", get(tree_history))
         .route("/sessions/{id}/history", get(history))
+        .route("/api/v1/sessions", get(client_sessions))
         .route("/api/v1/sessions/{id}/crew", get(crate::crew::crew))
         .route(
             "/api/v1/sessions/{id}/crew/stream",
@@ -969,6 +972,35 @@ async fn sessions(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Session
         views.push(session_view(&state, session).await?);
     }
     Ok(Json(views))
+}
+
+/// Every session with its overview and its status, ready to draw.
+#[instrument(skip(state))]
+async fn client_sessions(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<SessionWithStatus>>, ApiError> {
+    let sessions = state.store.list_sessions().await?;
+    let mut views = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        views.push(session_view(&state, session).await?);
+    }
+    let mut origins = HashMap::new();
+    for view in &views {
+        let root = &view.session.id;
+        if view.session.parent_id.is_some() || !view.overview.asking {
+            continue;
+        }
+        if let Some(newest) = state.store.newest_message_event(root).await?
+            && let Some(origin) = crate::crew::open_question_origin(&newest.event, root)
+        {
+            origins.insert(root.clone(), origin);
+        }
+    }
+    Ok(Json(sessions_with_status(
+        views,
+        state.default_persona.as_deref(),
+        &origins,
+    )))
 }
 
 /// Every repository the sessions work in.
@@ -6916,6 +6948,73 @@ pub(crate) mod tests {
             parsed.id, "s1",
             "a client that reads a plain session still can"
         );
+    }
+
+    #[tokio::test]
+    async fn the_client_session_list_carries_each_sessions_status() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let mut root = session("root");
+        root.state = SessionState::WaitingForInput;
+        store.create_session(&root).await.unwrap();
+        let mut kid = child_session("kid", "root");
+        kid.state = SessionState::WaitingForInput;
+        kid.created_at_secs += 1;
+        store.create_session(&kid).await.unwrap();
+        let mut leaf = child_session("leaf", "kid");
+        leaf.owner_id = "root".into();
+        leaf.state = SessionState::WaitingForInput;
+        leaf.created_at_secs += 2;
+        store.create_session(&leaf).await.unwrap();
+        store
+            .append_message(
+                "root",
+                Role::Assistant,
+                &Block::Ask {
+                    message: "Which one?".into(),
+                    options: vec![],
+                    child_id: Some("kid".into()),
+                    answer: None,
+                    origin: Some("leaf".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let list: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/api/v1/sessions"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let status = |id: &str| {
+            let view = list.iter().find(|view| view["id"] == id).unwrap();
+            (
+                view["status"]["word"].as_str().unwrap().to_string(),
+                view["status"]["caption"].as_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(
+            status("root"),
+            (
+                "needs you".to_string(),
+                "passed a question from Reviewer 2 to you".to_string()
+            )
+        );
+        assert_eq!(status("kid").0, "waiting");
+        assert_eq!(status("leaf").0, "asks you");
+        let view = list.iter().find(|view| view["id"] == "root").unwrap();
+        assert_eq!(view["asking"], true, "the overview stays at the top level");
+
+        let old: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/sessions"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(old.iter().all(|view| view.get("status").is_none()));
     }
 
     #[tokio::test]

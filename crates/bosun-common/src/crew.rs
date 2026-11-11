@@ -447,6 +447,74 @@ pub fn crew_members(
         .collect()
 }
 
+/// A session with its overview and its status, as the client session list
+/// serves it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionWithStatus {
+    #[serde(flatten)]
+    pub view: SessionView,
+    pub status: MemberStatus,
+}
+
+/// The route of a question the root put to the reader, from the member
+/// `origin` that first asked it. None for the root's own question.
+fn question_route(members: &[Member], root_id: &str, origin: &str) -> Option<QuestionRoute> {
+    if origin == root_id {
+        return None;
+    }
+    let leaf = members.iter().find(|member| member.id == origin)?;
+    Some(QuestionRoute {
+        path: path_to_root(members, &leaf.id),
+        leaf_name: leaf.name.clone(),
+    })
+}
+
+/// Each session with its status. `origins` maps a root that asks the reader
+/// to the member whose question it is.
+pub fn sessions_with_status(
+    views: Vec<SessionView>,
+    default_persona: Option<&str>,
+    origins: &HashMap<String, String>,
+) -> Vec<SessionWithStatus> {
+    let mut trees: HashMap<&str, (Vec<MemberName>, Option<QuestionRoute>)> = HashMap::new();
+    for view in &views {
+        let root = view.session.owner_id.as_str();
+        if trees.contains_key(root) {
+            continue;
+        }
+        let members = crew_members(root, &views, default_persona, &[]);
+        let names = members
+            .iter()
+            .map(|member| MemberName {
+                id: member.id.clone(),
+                name: member.name.clone(),
+            })
+            .collect();
+        let route = origins
+            .get(root)
+            .and_then(|origin| question_route(&members, root, origin));
+        trees.insert(root, (names, route));
+    }
+    let statuses: Vec<MemberStatus> = views
+        .iter()
+        .map(|view| {
+            let (names, route) = &trees[view.session.owner_id.as_str()];
+            member_status(
+                &view.session,
+                &view.overview,
+                route.as_ref(),
+                live_children(&views, &view.session.id),
+                names,
+            )
+        })
+        .collect();
+    views
+        .into_iter()
+        .zip(statuses)
+        .map(|(view, status)| SessionWithStatus { view, status })
+        .collect()
+}
+
 /// One side of an exchange between the reader and the agents of a tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -988,14 +1056,7 @@ impl Crew {
     /// below it.
     fn question_route(&self) -> Option<QuestionRoute> {
         let origin = &self.question.as_ref()?.origin;
-        if *origin == self.root_id {
-            return None;
-        }
-        let leaf = self.member(origin)?;
-        Some(QuestionRoute {
-            path: path_to_root(&self.members, &leaf.id),
-            leaf_name: leaf.name.clone(),
-        })
+        question_route(&self.members, &self.root_id, origin)
     }
 
     /// Computes every member's status again from the session rows. Returns

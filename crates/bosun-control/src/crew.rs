@@ -177,6 +177,30 @@ fn is_open_ask(event: &Event) -> bool {
     )
 }
 
+/// The member whose question the root `root` puts to the reader, when its
+/// newest message `event` is an open question. An ask stored without an
+/// origin is read as from the child it names, or from the root.
+pub(crate) fn open_question_origin(event: &Event, root: &str) -> Option<String> {
+    let Event::Message { message, .. } = event else {
+        return None;
+    };
+    let Block::Ask {
+        answer: None,
+        origin,
+        child_id,
+        ..
+    } = &message.block
+    else {
+        return None;
+    };
+    Some(
+        origin
+            .clone()
+            .or_else(|| child_id.clone())
+            .unwrap_or_else(|| root.to_string()),
+    )
+}
+
 /// One SSE frame: its type in the `event:` field, and its body as JSON.
 fn frame(kind: &'static str, body: &impl Serialize) -> SseEvent {
     SseEvent::default()
