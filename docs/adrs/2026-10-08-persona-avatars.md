@@ -3,6 +3,8 @@
 **Date:** 2026-10-08
 **Author:** Pete
 
+> Superseded in part by `2026-11-12-client-api.md`: the persona and avatar routes are under `/api/v1/`.
+
 ## Context
 
 The pane and the terminal client show each agent in a session tree as a crew member. A crew member needs a face that says which persona it is and tells two agents of one persona apart, without looking human: a human face raises trust beyond what an agent has earned. The control plane runs offline on machines the user owns, and the pane has no build step and loads nothing from a CDN.

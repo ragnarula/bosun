@@ -3,6 +3,8 @@
 **Date:** 2026-08-20
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: the directory listing is `GET /api/v1/nodes/{name}/dirs`.
+
 ## Context
 
 A dev session runs `opencode serve` in an existing directory on a node, with no clone. The person who starts it sits at a machine that is not the node and cannot see the node's filesystem. Naming a raw path to spawn into requires knowing the node's disk layout, which the person does not.

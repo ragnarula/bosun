@@ -12,6 +12,8 @@
 > Superseded in part by `2026-09-27-deploy-resume.md`: a child that was running when a deployment replaced the control plane reports the restart to its parent as a report, not a failure, and waits for the parent's re-decision, where this ADR's crash rule has a restart authoring a failure. A crash-interrupted child authors the failure event as before, and the parent's re-decision is the same flow for both.
 >
 > Superseded in part by `2026-09-27-cross-node-children.md`: `spawn(persona, instructions)` starts the child on the parent's node and working copy only when the caller names no node. A caller may name any registered node that is up, and a directory on that node or none. A read-only session no longer spawns at all, so the sentence below that a read-only root may spawn a read-write child when the child's persona declares it no longer holds. The tree, persona, ask-gating, communication and transport decisions stand.
+>
+> Superseded in part by `2026-11-12-client-api.md`: the persona switch is `PATCH /api/v1/sessions/{id}` with `persona`, instead of `POST /sessions/{id}/persona`.
 
 ## Context
 

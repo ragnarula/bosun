@@ -3,6 +3,8 @@
 **Date:** 2026-09-06
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: the skill repo routes are under `/api/v1/`, and `PATCH /api/v1/skills/repos/{repo}` with `enabled` replaces `POST /skills/repos/{repo}/enabled`.
+
 ## Context
 
 Today the operator feeds the control plane's injected skills by dropping `<name>/SKILL.md` directories into `data_dir/skills` before starting `bosun serve`, and the loop reads them through `injected_skills_dir` in `AgentRegistry`. The `skill` tool's advertisement names the working copy and the control plane as the two discovery sources. Sprint 006's in-process executors keep that arrangement.

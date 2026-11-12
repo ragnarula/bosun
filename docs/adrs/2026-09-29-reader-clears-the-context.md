@@ -3,6 +3,8 @@
 **Date:** 2026-09-29
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: the clear route is `POST /api/v1/sessions/{id}/clear`.
+
 ## Context
 
 `clear_context(instructions, reason)` is a canonical agent tool, recorded in `2026-09-27-context-clear.md`. When a session's model runs it, the control plane writes a durable marker row `Block::ContextCleared { reason, instructions }`, archives every row up to and including the marker, puts back the rows another writer appended while the turn that cleared was running, and appends the instructions as a user row the session continues from. The reader's transcript keeps everything, and both observers — the web pane and the terminal client — draw the marker as a break.

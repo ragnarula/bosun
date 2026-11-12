@@ -3,6 +3,8 @@
 **Date:** 2026-09-06
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: the selection is chosen through one route, `POST /api/v1/sessions` with `source` and `mcp_servers`, instead of `POST /sessions`, `/clone` and `/dev`.
+
 ## Context
 
 Bosun's model calls the tools the control plane advertises: the canonical surface in `crates/bosun-common/src/tool.rs`, plus the remote skill packages the `skill` tool resolves. An operator who runs an external Model Context Protocol server has no way to give a session its tools.

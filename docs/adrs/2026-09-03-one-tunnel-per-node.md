@@ -5,7 +5,7 @@
 
 > Superseded in part by `2026-09-05-in-process-executors.md`: the relay no longer dials a session's executor port on loopback. Executors run in the node process, and the relay dispatches each logical connection's typed tool call to the session's in-process executor. The tunnel transport, registry, session-addressed Opens, and flow control survive unchanged.
 
-> Superseded in part by `2026-11-12-client-api.md`: the tunnel opens at `GET /node/v1/tunnel/{node}` instead of `GET /tunnel/node/{node}`. A request that is no upgrade gets the JSON error `tunnel_upgrade_required`.
+> Superseded in part by `2026-11-12-client-api.md`: the tunnel opens at `GET /node/v1/tunnel/{node}` instead of `GET /tunnel/node/{node}`. A request that is not an upgrade gets the JSON error `tunnel_upgrade_required`.
 
 ## Context
 

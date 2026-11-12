@@ -11,7 +11,7 @@ Two clients draw a tree as a crew: the web pane, in JavaScript modules with no b
 
 Each client built its crew itself. It read the raw events of the whole tree from one stream (`2026-10-08-one-stream-per-tree.md`), polled the session list for members and states, and applied its own rules: it found orders in `spawn` and `message_child` calls, read child ids from tool results, walked `parent_id` to find who asked a question, and turned loop phases into captions. The pane's rules and the terminal's rules were two copies, and they disagreed in several places. The client routes sat at the root of the path space beside the node routes, errors were plain text, and nothing described the shapes a client receives.
 
-This release can break the client routes, the node routes and the stored data. Bosun serves one user, with no authentication.
+The client routes, the node routes and the stored data have no compatibility constraint. Bosun serves one user, with no authentication.
 
 ## Decision Drivers
 
@@ -113,11 +113,11 @@ A noun names a resource. `GET` reads, `POST` on a collection creates, `PATCH` ch
 
 **2. Keep the old routes beside the new ones. (rejected)**
 
-A node of an earlier release could then still poll and receive the update command. But every old route would need its own tests, would keep the plain-text errors and the raw-event frames, and both clients ship in the same release as the control plane. Bosun runs on one operator's machines, so installing this release by hand once costs less.
+A node of an earlier release could then still poll and receive the update command. But every old route would need its own tests, would keep the plain-text errors and the raw-event frames, and both clients ship in the same release as the control plane. Bosun runs on one operator's machines, so installing the node and the CLI by hand once costs less.
 
 **3. No prefix. (rejected)**
 
-Client routes, node routes, the pane's files and the OAuth callback would share one path space, and a second version of a route could not sit beside the first.
+Client routes, node routes, the pane's files and the OAuth callback would share one path space, and authentication and CORS would have no single prefix to apply to. A second version of a route could not sit beside the first.
 
 ### Errors
 
@@ -127,7 +127,7 @@ A client branches on `code`. The message is for a person.
 
 **2. RFC 9457 problem details. (rejected)**
 
-Its `type` is a URI, which would need a published page per error to point at, and a client would still branch on an extension field. The two-field shape says the same with less.
+Its `type` is a URI per error type. With `about:blank` as the type, a client branches on an extension member, so `code` would still be needed. The two-field shape carries the same with less.
 
 **3. Plain text, as before. (rejected)**
 
@@ -149,7 +149,7 @@ It would also list the routes, but it needs the router wrapped by `aide` or ever
 
 - `bosun_common::crew` holds the model and the reducer, with no drawing code. `Crew::apply(seq, session_id, event)` applies one event and records a `CrewChange`: the items added or changed, and whether `now`, `tasks`, `question` or a member changed. `Crew::set_sessions`, `set_tasks` and `set_files` take the session rows, the task list and the `tree_files` rows.
 - An `Item` has `id`, the `seq` of the event that created it as a string; `author`; `threads`, the members whose threads draw it; `at_ms`; `type`; and its fields. The types are `received`, `text`, `tools`, `diff`, `order`, `question`, `report`, `answer`, `rejected` and `cleared`. An event that changes an earlier item, such as a report that sets an order's `outcome`, sends that item again with its `id`. Orders, reports, answers, questions put to the reader and the reader's messages to the root carry `from` and `to`, and Flow is exactly those items.
-- A `Member` carries the session's fields a client draws (`id`, `parent_id`, `persona`, `name`, `avatar`, `node`, `dir`, `model`, `permission`, `summary`, `brief`, `cost`, `created_at_secs`, `session_state`, `interrupt_cause`), its `status` and `latest`, the newest order or report as `{kind, text}`.
+- A `Member` carries the session's fields a client draws (`id`, `parent_id`, `persona`, `name`, `avatar`, `node`, `dir`, `model`, `permission`, `summary`, `brief`, `cost`, `created_at_secs`, `session_state`, `interrupt_cause`), its `status` and `latest` as `{kind, text}`: the newest order the member received or report it sent, and for the root the reader's newest message.
 - `status` is `{state, word, caption, since_ms}`. `state` is `needs_you`, `working`, `waiting`, `idle` or `stopped`, and picks the ring and colour. `word` is the pill's text. `caption` is what the member does now. `since_ms` is the stamp of its newest activity. One function, `member_status`, computes it, and the crew, `GET /api/v1/trees` and `GET /api/v1/sessions` all call it.
 - The reader's open question comes from the root's newest message with `open_question`. The crew, the Home cards and the push loop read it the same way. When that message is older than the tail, the crew applies it before the tail, so the question is always complete.
 
@@ -177,6 +177,7 @@ It would also list the routes, but it needs the router wrapped by `aide` or ever
 ### Routes
 
 - `router` in `crates/bosun-control/src/api.rs` nests the client routes under `/api/v1` and the node routes, `poll` and `tunnel/{node}`, under `/node/v1`. `POST /api/v1/sessions` creates a session from `source: {clone: {repo_url, ref}}` or `source: {dir: {path}}`. `PATCH /api/v1/sessions/{id}` changes `persona` and `permission`. `DELETE /api/v1/sessions/{id}` stops a session and its subtree. `PATCH` changes `enabled` on skill repos and MCP servers.
+- Every route an earlier ADR names moves under `/api/v1/` or `/node/v1/`.
 - `GET /api/v1/trees` returns one card per tree for Home, with its members, `group`, question, task counts and cost.
 - The pane keeps `/`, `/ui`, `/ui/...`, `/manifest.webmanifest` and `/sw.js`. The OAuth callback path comes from `oauth_redirect_uri`, and `oauth_callback_path` refuses `RESERVED_PATHS` and any path below `RESERVED_PATH_PREFIXES` (`/api/`, `/node/`, `/ui/`) at boot.
 
@@ -194,9 +195,9 @@ It would also list the routes, but it needs the router wrapped by `aide` or ever
 - A crew holds the newest 500 messages of the tree, and the crew views have no scroll-back. An item whose source is older than the tail is left out, such as a diff whose call is older or an answer whose question is older. Tasks, files and the open question are complete. The Log keeps the full history.
 - A `members` frame carries every member on any change. A crew has few members, so it is a few kilobytes.
 - Frames are bounded: at most `MAX_CHAT_ENTRIES` (5,000) items held, `MAX_FILES` paths, `MAX_ITEM_DIFF_LINES` (30) diff lines per item and `MAX_DIFF_LINES` (100) per file, each line cut to 200 characters.
-- Old routes are gone. A node of an earlier release polls `/poll`, gets `404` and never receives the update, and a terminal client of an earlier release reads the version from `GET /nodes`. This release is installed by hand once on every node and for the CLI.
-- Stored data is not migrated. Asks stored earlier have no `origin`, and are read as from the child they name. Trees created earlier have no `tree_files` rows, so their Files views are empty until a tool changes a file. Every session is stopped before the upgrade.
-- An `oauth_redirect_uri` anywhere below `/ui/` now fails boot.
+- No route keeps its earlier path. A node of an earlier release polls `/poll`, gets `404` and never receives the update command. A terminal client of an earlier release reads the control plane's version from `GET /nodes`, gets `404`, and `bosun update` fails.
+- Stored data is not migrated. A session kept across the upgrade keeps asks with no `origin`, read as from the child they name or from the asker, and has no `tree_files` rows until a tool changes a file.
+- An `oauth_redirect_uri` below `/ui/` fails boot.
 - A client branches on error codes. A message can change wording without breaking a client.
 - The schema lists types, not routes. A client learns the routes from `router`.
 

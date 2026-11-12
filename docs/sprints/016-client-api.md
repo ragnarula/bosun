@@ -1,6 +1,6 @@
 # Sprint 016 — Client API
 
-A client that draws a crew today rebuilds it from the store's raw event log. The terminal client reads `tree-events` and polls `GET /sessions` for names and states. It finds orders in `spawn` and `message_child` tool calls, reads each child's id from a tool result's JSON, walks `parent_id` to find who asked a question, turns loop phases into a caption, and keeps a live paragraph from deltas. The pane does the same work again in JavaScript, and also opens the root's `/events` for the session header. The rules live in `cmd/bosun/src/crew.rs` and again in `crates/bosun-control/src/ui/crew.js`, and the two copies already disagree in several places.
+Before this sprint, a client that draws a crew rebuilds it from the store's raw event log. The terminal client reads `tree-events` and polls `GET /sessions` for names and states. It finds orders in `spawn` and `message_child` tool calls, reads each child's id from a tool result's JSON, walks `parent_id` to find who asked a question, turns loop phases into a caption, and keeps a live paragraph from deltas. The pane does the same work again in JavaScript, and also opens the root's `/events` for the session header. The rules live in `cmd/bosun/src/crew.rs` and again in `crates/bosun-control/src/ui/crew.js`, and the two copies already disagree in several places.
 
 This sprint moves that work into the control plane. The control plane builds each session's crew and serves it as a resource, with one stream of typed changes. Each member carries its status ready to draw, and Home gets its cards from one route. The client routes move under one versioned prefix and follow one set of rules, the node routes get a prefix of their own, every error is JSON with a code, and the control plane serves a JSON Schema of what it sends. A client draws what it receives.
 
@@ -12,11 +12,11 @@ In this plan, **the crew** means what the control plane builds for one tree from
 
 - **The crew rules exist in Rust, in the terminal client.** `cmd/bosun/src/crew.rs` holds the model (`Crew`, `Member`, `Entry`, `EntryKind`, `Order`, `TodoItem`, `FileChange`, `NowEdit`) and the reducer: `Crew::apply` takes one durable event and the session that wrote it, `Crew::apply_delta` takes the root's live text, and `crew_members`, `crew_word`, `activity_caption`, `flow` and `tree_order` derive the rest. The structs hold no terminal types, but the file imports ratatui, `StateWord::colour`, `OrderState::colour` and `task_bar` return `Color` or `Span`, and the reducer imports `bosun_control::api::USER_REJECTED_TEXT`.
 - **The pane has its own copy, with different rules.** `crew.js` computes states in `crewState` and `stateWord`, captions in `activityCaption` and `memberCaption`, and avatar seeds in `avatarOf`. [The rules](#the-rules) lists where the two copies differ.
-- **Members come from the session list, not from events.** `crew_members` builds them from the `SessionView`s of `GET /sessions`, and `Crew::set_members` replaces them on each poll. `map.rs` and `main.rs` also call `crew_members`.
+- **Before this sprint, members come from the session list, not from events.** `crew_members` builds them from the `SessionView`s of `GET /sessions`, and `Crew::set_members` replaces them on each poll. `map.rs` and `main.rs` also call `crew_members`.
 - **One store query serves a tree.** `Store::scoped_events_after` and `Store::scoped_events_page` read events for `EventScope::Tree(root_id)` in `seq` order (`2026-10-08-one-stream-per-tree.md`). `Store::todos` reads the task list from the session row.
 - **Each loop broadcasts its live output.** `state.loops.subscribe(id)` returns a `broadcast::Receiver<String>` that carries the model's text and also streamed tool output and MCP progress. It returns `None` before the loop starts. `tree-events` subscribes to the root's only.
 - **Home groups trees in the pane.** `treeGroup` in `session-list.js` puts a tree in Needs you when the root asks, in Working when any member is running or creating, and in Idle otherwise. `push::tree_states` computes only `asking` and `tasks_complete`, for notifications.
-- **The clients read two or three streams for one session.** The terminal client reads `tree-events?after=0` and polls `GET /sessions`. The pane reads `tree-events?tail=300`, the root's `/events` for the header and the activity console, each open child's `/events` for its Log, and polls `GET /sessions`. The Projects tab and `activity.js` read the pane's session list.
+- **Before this sprint, the clients read two or three streams for one session.** The terminal client reads `tree-events?after=0` and polls `GET /sessions`. The pane reads `tree-events?tail=300`, the root's `/events` for the header and the activity console, each open child's `/events` for its Log, and polls `GET /sessions`. The Projects tab and `activity.js` read the pane's session list.
 - **Errors are plain text.** `ApiError::into_response` returns a status and a text body, `McpOAuth` internal errors return no body, and axum's extractor rejections and the router's fallback return their own text.
 
 ## Confirmed decisions
@@ -228,7 +228,7 @@ No command or flag changes. `bosun open`, `bosun list`, `bosun map`, `bosun clon
 
 ## Constraints from the code and the ADRs
 
-- **A new ADR replaces parts of twelve.**
+- **A new ADR replaces parts of nineteen.**
   - `2026-10-08-one-stream-per-tree.md`: the tree stream becomes the crew stream. It sends the crew's frames instead of raw events, starts with a snapshot on every connection instead of resuming from `Last-Event-ID`, and carries every member's live output.
   - `2026-09-28-transcript-tail-and-read-back.md`: on the crew stream, `tail=` and the `history` frame are replaced by `snapshot`, with no read-back. The session's `/events` keeps them.
   - `2026-10-08-crew-state-for-clients.md`: the driver "a client draws a crew from the stream and the list it already reads" becomes "a client draws the crew it receives", and the driver "old stored events and old clients keep working" is dropped. The facts it records stay, as the reducer's inputs.
@@ -240,6 +240,10 @@ No command or flag changes. `bosun open`, `bosun list`, `bosun map`, `bosun clon
   - `2026-10-08-pane-kept-by-a-service-worker.md`: the list the pane keeps in `localStorage` comes from `/api/v1/trees`.
   - `2026-09-29-pane-as-embedded-modules.md`: `/ui/` is a reserved prefix, so an `oauth_redirect_uri` below `/ui/` is no longer accepted.
   - `2026-10-08-push-notifications-from-the-control-plane.md`: the push routes move under `/api/v1/`.
+  - `2026-09-03-agent-tree.md`: the persona switch is `PATCH /api/v1/sessions/{id}`.
+  - `2026-09-06-mcp-support.md`: the MCP selection is chosen through one `POST /api/v1/sessions` with `source`.
+  - `2026-09-06-remote-skill-packages.md`: a repo is enabled with `PATCH` and `enabled`.
+  - `2026-10-08-persona-avatars.md`, `2026-09-27-fork-session.md`, `2026-09-29-reader-clears-the-context.md` and `2026-08-20-directory-explorer.md`: their routes move under `/api/v1/`.
 - **`docs/developer/error-handling.md`** shows the plain-text error response, and changes to the JSON format.
 - **Bounded cost.** A connection holds one crew, capped as the terminal client caps it today: `MAX_CHAT_ENTRIES` (5,000) items, `MAX_FILES` (500) paths, `MAX_ITEM_DIFF_LINES` (30) lines per item's diff and `MAX_DIFF_LINES` (100) per file's, each line cut to 200 characters, the oldest dropping first. It holds one `broadcast` receiver per live member, and runs the session poll every 2 seconds. A `file` frame carries one path, never the whole list.
 - **Fault isolation.** A crew is built per connection. The store skips an event whose payload does not parse and logs it at `warn` with `session_id` and `seq`, for every reader of events: the crew, `/events` and the history routes. A cursor moves past the skipped row, so it is logged once per read and does not end the stream or touch another crew.
@@ -342,10 +346,12 @@ As a UI implementor, I want one consistent, versioned API with a schema and erro
 
 As a contributor, I want the docs to describe the new API, so nobody builds against routes that are gone.
 
-- A new ADR records the crew on the control plane, the rule set, the crew stream and its frames, the rule that each frame carries a complete value that the client replaces, the snapshot on every connection, the live paragraph, member status, the stored `Ask.origin` and `tree_files`, the route rules, the error format and the schema. It names the parts of the twelve ADRs in [Constraints](#constraints-from-the-code-and-the-adrs) it replaces, and each of those gets a note that points to it.
+- A new ADR records the crew on the control plane, the rule set, the crew stream and its frames, the rule that each frame carries a complete value that the client replaces, the snapshot on every connection, the live paragraph, member status, the stored `Ask.origin` and `tree_files`, the route rules, the error format and the schema. It names the parts of the nineteen ADRs in [Constraints](#constraints-from-the-code-and-the-adrs) it replaces, and each of those gets a note that points to it.
 - `docs/developer/error-handling.md` shows the JSON error response.
 - CLAUDE.md and the README describe the crew stream and the `/api/v1/` prefix where they name routes.
 - `docs/developer/config.md` uses the new paths for the persona switch and the session routes.
+- Note: `tree_files` rows written in development databases before the table took its final shape do not parse.
+- Note: the browser check "leaving the field gives the view the whole screen back" in `crates/bosun-control/tests/browser/pane.py` fails on `main` and on this branch.
 
 ## Known limits
 
@@ -354,8 +360,6 @@ As a contributor, I want the docs to describe the new API, so nobody builds agai
 - `status_changes` in the agent loop reports a path only when a shell command changes its git status. A path that changes again under the same status, or returns to clean, is not reported, so `tree_files` misses it.
 - `member.latest` can keep the text of an item that has dropped off the 5,000-item cap.
 - Home can show cards up to 3 seconds old after the reader leaves a session, until the next poll of `GET /api/v1/trees`.
-- `tree_files` rows written in development databases before the table's final shape do not parse.
-- The browser check "leaving the field gives the view the whole screen back" in `crates/bosun-control/tests/browser/pane.py` fails on `main` and on this branch.
 
 ## Out of scope
 

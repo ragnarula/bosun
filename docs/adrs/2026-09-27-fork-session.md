@@ -3,6 +3,8 @@
 **Date:** 2026-09-27
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: the fork route is `POST /api/v1/sessions/{id}/fork`.
+
 ## Context
 
 A session's thread is its work: the task, the tools it ran, what they answered, the questions and the summaries. Until now a user could continue a session or start a fresh one with no history, and there was no way to try a second direction from the same point. The store holds every session's messages and tool-call rows, and a session's window is its active rows, so a second thread could start wherever the first one stands.

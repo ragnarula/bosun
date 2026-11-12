@@ -88,11 +88,10 @@ The current sprint and the planned roadmap are tracked in
   `bosun dev` starts one in an existing directory on a node, `bosun list` shows
   sessions, `bosun open` attaches to a live session, and `bosun map` shows a
   project's branches.
-- **The client API** is under `/api/v1/`, and the routes nodes call are under
-  `/node/v1/`. Every error is JSON, `{"error": {"code", "message"}}`, with a
-  code a client can branch on. `GET /api/v1/schema.json` serves a JSON Schema
-  of every type the client routes take or send, including each stream's
-  frames. Each stream names its frames in the SSE `event:` field.
+- **The client API** is under `/api/v1/`, with errors as JSON codes and a JSON
+  Schema at `/api/v1/schema.json`; see
+  [the client API ADR](docs/adrs/2026-11-12-client-api.md) and
+  [error handling](docs/developer/error-handling.md).
 - **Sessions** hold their own transcript, store, and model calls. Tool output
   streams back to the client live; assistant text renders as markdown.
 - **Skills** are packages fetched from GitHub repositories the operator adds in
@@ -122,15 +121,10 @@ straight back to the agent that asked it.
   an agent's work, tell the lead. **Ask Lead** opens Chat with the agent's name
   in the message box.
 
-The control plane builds the crew from the tree's events, sessions, task list
-and changed files, and gives each agent a status ready to draw: its state, the
-word on its pill, and a caption that says what it is doing now. A client reads
-the crew from `GET /api/v1/sessions/{id}/crew` and follows it on
-`GET /api/v1/sessions/{id}/crew/stream`. The stream starts with a snapshot on
-every connection, and each later frame carries the complete current value of
-what it names, so a client replaces its copy and draws it. The crew holds the
-newest 500 messages of the tree; each agent's Log holds its whole history.
-Home gets one card per tree from `GET /api/v1/trees`.
+The control plane builds the crew and serves it on one stream that both clients
+draw; see [the client API ADR](docs/adrs/2026-11-12-client-api.md). The crew
+holds the newest 500 messages of the tree; each agent's Log holds its whole
+history.
 
 `bosun open` has the same views. Alt+1 to Alt+4, or F1 to F4, switch between
 Chat, Crew, Tasks and Files. In Crew, ↑ and ↓ pick an agent, Enter opens its
