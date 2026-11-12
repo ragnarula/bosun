@@ -1488,22 +1488,34 @@ fn input_row(input: &str, inner_width: usize) -> (TuiLine<'static>, usize) {
     (line, tail.chars().count())
 }
 
-/// One frame of a session's events: a live delta, or a durable event.
+/// A durable frame of a session's events.
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum SseFrame {
-    Live { delta: String },
-    Durable { seq: i64, event: Event },
+struct DurableFrame {
+    seq: i64,
+    event: Event,
 }
 
-/// Applies one SSE frame of a session's events to its Log.
+/// A live frame of a session's events: output the loop has not stored yet.
+#[derive(Debug, Deserialize)]
+struct DeltaFrame {
+    text: String,
+}
+
+/// Applies one SSE frame of a session's events to its Log. A frame this
+/// client does not know, or one that does not parse, is skipped.
 fn apply_log_sse(log: &mut SessionLog, sse: &SseEvent) {
-    match serde_json::from_str::<SseFrame>(&sse.data) {
-        Ok(SseFrame::Live { delta }) => log.apply_delta(&delta),
-        Ok(SseFrame::Durable { seq, event }) => {
-            log.apply_event(seq, &event);
+    match sse.event.as_deref() {
+        Some("event") => {
+            if let Ok(frame) = serde_json::from_str::<DurableFrame>(&sse.data) {
+                log.apply_event(frame.seq, &frame.event);
+            }
         }
-        Err(_) => {}
+        Some("delta") => {
+            if let Ok(frame) = serde_json::from_str::<DeltaFrame>(&sse.data) {
+                log.apply_delta(&frame.text);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1748,7 +1760,10 @@ fn follow_log(app: &mut App, client: &reqwest::Client, cp_url: &str, events: &mu
     if events.stream.is_some() || events.opening.is_some() {
         return;
     }
-    let url = format!("{cp_url}/sessions/{}/events?after={}", log.id, log.last_seq);
+    let url = format!(
+        "{cp_url}/api/v1/sessions/{}/events?after={}",
+        log.id, log.last_seq
+    );
     let client = client.clone();
     events.opening = Some(async move { open_sse(&client, &url).await }.boxed());
 }
@@ -2194,7 +2209,7 @@ async fn send_message(
     let send = tokio::time::timeout(
         REQUEST_TIMEOUT,
         client
-            .post(format!("{cp_url}/sessions/{session_id}/messages"))
+            .post(format!("{cp_url}/api/v1/sessions/{session_id}/messages"))
             .json(&serde_json::json!({ "content": content, "redirect": redirect }))
             .send(),
     )
@@ -2217,7 +2232,7 @@ async fn reject_question(app: &mut App, client: &reqwest::Client, cp_url: &str, 
     let send = tokio::time::timeout(
         REQUEST_TIMEOUT,
         client
-            .post(format!("{cp_url}/sessions/{session_id}/reject"))
+            .post(format!("{cp_url}/api/v1/sessions/{session_id}/reject"))
             .send(),
     )
     .await;
@@ -2237,7 +2252,7 @@ async fn interrupt(app: &mut App, client: &reqwest::Client, cp_url: &str, sessio
     let send = tokio::time::timeout(
         REQUEST_TIMEOUT,
         client
-            .post(format!("{cp_url}/sessions/{session_id}/interrupt"))
+            .post(format!("{cp_url}/api/v1/sessions/{session_id}/interrupt"))
             .send(),
     )
     .await;
@@ -2271,7 +2286,7 @@ async fn toggle_permission(
     let send = tokio::time::timeout(
         REQUEST_TIMEOUT,
         client
-            .post(format!("{cp_url}/sessions/{session_id}/permission"))
+            .patch(format!("{cp_url}/api/v1/sessions/{session_id}"))
             .json(&serde_json::json!({ "permission": next }))
             .send(),
     )
@@ -2306,7 +2321,7 @@ async fn switch_persona(
     let send = tokio::time::timeout(
         REQUEST_TIMEOUT,
         client
-            .post(format!("{cp_url}/sessions/{session_id}/persona"))
+            .patch(format!("{cp_url}/api/v1/sessions/{session_id}"))
             .json(&serde_json::json!({ "persona": persona }))
             .send(),
     )
@@ -2328,7 +2343,7 @@ async fn switch_persona(
 async fn fetch_personas(client: &reqwest::Client, cp_url: &str, app: &mut App) {
     let send = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        client.get(format!("{cp_url}/personas")).send(),
+        client.get(format!("{cp_url}/api/v1/personas")).send(),
     )
     .await;
     let result = match send {
@@ -2740,23 +2755,31 @@ mod tests {
         apply_log_sse(
             &mut state,
             &SseEvent {
-                event: None,
-                data: r#"{"delta":"hel"}"#.into(),
+                event: Some("delta".into()),
+                data: r#"{"text":"hel"}"#.into(),
             },
         );
         apply_log_sse(
             &mut state,
             &SseEvent {
-                event: None,
-                data: r#"{"delta":"lo"}"#.into(),
+                event: Some("delta".into()),
+                data: r#"{"text":"lo"}"#.into(),
             },
         );
         assert_eq!(state.pending_delta.as_deref(), Some("hello"));
+        apply_log_sse(
+            &mut state,
+            &SseEvent {
+                event: None,
+                data: r#"{"seq":1,"event":{"kind":"state","state":"running"}}"#.into(),
+            },
+        );
+        assert_eq!(state.last_seq, 0, "a frame without a name is skipped");
 
         apply_log_sse(
             &mut state,
             &SseEvent {
-                event: None,
+                event: Some("event".into()),
                 data: r#"{"seq":1,"event":{"kind":"message","message":{"role":"assistant","block":{"kind":"text","text":"hello"}}}}"#
                     .into(),
             },
@@ -2779,7 +2802,7 @@ mod tests {
         apply_log_sse(
             &mut state,
             &SseEvent {
-                event: None,
+                event: Some("event".into()),
                 data: r#"{"seq":1,"event":{"kind":"activity","at_ms":1700000000000,"phase":"request_sent","model":"alpha","provider":"x"}}"#
                     .into(),
             },
@@ -4256,7 +4279,7 @@ mod tests {
         apply_log_sse(
             log,
             &SseEvent {
-                event: None,
+                event: Some("event".into()),
                 data: r#"{"seq":3,"event":{"kind":"state","state":"waiting_for_input"}}"#.into(),
             },
         );

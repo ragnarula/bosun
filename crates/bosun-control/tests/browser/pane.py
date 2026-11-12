@@ -862,14 +862,14 @@ def check_what_a_closed_session_leaves_behind(browser, errors):
 
     # A stream that sends one delta and ends: the streamed paragraph is the
     # session's, and the next session's first reply does not replace it.
-    page.route('**/sessions/empty-session/events*', lambda route: route.fulfill(
-        status=200, content_type='text/event-stream', body='data: {"delta": "streamed words"}\n\n'))
+    page.route('**/api/v1/sessions/empty-session/events*', lambda route: route.fulfill(
+        status=200, content_type='text/event-stream', body=sse(delta_frame('streamed words'))))
     leave_session(page)
     open_from_list(page, EMPTY_ROW)
     streamed = until(page, f"""() => [...document.querySelectorAll('{REPLY_LINE}')]
       .some(e => e.textContent.includes('streamed words'))""")
     leave_session(page)
-    page.unroute('**/sessions/empty-session/events*')
+    page.unroute('**/api/v1/sessions/empty-session/events*')
     open_from_list(page, DIAGRAM_ROW)
     check('a session opens with its own first reply after one that was streaming',
           streamed and until(page, f"""() => [...document.querySelectorAll('{REPLY_LINE}')]
@@ -885,9 +885,11 @@ def check_diagram(browser, errors):
 
 
 def sse(*frames, retry=600000):
-    """An event-stream body carrying `frames`. The long retry keeps the
-    browser from replaying the body while a check reads what it drew."""
-    return f'retry: {retry}\n\n' + ''.join('data: ' + json.dumps(frame) + '\n\n' for frame in frames)
+    """An event-stream body carrying `frames`, each a frame name and its body.
+    The long retry keeps the browser from replaying the body while a check
+    reads what it drew."""
+    return f'retry: {retry}\n\n' + ''.join(
+        f'event: {kind}\ndata: {json.dumps(body)}\n\n' for kind, body in frames)
 
 
 def staged_stream(page, session_id, first, later):
@@ -907,18 +909,12 @@ def staged_stream(page, session_id, first, later):
         else:
             body = sse()
         route.fulfill(status=200, content_type='text/event-stream', body=body)
-    page.route(f'**/sessions/{session_id}/events*', handle)
+    page.route(f'**/api/v1/sessions/{session_id}/events*', handle)
 
     def release():
         wait_for(page, lambda: held)
         held[0].fulfill(status=200, content_type='text/event-stream', body=sse(*later))
     return release
-
-
-def crew_sse(*frames, retry=600000):
-    """A crew stream body carrying `frames`, each a frame type and its body."""
-    return f'retry: {retry}\n\n' + ''.join(
-        f'event: {kind}\ndata: {json.dumps(body)}\n\n' for kind, body in frames)
 
 
 def staged_crew_stream(page, session_id, first, later):
@@ -931,18 +927,18 @@ def staged_crew_stream(page, session_id, first, later):
     def handle(route):
         served[0] += 1
         if served[0] == 1:
-            body = crew_sse(*first, retry=50)
+            body = sse(*first, retry=50)
         elif served[0] == 2:
             held.append(route)
             return
         else:
-            body = crew_sse()
+            body = sse()
         route.fulfill(status=200, content_type='text/event-stream', body=body)
     page.route(f'**/api/v1/sessions/{session_id}/crew/stream', handle)
 
     def release():
         wait_for(page, lambda: held)
-        held[0].fulfill(status=200, content_type='text/event-stream', body=crew_sse(*later))
+        held[0].fulfill(status=200, content_type='text/event-stream', body=sse(*later))
     return release
 
 
@@ -950,12 +946,16 @@ def message_frame(role, block, at_ms=None):
     event = {'kind': 'message', 'message': {'role': role, 'block': block}}
     if at_ms is not None:
         event['at_ms'] = at_ms
-    return {'event': event}
+    return ('event', {'event': event})
+
+
+def delta_frame(text):
+    return ('delta', {'text': text})
 
 
 def route_stream(page, session_id, *frames):
     """Answers the session's event stream with `frames` instead of the store's."""
-    page.route(f'**/sessions/{session_id}/events*', lambda route: route.fulfill(
+    page.route(f'**/api/v1/sessions/{session_id}/events*', lambda route: route.fulfill(
         status=200, content_type='text/event-stream', body=sse(*frames)))
 
 
@@ -1037,7 +1037,7 @@ def check_stamps(browser, errors):
     page = new_page(browser, errors, locale='en-US', timezone_id=zone)
     open_session(page, KINDS)
     page.wait_for_selector(f'{REPLY_LINE} >> text=kinds end')
-    events = page.request.get(f'{BASE}/sessions/{KINDS}/history?before=1000000000&messages=200').json()['events']
+    events = page.request.get(f'{BASE}/api/v1/sessions/{KINDS}/events/history?before=1000000000&messages=200').json()['events']
     first = next(e['event'] for e in events
                  if e['event']['kind'] == 'message' and e['event']['message']['block'].get('text') == 'kinds start')
     local = datetime.fromtimestamp(first['at_ms'] / 1000, ZoneInfo(zone))
@@ -1073,7 +1073,7 @@ def check_stamps(browser, errors):
     # A message whose event carries no stamp, then a streamed paragraph.
     route_stream(page, EMPTY,
                  message_frame('user', {'kind': 'text', 'text': 'no stamp'}),
-                 {'delta': 'streaming words'})
+                 delta_frame('streaming words'))
     leave_session(page)
     open_from_list(page, EMPTY_ROW)
     page.wait_for_selector(f'{REPLY_LINE} >> text=streaming words')
@@ -1085,7 +1085,7 @@ def check_stamps(browser, errors):
     }""", [USER_LINE, REPLY_LINE])
     check('an entry whose event has no time draws with no time column', placed[0] and placed[2] == 0, placed)
     check('a streamed paragraph carries no time', placed[1] and placed[2] == 0, placed)
-    page.unroute(f'**/sessions/{EMPTY}/events*')
+    page.unroute(f'**/api/v1/sessions/{EMPTY}/events*')
     page.context.close()
 
 
@@ -1201,7 +1201,7 @@ def check_member(browser, errors):
     page.wait_for_selector(MEMBER_LOG_LINE)
     streams = page.evaluate('window.__openStreams()')
     check('the member\'s Log follows its own stream beside the session\'s',
-          len(streams) == 2 and any(url.endswith(f'/sessions/{CHILD}/events') for url in streams), streams)
+          len(streams) == 2 and any(url.endswith(f'/api/v1/sessions/{CHILD}/events') for url in streams), streams)
     page.go_back()
     page.wait_for_selector(MEMBER, state='hidden')
     streams = page.evaluate('window.__openStreams()')
@@ -1229,8 +1229,8 @@ def check_member(browser, errors):
 
     page = new_page(browser, errors)
     route_stream(page, CHILD,
-                 {'event': {'kind': 'state', 'state': 'running', 'at_ms': 1}},
-                 {'event': {'kind': 'activity', 'phase': 'wake_started', 'at_ms': 1}},
+                 ('event', {'event': {'kind': 'state', 'state': 'running', 'at_ms': 1}}),
+                 ('event', {'event': {'kind': 'activity', 'phase': 'wake_started', 'at_ms': 1}}),
                  message_frame('assistant', {'kind': 'ask', 'message': 'Child question?', 'options': ['a', 'b']}, 1),
                  message_frame('assistant', {'kind': 'ask', 'message': 'Child question?', 'options': ['a', 'b'],
                                              'answer': 'a'}, 2))
@@ -1422,11 +1422,11 @@ def check_addresses(browser, errors):
     page = new_page(browser, errors, http_errors=True)
     page.on('dialog', lambda dialog: dialog.accept())
     open_list(page)
-    page.route(f'**/sessions/{EMPTY}', lambda route: route.fulfill(status=404, body='no such session'))
+    page.route(f'**/api/v1/sessions/{EMPTY}', lambda route: route.fulfill(status=404, body='no such session'))
     page.locator(SESSION_ROW, has_text=EMPTY_ROW).first.tap()
     check('a session the control plane no longer has closes, and the address stops naming it',
           until(page, closed) and list_showing(page) and 'ended' in page.inner_text('#status'))
-    page.unroute(f'**/sessions/{EMPTY}')
+    page.unroute(f'**/api/v1/sessions/{EMPTY}')
 
     crew = page.request.get(f'{BASE}/api/v1/sessions/{EMPTY}/crew').json()
     release = staged_crew_stream(page, EMPTY, [('snapshot', crew)], [('ended', {})])
@@ -1436,20 +1436,25 @@ def check_addresses(browser, errors):
           until(page, closed, timeout=7000) and list_showing(page))
     page.unroute(f'**/api/v1/sessions/{EMPTY}/crew/stream')
 
-    page.route('**/stop', lambda route: route.fulfill(status=200, content_type='application/json', body='{}'))
+    def stopped(route):
+        if route.request.method == 'DELETE':
+            route.fulfill(status=204, body='')
+        else:
+            route.continue_()
+    page.route(f'**/api/v1/sessions/{EMPTY}', stopped)
     open_from_list(page, EMPTY_ROW)
     page.tap(MORE)
     page.wait_for_selector(SHEET, state='visible')
     page.tap('#btn-stop')
     check('a stopped session closes, and the address stops naming it', until(page, closed) and list_showing(page))
-    page.unroute('**/stop')
+    page.unroute(f'**/api/v1/sessions/{EMPTY}')
 
     # A detail reply held until the pane has moved on to another session.
     for late, what in [('body', 'a late reply for a session the pane left leaves the header alone'),
                        ('404', 'a late "no such session" for a session the pane left closes nothing'),
                        ('abort', 'a late failure for a session the pane left writes nothing to the status line')]:
         held = []
-        page.route(f'**/sessions/{ASK}', lambda route: held.append(route))
+        page.route(f'**/api/v1/sessions/{ASK}', lambda route: held.append(route))
         open_from_list(page, ASK_ROW)
         wait_for(page, lambda: held)
         leave_session(page)
@@ -1464,7 +1469,7 @@ def check_addresses(browser, errors):
                 route.fulfill(status=404, body='no such session')
             else:
                 route.abort()
-        page.unroute(f'**/sessions/{ASK}')
+        page.unroute(f'**/api/v1/sessions/{ASK}')
         page.wait_for_timeout(800)
         header = page.evaluate("() => [document.querySelector('#view-node').textContent, document.querySelector('#view-dir').textContent]")
         status = page.inner_text('#status')
@@ -1610,7 +1615,7 @@ def check_composer(browser, errors):
         page.context.close()
 
     page = new_page(browser, errors)
-    route_stream(page, EMPTY, *[{'delta': f'streamed line {i}\n'} for i in range(200)])
+    route_stream(page, EMPTY, *[delta_frame(f'streamed line {i}\n') for i in range(200)])
     open_list(page)
     open_from_list(page, EMPTY_ROW)
     grew = until(page, "(sel) => { const t = document.querySelector(sel); return t.scrollHeight > t.clientHeight * 2; }",
@@ -2040,7 +2045,7 @@ def check_following(browser, errors):
     # are.
     page = new_page(browser, errors)
     release = staged_stream(page, EMPTY, [text_frame('user', f'early {i}') for i in range(80)],
-                            [text_frame('user', 'late line'), {'delta': 'late words'}])
+                            [text_frame('user', 'late line'), delta_frame('late words')])
     open_list(page)
     open_from_list(page, EMPTY_ROW)
     page.wait_for_selector(f'{USER_LINE} >> text=early 79')
@@ -2060,9 +2065,9 @@ def check_following(browser, errors):
     # durable block of another kind.
     page = new_page(browser, errors)
     route_stream(page, EMPTY,
-                 {'delta': 'streamed then stored'},
+                 delta_frame('streamed then stored'),
                  message_frame('assistant', {'kind': 'text', 'text': 'streamed then stored'}, 1),
-                 {'delta': 'streamed then dropped'},
+                 delta_frame('streamed then dropped'),
                  message_frame('assistant', {'kind': 'tool_call', 'id': 'call-x', 'name': 'shell',
                                              'args': {'command': 'true'}}, 2))
     open_list(page)
@@ -2130,13 +2135,13 @@ def check_ask_records(browser, errors):
     # question still takes its own answered copy after the page is drawn.
     page = new_page(browser, errors)
     release = staged_stream(page, EMPTY,
-                            [{'history': {'before': 1000, 'more': True}}]
+                            [('history', {'before': 1000, 'more': True})]
                             + [text_frame('user', f'recent {i}') for i in range(3)]
                             + [message_frame('assistant', ask_block('Tail question?'), 1)],
                             [message_frame('assistant', ask_block('Tail question?', 'a'), 2)])
     older = {'events': [{'seq': 500 + i, 'event': {'kind': 'message', 'at_ms': 1, 'message': {
         'role': 'user', 'block': {'kind': 'text', 'text': f'older {i}'}}}} for i in range(3)], 'more': False}
-    page.route(f'**/sessions/{EMPTY}/history*', lambda route: route.fulfill(
+    page.route(f'**/api/v1/sessions/{EMPTY}/events/history*', lambda route: route.fulfill(
         status=200, content_type='application/json', body=json.dumps(older)))
     open_list(page)
     open_from_list(page, EMPTY_ROW)

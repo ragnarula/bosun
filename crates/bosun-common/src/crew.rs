@@ -99,7 +99,7 @@ pub fn persona_avatar(persona: &str, personas: &[PersonaLook]) -> Avatar {
         picture_url: look.and_then(|look| {
             look.picture_at_secs.map(|at| {
                 format!(
-                    "/personas/{}/avatar?v={at}",
+                    "/api/v1/personas/{}/avatar?v={at}",
                     encode_uri_component(&look.name)
                 )
             })
@@ -2432,8 +2432,8 @@ mod tests {
         assert_eq!(
             avatars,
             vec![
-                ("shuffled", Some("/personas/lead/avatar?v=42")),
-                ("child", Some("/personas/lead/avatar?v=42")),
+                ("shuffled", Some("/api/v1/personas/lead/avatar?v=42")),
+                ("child", Some("/api/v1/personas/lead/avatar?v=42")),
                 ("other", None),
             ]
         );

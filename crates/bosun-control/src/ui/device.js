@@ -33,7 +33,7 @@ function bytesOf(base64url) {
 }
 
 async function controlPlaneKey() {
-  const response = await fetch('/push/key');
+  const response = await fetch('/api/v1/push/key');
   if (!response.ok) throw new Error('HTTP ' + response.status);
   return bytesOf((await response.json()).public_key);
 }
@@ -67,7 +67,7 @@ async function syncSubscription() {
     showNotifying(false);
     return;
   }
-  await post('/push/subscriptions', subscription.toJSON());
+  await post('/api/v1/push/subscriptions', subscription.toJSON());
   showNotifying(true);
 }
 
@@ -75,7 +75,7 @@ async function turnOff() {
   const registration = await navigator.serviceWorker.ready;
   const subscription = await registration.pushManager.getSubscription();
   if (subscription) {
-    const response = await fetch('/push/subscriptions', {
+    const response = await fetch('/api/v1/push/subscriptions', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpoint: subscription.endpoint }),
@@ -99,7 +99,7 @@ async function turnOn() {
     userVisibleOnly: true,
     applicationServerKey: await controlPlaneKey(),
   });
-  await post('/push/subscriptions', subscription.toJSON());
+  await post('/api/v1/push/subscriptions', subscription.toJSON());
   showNotifying(true);
   toastOk('Notifications on');
 }

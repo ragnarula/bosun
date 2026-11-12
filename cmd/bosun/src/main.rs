@@ -34,11 +34,10 @@ use bosun_common::session::Session;
 use bosun_common::session::SessionState;
 use bosun_common::session::SessionView;
 use bosun_common::telemetry::setup_logging;
-use bosun_common::types::CloneRequest;
-use bosun_common::types::DevRequest;
+use bosun_common::types::CreateSessionRequest;
 use bosun_common::types::DirEntry;
 use bosun_common::types::DirListing;
-use bosun_common::types::StopRequest;
+use bosun_common::types::SessionSource;
 use bosun_common::types::UpdateStatus;
 use bosun_common::types::X_BOSUN_VERSION;
 use bosun_common::version::VERSION;
@@ -684,7 +683,7 @@ async fn run_nodes(args: NodesArgs) -> anyhow::Result<()> {
 
     let client = cp_client()?;
     let response = client
-        .get(format!("{cp_url}/nodes"))
+        .get(format!("{cp_url}/api/v1/nodes"))
         .send()
         .await
         .with_context(|| format!("failed to reach control plane at {cp_url}"))?;
@@ -751,16 +750,18 @@ async fn run_clone(args: CloneArgs) -> anyhow::Result<()> {
     let cp_url = resolve_cp_url(args.cp_url.as_deref())?;
 
     let client = cp_client()?;
-    let request = CloneRequest {
+    let request = CreateSessionRequest {
         node: args.node.clone(),
-        repo_url: args.repo_url,
-        git_ref: args.git_ref,
+        source: SessionSource::Clone {
+            repo_url: args.repo_url,
+            git_ref: args.git_ref,
+        },
         persona: args.persona,
         prompt: args.message,
         mcp_servers: args.mcp,
     };
     let response = client
-        .post(format!("{cp_url}/clone"))
+        .post(format!("{cp_url}/api/v1/sessions"))
         .json(&request)
         .send()
         .await
@@ -867,7 +868,7 @@ async fn fetch_dirs(
     node: &str,
     path: Option<&Path>,
 ) -> anyhow::Result<DirListing> {
-    let mut request = client.get(format!("{cp_url}/nodes/{node}/dirs"));
+    let mut request = client.get(format!("{cp_url}/api/v1/nodes/{node}/dirs"));
     if let Some(path) = path {
         request = request.query(&[("path", path.to_string_lossy().to_string())]);
     }
@@ -904,15 +905,17 @@ async fn spawn_dev(
     prompt: Option<String>,
     mcp_servers: Vec<String>,
 ) -> anyhow::Result<()> {
-    let request = DevRequest {
+    let request = CreateSessionRequest {
         node: node.to_string(),
-        dir: dir.to_path_buf(),
+        source: SessionSource::Dir {
+            path: dir.to_path_buf(),
+        },
         persona,
         prompt,
         mcp_servers,
     };
     let response = client
-        .post(format!("{cp_url}/dev"))
+        .post(format!("{cp_url}/api/v1/sessions"))
         .json(&request)
         .send()
         .await
@@ -944,7 +947,7 @@ async fn spawn_dev(
 async fn fetch_sessions(cp_url: &str) -> anyhow::Result<Vec<SessionView>> {
     let client = cp_client()?;
     let response = client
-        .get(format!("{cp_url}/sessions"))
+        .get(format!("{cp_url}/api/v1/sessions"))
         .send()
         .await
         .with_context(|| format!("failed to reach control plane at {cp_url}"))?;
@@ -1325,12 +1328,8 @@ async fn run_stop(args: StopArgs) -> anyhow::Result<()> {
     let cp_url = resolve_cp_url(args.cp_url.as_deref())?;
 
     let client = cp_client()?;
-    let request = StopRequest {
-        session_id: args.session_id.clone(),
-    };
     let response = client
-        .post(format!("{cp_url}/stop"))
-        .json(&request)
+        .delete(format!("{cp_url}/api/v1/sessions/{}", args.session_id))
         .send()
         .await
         .with_context(|| format!("failed to reach control plane at {cp_url}"))?;

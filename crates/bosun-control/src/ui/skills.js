@@ -31,7 +31,7 @@ async function refreshSkillRepos() {
   if (skillReposFetching) return;
   skillReposFetching = true;
   try {
-    const response = await fetch('/skills/repos');
+    const response = await fetch('/api/v1/skills/repos');
     if (!response.ok) throw new Error('HTTP ' + response.status);
     skillRepos = await response.json();
     renderSkillsStrip();
@@ -102,7 +102,7 @@ btnSkillRepoAdd.addEventListener('click', async () => {
   const ref = skillRefLabel.hidden ? '' : formSkillRef.value.trim();
   btnSkillRepoAdd.disabled = true;
   try {
-    const response = await fetch('/skills/repos', {
+    const response = await fetch('/api/v1/skills/repos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ repo, ref: ref || undefined }),
@@ -206,7 +206,7 @@ function renderSkillRepos() {
 async function updateSkillRepo(repo) {
   try {
     const response = await fetch(
-      '/skills/repos/' + encodeURIComponent(repo.repo) + '/update',
+      '/api/v1/skills/repos/' + encodeURIComponent(repo.repo) + '/update',
       { method: 'POST' }
     );
     if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -220,9 +220,9 @@ async function updateSkillRepo(repo) {
 async function setSkillRepoEnabled(repo) {
   try {
     const response = await fetch(
-      '/skills/repos/' + encodeURIComponent(repo.repo) + '/enabled',
+      '/api/v1/skills/repos/' + encodeURIComponent(repo.repo),
       {
-        method: 'POST',
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: !repo.enabled }),
       }
@@ -238,7 +238,7 @@ async function removeSkillRepo(repo) {
   if (!window.confirm('Remove skill repo ' + repo.repo + ' and its packages?')) return;
   try {
     const response = await fetch(
-      '/skills/repos/' + encodeURIComponent(repo.repo),
+      '/api/v1/skills/repos/' + encodeURIComponent(repo.repo),
       { method: 'DELETE' }
     );
     if (!response.ok) throw new Error('HTTP ' + response.status);

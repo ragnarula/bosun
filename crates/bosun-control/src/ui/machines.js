@@ -90,7 +90,7 @@ async function refreshNodes() {
   if (nodesFetching) return;
   nodesFetching = true;
   try {
-    const response = await fetch('/nodes');
+    const response = await fetch('/api/v1/nodes');
     if (!response.ok) throw new Error('HTTP ' + response.status);
     nodes = await response.json();
     renderHealth();

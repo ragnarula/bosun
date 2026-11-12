@@ -189,12 +189,12 @@ impl CommandResult {
     }
 }
 
+/// The body of `POST /api/v1/sessions`: a root session on `node`, working on
+/// what `source` names.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct CloneRequest {
+pub struct CreateSessionRequest {
     pub node: String,
-    pub repo_url: String,
-    #[serde(rename = "ref")]
-    pub git_ref: Option<String>,
+    pub source: SessionSource,
     /// Persona the session runs under; the control plane's `default_persona`
     /// is used when none is given.
     #[serde(default)]
@@ -204,6 +204,21 @@ pub struct CloneRequest {
     /// The MCP servers the session may borrow, by name. Defaults to none.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+}
+
+/// What a new session works on: a fresh clone of a repository, or a
+/// directory that already exists on the node.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSource {
+    Clone {
+        repo_url: String,
+        #[serde(rename = "ref", default)]
+        git_ref: Option<String>,
+    },
+    Dir {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -213,21 +228,6 @@ pub struct NodeCloneRequest {
     #[serde(rename = "ref")]
     pub git_ref: Option<String>,
     pub permission: Permission,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct DevRequest {
-    pub node: String,
-    pub dir: PathBuf,
-    /// Persona the session runs under; the control plane's `default_persona`
-    /// is used when none is given.
-    #[serde(default)]
-    pub persona: Option<String>,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    /// The MCP servers the session may borrow, by name. Defaults to none.
-    #[serde(default)]
-    pub mcp_servers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -244,11 +244,6 @@ pub struct NodeStartRequest {
     /// under its own work directory.
     pub dir: Option<PathBuf>,
     pub permission: Permission,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct StopRequest {
-    pub session_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -270,62 +265,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clone_request_defaults_persona_and_prompt() {
-        let request: CloneRequest =
-            serde_json::from_str(r#"{"node":"node-1","repo_url":"https://example.com/repo"}"#)
+    fn a_create_request_defaults_persona_prompt_and_mcp_servers() {
+        let request: CreateSessionRequest =
+            serde_json::from_str(r#"{"node":"node-1","source":{"dir":{"path":"/work/repo"}}}"#)
                 .unwrap();
+        assert_eq!(
+            request.source,
+            SessionSource::Dir {
+                path: PathBuf::from("/work/repo")
+            }
+        );
         assert_eq!(request.persona, None);
         assert_eq!(request.prompt, None);
         assert!(request.mcp_servers.is_empty());
     }
 
     #[test]
-    fn clone_request_parses_an_explicit_persona() {
-        let request: CloneRequest = serde_json::from_str(
-            r#"{"node":"node-1","repo_url":"https://example.com/repo","persona":"coder"}"#,
+    fn a_create_request_parses_a_clone_source_and_every_field() {
+        let request: CreateSessionRequest = serde_json::from_str(
+            r#"{"node":"node-1","source":{"clone":{"repo_url":"https://example.com/repo","ref":"main"}},"persona":"coder","prompt":"fix the bug","mcp_servers":["srv-a","srv-b"]}"#,
         )
         .unwrap();
+        assert_eq!(
+            request.source,
+            SessionSource::Clone {
+                repo_url: "https://example.com/repo".into(),
+                git_ref: Some("main".into()),
+            }
+        );
         assert_eq!(request.persona.as_deref(), Some("coder"));
-    }
-
-    #[test]
-    fn dev_request_defaults_persona_and_prompt() {
-        let request: DevRequest =
-            serde_json::from_str(r#"{"node":"node-1","dir":"/work/repo"}"#).unwrap();
-        assert_eq!(request.persona, None);
-        assert_eq!(request.prompt, None);
-        assert!(request.mcp_servers.is_empty());
-    }
-
-    #[test]
-    fn clone_request_parses_an_optional_prompt() {
-        let request: CloneRequest = serde_json::from_str(
-            r#"{"node":"node-1","repo_url":"https://example.com/repo","prompt":"fix the bug"}"#,
-        )
-        .unwrap();
         assert_eq!(request.prompt.as_deref(), Some("fix the bug"));
+        assert_eq!(request.mcp_servers, ["srv-a", "srv-b"]);
     }
 
     #[test]
-    fn clone_and_dev_requests_parse_a_provided_mcp_server_list() {
-        let clone: CloneRequest = serde_json::from_str(
-            r#"{"node":"node-1","repo_url":"https://example.com/repo","mcp_servers":["srv-a","srv-b"]}"#,
-        )
-        .unwrap();
-        assert_eq!(clone.mcp_servers, ["srv-a", "srv-b"]);
-
-        let dev: DevRequest =
-            serde_json::from_str(r#"{"node":"node-1","dir":"/work/repo","mcp_servers":["srv-a"]}"#)
-                .unwrap();
-        assert_eq!(dev.mcp_servers, ["srv-a"]);
+    fn a_clone_source_needs_no_ref() {
+        let source: SessionSource =
+            serde_json::from_str(r#"{"clone":{"repo_url":"https://example.com/repo"}}"#).unwrap();
+        assert_eq!(
+            source,
+            SessionSource::Clone {
+                repo_url: "https://example.com/repo".into(),
+                git_ref: None,
+            }
+        );
     }
 
     #[test]
-    fn dev_request_parses_an_explicit_persona() {
-        let request: DevRequest =
-            serde_json::from_str(r#"{"node":"node-1","dir":"/work/repo","persona":"reviewer"}"#)
-                .unwrap();
-        assert_eq!(request.persona.as_deref(), Some("reviewer"));
+    fn a_create_request_without_a_source_is_refused() {
+        assert!(serde_json::from_str::<CreateSessionRequest>(r#"{"node":"node-1"}"#).is_err());
     }
 
     #[test]

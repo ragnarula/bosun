@@ -56,7 +56,7 @@ async function loadEarlier() {
   syncEarlierRow(s);
   try {
     const response = await fetch(
-      '/sessions/' + encodeURIComponent(s.id) + '/history?before=' + read.before +
+      '/api/v1/sessions/' + encodeURIComponent(s.id) + '/events/history?before=' + read.before +
         '&messages=' + EARLIER_MESSAGES
     );
     // A page for a session the pane has left, or for a Log it has closed,

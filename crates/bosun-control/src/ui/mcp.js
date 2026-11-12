@@ -20,7 +20,7 @@ import {
   mcpStripText,
   mcpTab,
 } from './dom.js';
-import { ago, post, showStatus, showToast, toastOk } from './common.js';
+import { ago, patch, post, showStatus, showToast, toastOk } from './common.js';
 import { renderMcpOptions } from './new-session.js';
 import { leaveScreen, showScreen } from './screens.js';
 
@@ -37,7 +37,7 @@ async function refreshMcpServers() {
   if (mcpServersFetching) return;
   mcpServersFetching = true;
   try {
-    const response = await fetch('/mcp/servers');
+    const response = await fetch('/api/v1/mcp/servers');
     if (!response.ok) throw new Error('HTTP ' + response.status);
     mcpServers = await response.json();
     renderMcpStrip();
@@ -280,10 +280,10 @@ btnMcpSubmit.addEventListener('click', async () => {
   }
   btnMcpSubmit.disabled = true;
   try {
-    const target = editing ? '/mcp/servers/' + encodeURIComponent(mcpEditingName)
-      : '/mcp/servers';
+    const target = editing ? '/api/v1/mcp/servers/' + encodeURIComponent(mcpEditingName)
+      : '/api/v1/mcp/servers';
     if (editing) {
-      await post(target, payload);
+      await patch(target, payload);
       toastOk('updated ' + mcpEditingName);
     } else {
       await post(target, { name, ...payload });
@@ -302,7 +302,7 @@ btnMcpSubmit.addEventListener('click', async () => {
 
 async function setMcpServerEnabled(server) {
   try {
-    await post('/mcp/servers/' + encodeURIComponent(server.name) + '/enabled', {
+    await patch('/api/v1/mcp/servers/' + encodeURIComponent(server.name), {
       enabled: !server.enabled,
     });
     await refreshMcpServers();
@@ -313,7 +313,7 @@ async function setMcpServerEnabled(server) {
 
 async function retryMcpServer(server) {
   try {
-    await post('/mcp/servers/' + encodeURIComponent(server.name) + '/retry', {});
+    await post('/api/v1/mcp/servers/' + encodeURIComponent(server.name) + '/retry', {});
   } catch (error) {
     showToast('retry ' + server.name + ': ' + error.message, 'error');
   }
@@ -328,7 +328,7 @@ async function authorizeMcpServer(server) {
     return;
   }
   try {
-    const response = await post('/mcp/servers/' + encodeURIComponent(server.name) + '/authorize', {});
+    const response = await post('/api/v1/mcp/servers/' + encodeURIComponent(server.name) + '/authorize', {});
     const body = await response.json();
     window.location = body.authorize_url;
   } catch (error) {
@@ -339,7 +339,7 @@ async function authorizeMcpServer(server) {
 async function removeMcpServer(server) {
   if (!window.confirm('Remove MCP server ' + server.name + '?')) return;
   try {
-    const response = await fetch('/mcp/servers/' + encodeURIComponent(server.name), {
+    const response = await fetch('/api/v1/mcp/servers/' + encodeURIComponent(server.name), {
       method: 'DELETE',
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);

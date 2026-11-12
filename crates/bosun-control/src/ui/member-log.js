@@ -53,15 +53,15 @@ function followMemberLog(id) {
   s.memberLog = log;
   // EventSource reconnects automatically; the member's durable frames carry
   // their seq as the SSE id, so the browser resumes with Last-Event-ID.
-  log.es = new EventSource('/sessions/' + encodeURIComponent(id) + '/events');
-  log.es.onmessage = (event) => {
+  log.es = new EventSource('/api/v1/sessions/' + encodeURIComponent(id) + '/events');
+  log.es.addEventListener('event', (event) => {
     if (opened !== s || s.memberLog !== log) return;
     try {
       handleFrame(log, JSON.parse(event.data));
     } catch (error) {
       showStatus('member events: ' + error.message);
     }
-  };
+  });
   log.es.onerror = () => {
     if (opened === s && s.memberLog === log) showStatus('member events: stream lost, reconnecting');
   };
@@ -78,7 +78,7 @@ function closeMemberLog() {
 // Only the member's durable messages draw here. Its state, activity and live
 // text describe a session the header does not show, so they are left out.
 function handleFrame(log, frame) {
-  if (!frame.event || frame.event.kind !== 'message') return;
+  if (frame.event.kind !== 'message') return;
   const message = frame.event.message;
   const atMs = frame.event.at_ms;
   const drawn = message.role === 'assistant' && message.block.kind === 'text'

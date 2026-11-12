@@ -805,7 +805,7 @@ function openProject(id, focus) {
   mainEl.textContent = '';
   sideEl.textContent = '';
   const s = current;
-  s.es = new EventSource('/projects/' + encodeURIComponent(id) + '/events');
+  s.es = new EventSource('/api/v1/projects/' + encodeURIComponent(id) + '/events');
   s.es.addEventListener('project', (event) => {
     if (current !== s) return;
     try {
@@ -882,7 +882,7 @@ async function refreshProjects() {
   if (fetching) return;
   fetching = true;
   try {
-    const response = await fetch('/projects');
+    const response = await fetch('/api/v1/projects');
     if (!response.ok) throw new Error('HTTP ' + response.status);
     summaries = await response.json();
     updateProjectLink();

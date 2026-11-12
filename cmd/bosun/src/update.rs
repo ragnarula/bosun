@@ -107,7 +107,7 @@ async fn control_plane_version(
     client: &reqwest::Client,
     cp_url: &str,
 ) -> Result<String, UpdateError> {
-    let url = format!("{}/nodes", cp_url.trim_end_matches('/'));
+    let url = format!("{}/api/v1/nodes", cp_url.trim_end_matches('/'));
     let response = client
         .get(&url)
         .timeout(VERSION_TIMEOUT)
@@ -147,7 +147,7 @@ pub(crate) async fn update_nodes(
 ) -> anyhow::Result<()> {
     for node in nodes {
         let response = client
-            .post(format!("{cp_url}/nodes/{node}/update"))
+            .post(format!("{cp_url}/api/v1/nodes/{node}/update"))
             .json(&NodeUpdateRequest { force })
             .send()
             .await
@@ -558,7 +558,7 @@ mod tests {
 
         let paths = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
-            .route("/nodes", get(serve_nodes))
+            .route("/api/v1/nodes", get(serve_nodes))
             .with_state(ServerState {
                 paths: paths.clone(),
                 version: version.map(str::to_string),
@@ -649,7 +649,7 @@ mod tests {
         );
         assert_eq!(
             *cp_paths.lock().unwrap(),
-            ["/nodes"],
+            ["/api/v1/nodes"],
             "the update must probe only the nodes route, never a /update/* endpoint"
         );
         assert_eq!(
@@ -675,7 +675,7 @@ mod tests {
             .expect("--force should allow the downgrade");
 
         assert_eq!(std::fs::read(&target).unwrap(), content);
-        assert_eq!(*cp_paths.lock().unwrap(), ["/nodes"]);
+        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/nodes"]);
         assert_eq!(feed_requests.load(AtomicOrdering::Relaxed), 2);
     }
 
@@ -694,7 +694,7 @@ mod tests {
             .expect_err("a downgrade without --force must be refused");
 
         assert!(matches!(err, UpdateError::DowngradeRequiresForce { .. }));
-        assert_eq!(*cp_paths.lock().unwrap(), ["/nodes"]);
+        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/nodes"]);
         assert_eq!(
             feed_requests.load(AtomicOrdering::Relaxed),
             0,
@@ -716,7 +716,7 @@ mod tests {
             .await
             .expect("equal versions must short-circuit before the release fetch");
 
-        assert_eq!(*cp_paths.lock().unwrap(), ["/nodes"]);
+        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/nodes"]);
         assert_eq!(
             feed_requests.load(AtomicOrdering::Relaxed),
             0,
@@ -1007,7 +1007,7 @@ mod tests {
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         let app = axum::Router::new()
-            .route("/nodes/{node}/update", post(serve_update))
+            .route("/api/v1/nodes/{node}/update", post(serve_update))
             .with_state(ServerState {
                 requests: requests.clone(),
                 status,

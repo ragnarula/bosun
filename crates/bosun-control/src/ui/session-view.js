@@ -38,7 +38,7 @@ import {
   viewTitle,
   viewWaiting,
 } from './dom.js';
-import { post, showStatus, toastError, toastOk } from './common.js';
+import { patch, post, send, showStatus, toastError, toastOk } from './common.js';
 import { personas } from './new-session.js';
 import {
   MAX_ACTIVITIES,
@@ -177,17 +177,19 @@ function openLogStream(s) {
   // the reader scrolls up. A long session would otherwise render its whole
   // history before the reader sees anything.
   const es = new EventSource(
-    '/sessions/' + encodeURIComponent(s.id) + '/events?tail=' + TAIL_MESSAGES
+    '/api/v1/sessions/' + encodeURIComponent(s.id) + '/events?tail=' + TAIL_MESSAGES
   );
   s.es = es;
-  es.onmessage = (event) => {
-    if (opened !== s || s.es !== es) return;
-    try {
-      handleFrame(s, JSON.parse(event.data));
-    } catch (error) {
-      showStatus('events: ' + error.message);
-    }
-  };
+  for (const [name, apply] of Object.entries(FRAMES)) {
+    es.addEventListener(name, (event) => {
+      if (opened !== s || s.es !== es) return;
+      try {
+        apply(s, JSON.parse(event.data));
+      } catch (error) {
+        showStatus('events: ' + error.message);
+      }
+    });
+  }
   es.onerror = () => {
     if (opened === s && s.es === es) showStatus('events: stream lost, reconnecting');
   };
@@ -262,7 +264,7 @@ function clearHeader() {
 
 async function fetchSession(s) {
   try {
-    const response = await fetch('/sessions/' + encodeURIComponent(s.id));
+    const response = await fetch('/api/v1/sessions/' + encodeURIComponent(s.id));
     // The pane may have left this session while the fetch was in flight: a
     // late reply must not write the header, or close the view, of whichever
     // session the pane shows now.
@@ -353,7 +355,7 @@ btnFork.addEventListener('click', async () => {
   // here.
   const started = opened;
   try {
-    const response = await post('/sessions/' + encodeURIComponent(started.id) + '/fork', {});
+    const response = await post('/api/v1/sessions/' + encodeURIComponent(started.id) + '/fork', {});
     const fork = await response.json();
     await refreshTrees();
     // The reader may have left while the clone ran: the fork is in the list
@@ -390,7 +392,7 @@ btnClear.addEventListener('click', async () => {
   // and the toast belong only to a screen still showing the session it was for.
   const started = opened;
   try {
-    await post('/sessions/' + encodeURIComponent(started.id) + '/clear', {});
+    await post('/api/v1/sessions/' + encodeURIComponent(started.id) + '/clear', {});
     if (opened !== started) return;
     // The request answered, so there is nothing to wait for: the note goes
     // with the sheet, and the toast is what reports the clear.
@@ -411,7 +413,7 @@ btnClear.addEventListener('click', async () => {
 
 btnInterrupt.addEventListener('click', async () => {
   try {
-    await post('/sessions/' + encodeURIComponent(opened.id) + '/interrupt', {});
+    await post('/api/v1/sessions/' + encodeURIComponent(opened.id) + '/interrupt', {});
   } catch (error) {
     toastError('interrupt: ' + error.message);
   }
@@ -420,7 +422,7 @@ btnInterrupt.addEventListener('click', async () => {
 btnPermission.addEventListener('click', async () => {
   const next = viewPermission.textContent === 'read_only' ? 'read_write' : 'read_only';
   try {
-    await post('/sessions/' + encodeURIComponent(opened.id) + '/permission', {
+    await patch('/api/v1/sessions/' + encodeURIComponent(opened.id), {
       permission: next,
     });
   } catch (error) {
@@ -436,7 +438,7 @@ btnPersona.addEventListener('click', async () => {
   }
   const s = opened;
   try {
-    await post('/sessions/' + encodeURIComponent(s.id) + '/persona', { persona: name });
+    await patch('/api/v1/sessions/' + encodeURIComponent(s.id), { persona: name });
     personaName.value = '';
   } catch (error) {
     toastError('persona: ' + error.message);
@@ -447,7 +449,7 @@ btnStop.addEventListener('click', async () => {
   if (!window.confirm('Stop and delete this session?')) return;
   const s = opened;
   try {
-    await post('/stop', { session_id: s.id });
+    await send('DELETE', '/api/v1/sessions/' + encodeURIComponent(s.id));
     toastOk('session stopped');
     // The pane may have left this session while the stop was in flight, so the
     // close belongs only to a screen still showing the session that stopped.
@@ -597,14 +599,9 @@ function handleEvent(s, event) {
   }
 }
 
-function handleFrame(s, frame) {
-  if (Object.prototype.hasOwnProperty.call(frame, 'delta')) {
-    drawDelta(s, frame.delta);
-    return;
-  }
-  if (frame.history) {
-    startEarlier(s, frame.history);
-    return;
-  }
-  if (frame.event) handleEvent(s, frame.event);
-}
+// What each frame of the session's stream does, by its name.
+const FRAMES = {
+  event: (s, frame) => handleEvent(s, frame.event),
+  delta: (s, frame) => drawDelta(s, frame.text),
+  history: (s, frame) => startEarlier(s, frame),
+};

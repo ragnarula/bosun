@@ -15,7 +15,7 @@ let uploadFor = null;
 
 function personaAvatar(persona) {
   const src = persona.picture_at_secs
-    ? '/personas/' + encodeURIComponent(persona.name) + '/avatar?v=' + persona.picture_at_secs
+    ? '/api/v1/personas/' + encodeURIComponent(persona.name) + '/avatar?v=' + persona.picture_at_secs
     : null;
   return avatar({ seed: persona.avatar_seed, persona: persona.name, size: 'lg', src });
 }
@@ -74,7 +74,7 @@ async function afterChange(message) {
 
 async function shuffle(persona) {
   try {
-    await post('/personas/' + encodeURIComponent(persona.name) + '/avatar/shuffle', {});
+    await post('/api/v1/personas/' + encodeURIComponent(persona.name) + '/avatar/shuffle', {});
     await afterChange(personaLabel(persona.name) + ' has a new face');
   } catch (error) {
     toastError('shuffle: ' + error.message);
@@ -93,7 +93,7 @@ fileInput.addEventListener('change', async () => {
   uploadFor = null;
   if (!file || !persona) return;
   try {
-    const response = await fetch('/personas/' + encodeURIComponent(persona.name) + '/avatar', {
+    const response = await fetch('/api/v1/personas/' + encodeURIComponent(persona.name) + '/avatar', {
       method: 'PUT',
       headers: { 'Content-Type': file.type || 'application/octet-stream' },
       body: file,
@@ -107,7 +107,7 @@ fileInput.addEventListener('change', async () => {
 
 async function removePicture(persona) {
   try {
-    const response = await fetch('/personas/' + encodeURIComponent(persona.name) + '/avatar', {
+    const response = await fetch('/api/v1/personas/' + encodeURIComponent(persona.name) + '/avatar', {
       method: 'DELETE',
     });
     if (!response.ok) throw new Error('HTTP ' + response.status);

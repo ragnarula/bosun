@@ -145,6 +145,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 ### A session's events are its Log
 
 - **`GET /api/v1/sessions/{id}/events`** and **`/events/history`** are today's `/events` and `/history`, unchanged in content: every durable event with its `seq`, and the session's live output. The Log view, the activity console and debugging read them, and only while one of them is open.
+- Every frame of `/events` is named in the SSE `event:` field, as the crew stream's are. A durable event is `event` with `{seq, event}` and its `seq` as the SSE id, so the stream still resumes from `Last-Event-ID`. Live output is `delta` with `{text}`. The read-back marker is `history` with `{before, more}`. Neither carries an SSE id.
 
 ### Sessions for Projects and `bosun list`
 
@@ -324,6 +325,9 @@ As a UI implementor, I want one consistent, versioned API with a schema and erro
 - `ApiError::into_response` returns `{"error": {"code", "message"}}` with the status it uses today. `Conflict` splits into one variant per conflict. Internal errors use `internal`. Extractor rejections and the fallback return the same shape. A test checks that every `ApiError` variant has a code and a body.
 - `schemars` joins the workspace. `GET /api/v1/schema.json` serves the JSON Schema. A test checks that it builds and names every frame type.
 - Note: a node on an earlier release cannot reach the new poll path, so it cannot receive the update. The deployment of this release installs it on every node by hand.
+- Note: a terminal client on an earlier release reads the control plane's version from `GET /nodes`, so `bosun update` cannot find the version on this release. The deployment installs this release of the CLI by hand too.
+- Note: `PATCH /api/v1/mcp/servers/{name}` returns the server's row, also when the request names only `enabled`. A field the request leaves out keeps its stored value. `PATCH /api/v1/sessions/{id}` and `PATCH /api/v1/skills/repos/{repo}` return `204`.
+- Note: `/ui/` is a reserved prefix, so an `oauth_redirect_uri` below `/ui/` fails boot. Before, only one segment below `/ui/` was refused.
 
 - [ ] **S7 — The docs that describe the current state say so**
 

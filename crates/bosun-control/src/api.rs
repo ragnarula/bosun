@@ -25,8 +25,8 @@ use axum::response::Response;
 use axum::response::sse::Event as SseEvent;
 use axum::response::sse::KeepAlive;
 use axum::response::sse::Sse;
-use axum::routing::delete;
 use axum::routing::get;
+use axum::routing::patch;
 use axum::routing::post;
 use bosun_agent::agent_loop::CRASH_FAILURE_TEXT;
 use bosun_agent::agent_loop::LoopEvent;
@@ -58,15 +58,14 @@ use bosun_common::session::SessionState;
 use bosun_common::session::SessionView;
 use bosun_common::skills::SkillRepo;
 use bosun_common::tunnel::Tunnel;
-use bosun_common::types::CloneRequest;
 use bosun_common::types::CommandResult;
-use bosun_common::types::DevRequest;
+use bosun_common::types::CreateSessionRequest;
 use bosun_common::types::DirListing;
 use bosun_common::types::NodeCommand;
 use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
-use bosun_common::types::StopRequest;
+use bosun_common::types::SessionSource;
 use bosun_store::store::EventScope;
 use bosun_store::store::ModelCall;
 use bosun_store::store::PersonaAvatar;
@@ -335,7 +334,7 @@ pub struct AppState {
     /// The shared MCP connections: the loops borrow them and the retry route
     /// asks them for an immediate attempt.
     pub mcp: Arc<McpManager>,
-    /// The project map the `/projects` routes serve.
+    /// The project map the `/api/v1/projects` routes serve.
     pub projects: Arc<ProjectHub>,
 }
 
@@ -572,46 +571,14 @@ pub async fn recover(state: &Arc<AppState>) {
     );
 }
 
-/// The paths the router serves at a fixed location. The OAuth callback must
-/// not be registered on one of them: a path and method the router already
-/// serves panics when the router is built, and any other collision leaves the
-/// callback unreachable.
-const RESERVED_PATHS: &[&str] = &[
-    "/",
-    "/ui",
-    "/ui/mermaid.min.js",
-    "/manifest.webmanifest",
-    "/sw.js",
-    "/push/key",
-    "/push/subscriptions",
-    "/viewport-report",
-    "/poll",
-    "/nodes",
-    "/personas",
-    "/sessions",
-    "/clone",
-    "/dev",
-    "/stop",
-    "/skills/repos",
-    "/mcp/servers",
-    "/projects",
-];
+/// The pane's paths, which sit outside the API prefixes. The OAuth callback
+/// must not be registered on one of them, or below a reserved prefix: a path
+/// and method the router already serves panics when the router is built, and
+/// any other collision leaves the callback unreachable.
+const RESERVED_PATHS: &[&str] = &["/", "/ui", "/manifest.webmanifest", "/sw.js"];
 
-/// The path prefixes the router serves dynamic routes below.
-const RESERVED_PATH_PREFIXES: &[&str] = &[
-    "/api/",
-    "/tunnel/node/",
-    "/sessions/",
-    "/nodes/",
-    "/skills/repos/",
-    "/mcp/servers/",
-    "/personas/",
-    "/projects/",
-];
-
-/// The parents the router serves any single segment below: `/ui/{asset}`
-/// matches `/ui/main.js` but not `/ui/oauth/callback`.
-const RESERVED_SEGMENT_PARENTS: &[&str] = &["/ui/", "/ui/fonts/", "/ui/icons/"];
+/// The path prefixes the router serves routes below.
+const RESERVED_PATH_PREFIXES: &[&str] = &["/api/", "/node/", "/ui/"];
 
 /// The `oauth_redirect_uri` names a path the control plane cannot serve as
 /// the OAuth callback.
@@ -647,10 +614,6 @@ pub fn oauth_callback_path(redirect_uri: &str) -> Result<String, OauthRedirectUr
         || RESERVED_PATH_PREFIXES
             .iter()
             .any(|prefix| path.starts_with(prefix))
-        || RESERVED_SEGMENT_PARENTS.iter().any(|parent| {
-            path.strip_prefix(parent)
-                .is_some_and(|segment| !segment.is_empty() && !segment.contains('/'))
-        })
     {
         return Err(OauthRedirectUriError(format!(
             "oauth_redirect_uri resolves to path {path}, which the control plane already serves"
@@ -660,15 +623,7 @@ pub fn oauth_callback_path(redirect_uri: &str) -> Result<String, OauthRedirectUr
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let mut app = Router::new()
-        .route("/", get(crate::ui::pane))
-        .route("/ui", get(crate::ui::pane))
-        .route("/ui/mermaid.min.js", get(crate::ui::mermaid_bundle))
-        .route("/ui/{asset}", get(crate::ui::asset))
-        .route("/ui/fonts/{name}", get(crate::ui::font))
-        .route("/ui/icons/{name}", get(crate::ui::icon))
-        .route("/manifest.webmanifest", get(crate::ui::manifest))
-        .route("/sw.js", get(crate::ui::service_worker))
+    let api = Router::new()
         .route("/push/key", get(push_key))
         .route(
             "/push/subscriptions",
@@ -679,8 +634,9 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(crate::ui::viewport_report)
                 .layer(DefaultBodyLimit::max(crate::ui::VIEWPORT_REPORT_MAX_BYTES)),
         )
-        .route("/poll", post(poll))
         .route("/nodes", get(nodes))
+        .route("/nodes/{name}/dirs", get(dirs))
+        .route("/nodes/{name}/update", post(node_update))
         .route("/personas", get(personas))
         .route(
             "/personas/{name}/avatar",
@@ -691,45 +647,53 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/personas/{name}/avatar/shuffle", post(shuffle_avatar))
         .route("/sessions", get(sessions).post(create_session))
-        .route("/sessions/{id}", get(session_detail))
+        .route(
+            "/sessions/{id}",
+            get(session_detail)
+                .patch(update_session)
+                .delete(stop_session),
+        )
         .route("/sessions/{id}/messages", post(add_message))
         .route("/sessions/{id}/reject", post(reject_ask))
         .route("/sessions/{id}/fork", post(fork))
         .route("/sessions/{id}/clear", post(clear))
         .route("/sessions/{id}/interrupt", post(interrupt))
-        .route("/sessions/{id}/permission", post(set_permission))
-        .route("/sessions/{id}/persona", post(switch_persona))
         .route("/sessions/{id}/model-calls", get(session_model_calls))
         .route("/sessions/{id}/events", get(events))
-        .route("/sessions/{id}/history", get(history))
-        .route("/api/v1/sessions", get(client_sessions))
-        .route("/api/v1/trees", get(trees))
-        .route("/api/v1/sessions/{id}/crew", get(crate::crew::crew))
-        .route(
-            "/api/v1/sessions/{id}/crew/stream",
-            get(crate::crew::crew_stream),
-        )
+        .route("/sessions/{id}/events/history", get(history))
+        .route("/sessions/{id}/crew", get(crate::crew::crew))
+        .route("/sessions/{id}/crew/stream", get(crate::crew::crew_stream))
+        .route("/trees", get(trees))
         .route("/projects", get(projects))
         .route("/projects/{id}", get(project))
         .route("/projects/{id}/events", get(project_events))
-        .route("/clone", post(clone))
-        .route("/dev", post(dev))
-        .route("/nodes/{name}/dirs", get(dirs))
-        .route("/nodes/{name}/update", post(node_update))
-        .route("/stop", post(stop))
-        .route("/tunnel/node/{node}", get(tunnel))
         .route("/skills/repos", get(skill_repos).post(add_skill_repo))
-        .route("/skills/repos/{repo}", delete(remove_skill_repo))
+        .route(
+            "/skills/repos/{repo}",
+            patch(update_skill_repo_fields).delete(remove_skill_repo),
+        )
         .route("/skills/repos/{repo}/update", post(update_skill_repo))
-        .route("/skills/repos/{repo}/enabled", post(set_skill_repo_enabled))
         .route("/mcp/servers", get(mcp_servers).post(add_mcp_server))
         .route(
             "/mcp/servers/{name}",
-            post(update_mcp_server).delete(remove_mcp_server),
+            patch(update_mcp_server).delete(remove_mcp_server),
         )
-        .route("/mcp/servers/{name}/enabled", post(set_mcp_server_enabled))
         .route("/mcp/servers/{name}/authorize", post(authorize_mcp_server))
         .route("/mcp/servers/{name}/retry", post(retry_mcp_server));
+    let node = Router::new()
+        .route("/poll", post(poll))
+        .route("/tunnel/{node}", get(tunnel));
+    let mut app = Router::new()
+        .route("/", get(crate::ui::pane))
+        .route("/ui", get(crate::ui::pane))
+        .route("/ui/mermaid.min.js", get(crate::ui::mermaid_bundle))
+        .route("/ui/{asset}", get(crate::ui::asset))
+        .route("/ui/fonts/{name}", get(crate::ui::font))
+        .route("/ui/icons/{name}", get(crate::ui::icon))
+        .route("/manifest.webmanifest", get(crate::ui::manifest))
+        .route("/sw.js", get(crate::ui::service_worker))
+        .nest("/api/v1", api)
+        .nest("/node/v1", node);
 
     // The callback registers before the version-header layer, so its responses
     // carry `X-Bosun-Version` like every other response.
@@ -965,13 +929,6 @@ async fn shuffle_avatar(
     Ok(Json(json!({ "avatar_seed": seed })))
 }
 
-/// Every session with its overview: what each is doing, what it has cost,
-/// whether it is asking, and how far its task list has got.
-#[instrument(skip(state))]
-async fn sessions(State(state): State<Arc<AppState>>) -> Result<Json<Vec<SessionView>>, ApiError> {
-    Ok(Json(session_views(&state).await?))
-}
-
 async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
     let sessions = state.store.list_sessions().await?;
     let mut views = Vec::with_capacity(sessions.len());
@@ -983,7 +940,7 @@ async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
 
 /// Every session with its overview and its status, ready to draw.
 #[instrument(skip(state))]
-async fn client_sessions(
+async fn sessions(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SessionWithStatus>>, ApiError> {
     let views = session_views(&state).await?;
@@ -1172,59 +1129,12 @@ async fn session_model_calls(
     }))
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateSessionRequest {
-    node: String,
-    dir: String,
-    repo_url: Option<String>,
-    git_ref: Option<String>,
-    persona: Option<String>,
-    prompt: Option<String>,
-    #[serde(default)]
-    mcp_servers: Vec<String>,
-}
-
+/// Creates a root session: the node clones the repository or opens the
+/// directory the source names, and the session's loop starts there.
 #[instrument(skip(state))]
 async fn create_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateSessionRequest>,
-) -> Result<Json<Session>, ApiError> {
-    let (persona, config, provider) = state.resolve_persona(&req.persona)?;
-    let mcp_servers = resolve_mcp_servers(&state, &req.mcp_servers).await?;
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let session = Session {
-        id: session_id.clone(),
-        node: req.node,
-        repo_url: req.repo_url,
-        git_ref: req.git_ref,
-        dir: req.dir,
-        model: config.model.clone(),
-        persona: Some(persona),
-        parent_id: None,
-        owner_id: session_id,
-        permission: config.permission,
-        allowed_tools: config.allowed_tools.clone(),
-        mcp_servers,
-        state: SessionState::Creating,
-        interrupt_cause: None,
-        created_at_secs: now_secs(),
-        prompt: req.prompt.clone(),
-        summary: None,
-    };
-    start_session(&state, &session, provider).await?;
-
-    let session = state
-        .store
-        .get_session(&session.id)
-        .await?
-        .expect("the session was just created");
-    Ok(Json(session))
-}
-
-#[instrument(skip(state))]
-async fn clone(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<CloneRequest>,
 ) -> Result<Json<Session>, ApiError> {
     if state.registry.node(&req.node, SystemTime::now()).is_none() {
         return Err(ApiError::NodeNotUp {
@@ -1239,12 +1149,20 @@ async fn clone(
     let mcp_servers = resolve_mcp_servers(&state, &req.mcp_servers).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    let command = NodeCommand::Clone {
-        id: state.commands.next_id(),
-        session_id: session_id.clone(),
-        repo_url: req.repo_url.clone(),
-        git_ref: req.git_ref.clone(),
-        permission: config.permission,
+    let command = match &req.source {
+        SessionSource::Clone { repo_url, git_ref } => NodeCommand::Clone {
+            id: state.commands.next_id(),
+            session_id: session_id.clone(),
+            repo_url: repo_url.clone(),
+            git_ref: git_ref.clone(),
+            permission: config.permission,
+        },
+        SessionSource::Dir { path } => NodeCommand::Dev {
+            id: state.commands.next_id(),
+            session_id: session_id.clone(),
+            dir: path.clone(),
+            permission: config.permission,
+        },
     };
     let node_session = enqueue_and_await(&state, &req.node, command)
         .await
@@ -1255,7 +1173,7 @@ async fn clone(
                 detail: message,
             }),
             _ => Err(ApiError::Internal(anyhow::anyhow!(
-                "node answered clone with a non-session result"
+                "node answered a session command with a non-session result"
             ))),
         })?;
 
@@ -1264,7 +1182,7 @@ async fn clone(
         .map(|dir| dir.display().to_string())
         .ok_or_else(|| {
             ApiError::Internal(anyhow::anyhow!(
-                "node did not report a directory for the cloned session"
+                "node did not report a directory for the new session"
             ))
         })?;
     let session = Session {
@@ -1293,7 +1211,7 @@ async fn clone(
         .get_session(&session.id)
         .await?
         .expect("the session was just created");
-    info!(session_id = %session.id, node = %req.node, "session cloned");
+    info!(session_id = %session.id, node = %req.node, dir = %session.dir, "session created");
     Ok(Json(session))
 }
 
@@ -1496,81 +1414,6 @@ async fn clear(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[instrument(skip(state))]
-async fn dev(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<DevRequest>,
-) -> Result<Json<Session>, ApiError> {
-    if state.registry.node(&req.node, SystemTime::now()).is_none() {
-        return Err(ApiError::NodeNotUp {
-            node: req.node.clone(),
-        });
-    }
-    // Resolve the persona before the node does any work, so an unconfigured
-    // persona rejects without leaving an executor or tunnel behind. The MCP
-    // selection resolves before the node sees a command too, so a bad server
-    // name also fails cleanly.
-    let (persona, config, provider) = state.resolve_persona(&req.persona)?;
-    let mcp_servers = resolve_mcp_servers(&state, &req.mcp_servers).await?;
-    let session_id = uuid::Uuid::new_v4().to_string();
-
-    let command = NodeCommand::Dev {
-        id: state.commands.next_id(),
-        session_id: session_id.clone(),
-        dir: req.dir.clone(),
-        permission: config.permission,
-    };
-    let node_session = enqueue_and_await(&state, &req.node, command)
-        .await
-        .and_then(|result| match result {
-            CommandResult::Session { session, .. } => Ok(session),
-            CommandResult::Error { message, .. } => Err(ApiError::NodeRejected {
-                node: req.node.clone(),
-                detail: message,
-            }),
-            _ => Err(ApiError::Internal(anyhow::anyhow!(
-                "node answered dev with a non-session result"
-            ))),
-        })?;
-
-    let dir = node_session
-        .dir
-        .map(|dir| dir.display().to_string())
-        .ok_or_else(|| {
-            ApiError::Internal(anyhow::anyhow!(
-                "node did not report a directory for the dev session"
-            ))
-        })?;
-    let session = Session {
-        id: session_id.clone(),
-        node: req.node.clone(),
-        repo_url: node_session.repo_url.clone(),
-        git_ref: node_session.git_ref.clone(),
-        dir,
-        model: config.model.clone(),
-        persona: Some(persona),
-        parent_id: None,
-        owner_id: session_id,
-        permission: config.permission,
-        allowed_tools: config.allowed_tools.clone(),
-        mcp_servers,
-        state: SessionState::Creating,
-        interrupt_cause: None,
-        created_at_secs: now_secs(),
-        prompt: req.prompt.clone(),
-        summary: None,
-    };
-    start_session(&state, &session, provider).await?;
-
-    let session = state
-        .store
-        .get_session(&session.id)
-        .await?
-        .expect("the session was just created");
-    info!(session_id = %session.id, node = %req.node, dir = %req.dir.display(), "dev session started");
-    Ok(Json(session))
-}
-
 #[derive(Debug, Deserialize)]
 struct DirsQuery {
     path: Option<PathBuf>,
@@ -1693,11 +1536,11 @@ async fn subtree_sessions(state: &AppState, top: &str) -> Result<Vec<Session>, A
 /// tears it down. Teardown runs leaves-first so the topmost row disappears
 /// last.
 #[instrument(skip(state))]
-async fn stop(
+async fn stop_session(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<StopRequest>,
+    AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let subtree = match subtree_sessions(&state, &req.session_id).await {
+    let subtree = match subtree_sessions(&state, &id).await {
         Ok(subtree) => subtree,
         Err(ApiError::SessionNotFound { .. }) => return Ok(StatusCode::NO_CONTENT),
         Err(error) => return Err(error),
@@ -1793,16 +1636,15 @@ async fn update_skill_repo(
     Ok(Json(skill_repo_row(&state, &repo).await?))
 }
 #[derive(Debug, Deserialize)]
-
-struct SetSkillRepoEnabledRequest {
+struct UpdateSkillRepoRequest {
     enabled: bool,
 }
-#[instrument(skip(state))]
 
-async fn set_skill_repo_enabled(
+#[instrument(skip(state))]
+async fn update_skill_repo_fields(
     State(state): State<Arc<AppState>>,
     AxumPath(repo): AxumPath<String>,
-    Json(req): Json<SetSkillRepoEnabledRequest>,
+    Json(req): Json<UpdateSkillRepoRequest>,
 ) -> Result<StatusCode, ApiError> {
     state
         .store
@@ -1911,79 +1753,84 @@ async fn add_mcp_server(
     state.mcp.connect(name).await;
     Ok(Json(mcp_server_row(&state, name).await?))
 }
+/// The fields `PATCH /api/v1/mcp/servers/{name}` changes. A field left out
+/// keeps its stored value.
 #[derive(Debug, Deserialize)]
-
 struct UpdateMcpServerRequest {
-    url: String,
-    auth: McpAuth,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    auth: Option<McpAuth>,
     #[serde(default)]
     bearer_token: Option<String>,
     #[serde(default)]
     oauth_client_id: Option<String>,
     #[serde(default)]
     oauth_client_secret: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
 }
-#[instrument(skip_all)]
 
+impl UpdateMcpServerRequest {
+    fn changes_connection(&self) -> bool {
+        self.url.is_some()
+            || self.auth.is_some()
+            || self.bearer_token.is_some()
+            || self.oauth_client_id.is_some()
+            || self.oauth_client_secret.is_some()
+    }
+}
+
+#[instrument(skip_all)]
 async fn update_mcp_server(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
     Json(req): Json<UpdateMcpServerRequest>,
 ) -> Result<Json<McpServer>, ApiError> {
-    mcp_server_row(&state, &name).await?;
-    validate_mcp_url(&req.url)?;
     // The public row never returns secret columns, so the pane cannot prefill
-    // them; a field left absent on edit means "keep the stored value", not
-    // "clear it".
+    // them; a field left absent means "keep the stored value", not "clear it".
     let existing = state
         .store
         .load_mcp_server(&name)
         .await?
         .ok_or_else(|| ApiError::McpServerNotFound { name: name.clone() })?;
-    let bearer_token = req.bearer_token.or(existing.bearer_token);
-    let oauth_client_id = req.oauth_client_id.or(existing.oauth_client_id);
-    let oauth_client_secret = req.oauth_client_secret.or(existing.oauth_client_secret);
-    state
-        .store
-        .update_mcp_server(
-            &name,
-            &req.url,
-            req.auth,
-            bearer_token.as_deref(),
-            oauth_client_id.as_deref(),
-            oauth_client_secret.as_deref(),
-        )
-        .await?;
-    // The URL or the credential changed, so the live connection no longer
-    // describes this server.
-    state.mcp.connect(&name).await;
-    Ok(Json(mcp_server_row(&state, &name).await?))
-}
-#[derive(Debug, Deserialize)]
-
-struct SetMcpServerEnabledRequest {
-    enabled: bool,
-}
-#[instrument(skip(state))]
-
-async fn set_mcp_server_enabled(
-    State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
-    Json(req): Json<SetMcpServerEnabledRequest>,
-) -> Result<StatusCode, ApiError> {
-    state
-        .store
-        .set_mcp_server_enabled(&name, req.enabled)
-        .await?;
-    if req.enabled {
+    if let Some(url) = &req.url {
+        validate_mcp_url(url)?;
+    }
+    let enabled = req.enabled.unwrap_or(existing.enabled);
+    if req.changes_connection() {
+        let url = req.url.unwrap_or(existing.url);
+        let auth = req.auth.unwrap_or(existing.auth);
+        let bearer_token = req.bearer_token.or(existing.bearer_token);
+        let oauth_client_id = req.oauth_client_id.or(existing.oauth_client_id);
+        let oauth_client_secret = req.oauth_client_secret.or(existing.oauth_client_secret);
+        state
+            .store
+            .update_mcp_server(
+                &name,
+                &url,
+                auth,
+                bearer_token.as_deref(),
+                oauth_client_id.as_deref(),
+                oauth_client_secret.as_deref(),
+            )
+            .await?;
+    }
+    if let Some(enabled) = req.enabled {
+        state.store.set_mcp_server_enabled(&name, enabled).await?;
+    }
+    if enabled {
+        // The URL or the credential may have changed, so the live connection
+        // no longer describes this server.
         state.mcp.connect(&name).await;
     } else {
         // A disabled server is served to no session, so its task ends and
         // its connection goes with it.
         state.mcp.stop(&name);
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(mcp_server_row(&state, &name).await?))
 }
+
 #[instrument(skip(state))]
 
 async fn remove_mcp_server(
@@ -2243,40 +2090,55 @@ async fn interrupt_tree(state: &AppState, owner: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The fields `PATCH /api/v1/sessions/{id}` changes.
 #[derive(Debug, Deserialize)]
-struct PermissionBody {
-    permission: Permission,
+struct UpdateSessionRequest {
+    #[serde(default)]
+    persona: Option<String>,
+    #[serde(default)]
+    permission: Option<Permission>,
 }
 
+/// Changes a root session's persona, then its permission, so a request that
+/// names both ends on the permission it names.
 #[instrument(skip(state))]
-async fn set_permission(
+async fn update_session(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<PermissionBody>,
+    Json(req): Json<UpdateSessionRequest>,
 ) -> Result<StatusCode, ApiError> {
     let Some(session) = state.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id: id.clone() });
     };
     ensure_root(&session)?;
-    state.store.set_permission(&id, req.permission).await?;
-    // The forward is best-effort: the store is authoritative and the loop
-    // gates the tool schema per turn, so a node restart reverting the
-    // executor to its persisted permission is not a safety hole.
-    if let Err(error) =
-        set_executor_permission(&state.tunnels, &session.node, &id, req.permission).await
-    {
-        warn!(
-            msg = "failed to forward the permission change to the executor",
-            session_id = %id,
-            error = %error.display_chain()
-        );
+    if let Some(persona) = req.persona {
+        switch_persona(&state, &session, persona).await?;
+    }
+    if let Some(permission) = req.permission {
+        set_permission(&state, &session, permission).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
-struct SwitchPersonaRequest {
-    persona: String,
+async fn set_permission(
+    state: &AppState,
+    session: &Session,
+    permission: Permission,
+) -> Result<(), ApiError> {
+    state.store.set_permission(&session.id, permission).await?;
+    // The forward is best-effort: the store is authoritative and the loop
+    // gates the tool schema per turn, so a node restart reverting the
+    // executor to its persisted permission is not a safety hole.
+    if let Err(error) =
+        set_executor_permission(&state.tunnels, &session.node, &session.id, permission).await
+    {
+        warn!(
+            msg = "failed to forward the permission change to the executor",
+            session_id = %session.id,
+            error = %error.display_chain()
+        );
+    }
+    Ok(())
 }
 
 /// Switches a session to another persona: the stored session's persona,
@@ -2287,22 +2149,17 @@ struct SwitchPersonaRequest {
 /// permission differs from the stored one, the executor's permission is
 /// toggled best-effort with a typed permission operation, exactly like
 /// `set_permission`.
-#[instrument(skip(state))]
 async fn switch_persona(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<SwitchPersonaRequest>,
-) -> Result<StatusCode, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
-        return Err(ApiError::SessionNotFound { id: id.clone() });
-    };
-    ensure_root(&session)?;
-    let (name, config, _provider) = state.resolve_persona(&Some(req.persona))?;
+    state: &AppState,
+    session: &Session,
+    persona: String,
+) -> Result<(), ApiError> {
+    let (name, config, _provider) = state.resolve_persona(&Some(persona))?;
     let permission_changed = session.permission != config.permission;
     state
         .store
         .switch_persona(
-            &id,
+            &session.id,
             &name,
             &config.model,
             config.permission,
@@ -2312,16 +2169,21 @@ async fn switch_persona(
     // The toggle is best-effort like `set_permission`: the store is
     // authoritative and the loop gates the tool schema per turn.
     if permission_changed
-        && let Err(error) =
-            set_executor_permission(&state.tunnels, &session.node, &id, config.permission).await
+        && let Err(error) = set_executor_permission(
+            &state.tunnels,
+            &session.node,
+            &session.id,
+            config.permission,
+        )
+        .await
     {
         warn!(
             msg = "failed to forward the permission change to the executor",
-            session_id = %id,
+            session_id = %session.id,
             error = %error.display_chain()
         );
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2330,7 +2192,7 @@ struct EventsQuery {
     /// Replay only the newest this-many messages, with the events between
     /// them, when the request carries no cursor. The stream then opens with a
     /// `history` frame saying where the replay starts, so the client can ask
-    /// `/sessions/{id}/history` for what came before it.
+    /// `/api/v1/sessions/{id}/events/history` for what came before it.
     tail: Option<usize>,
 }
 
@@ -2475,7 +2337,8 @@ async fn session_stream(
         Some(receiver) => live_output(receiver)
             .map(|text| {
                 Ok(SseEvent::default()
-                    .json_data(json!({ "delta": text }))
+                    .event("delta")
+                    .json_data(json!({ "text": text }))
                     .expect("serializing a json value cannot fail"))
             })
             .boxed(),
@@ -2491,7 +2354,8 @@ async fn session_stream(
 /// no SSE id, so a reconnect's `Last-Event-ID` never points at it.
 fn history_frame(before: Option<i64>, more: bool) -> SseEvent {
     SseEvent::default()
-        .json_data(json!({ "history": { "before": before, "more": more } }))
+        .event("history")
+        .json_data(json!({ "before": before, "more": more }))
         .expect("serializing a json value cannot fail")
 }
 
@@ -2501,6 +2365,7 @@ fn history_frame(before: Option<i64>, more: bool) -> SseEvent {
 fn durable_frame(event: ScopedEvent) -> Result<SseEvent, Infallible> {
     let ScopedEvent { seq, event, .. } = event;
     Ok(SseEvent::default()
+        .event("event")
         .id(seq.to_string())
         .json_data(json!({ "seq": seq, "event": event }))
         .expect("serializing a json value cannot fail"))
@@ -2813,9 +2678,10 @@ pub(crate) mod tests {
         addr
     }
 
-    /// One parsed SSE frame: the `id:` line (None for live delta frames) and
-    /// the JSON `data:` payload.
+    /// One parsed SSE frame: the `event:` name, the `id:` line (None for
+    /// frames that are not durable events) and the JSON `data:` payload.
     struct SseFrame {
+        event: Option<String>,
         id: Option<String>,
         data: Value,
     }
@@ -2866,16 +2732,24 @@ pub(crate) mod tests {
             while let Some(end) = buffer.find("\n\n") {
                 let frame = buffer[..end].to_string();
                 buffer = buffer[end + 2..].to_string();
-                let id = frame
-                    .lines()
-                    .find_map(|line| line.strip_prefix("id:").map(str::trim))
-                    .map(ToString::to_string);
+                let field = |name: &str| {
+                    frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name).map(str::trim))
+                        .map(ToString::to_string)
+                };
+                let event = field("event:");
+                let id = field("id:");
                 let data = frame
                     .lines()
                     .find_map(|line| line.strip_prefix("data:"))
                     .unwrap_or_default();
                 if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
-                    frames.push(SseFrame { id, data: value });
+                    frames.push(SseFrame {
+                        event,
+                        id,
+                        data: value,
+                    });
                 }
             }
         }
@@ -3151,7 +3025,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let sessions: Value = client
-            .get(format!("http://{addr}/sessions"))
+            .get(format!("http://{addr}/api/v1/sessions"))
             .send()
             .await
             .unwrap()
@@ -3173,7 +3047,7 @@ pub(crate) mod tests {
         assert_eq!(child["owner_id"], "root-1");
 
         let detail: Value = client
-            .get(format!("http://{addr}/sessions/child-1"))
+            .get(format!("http://{addr}/api/v1/sessions/child-1"))
             .send()
             .await
             .unwrap()
@@ -3198,7 +3072,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let response = client
-            .post(format!("http://{addr}/sessions/child-1/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/child-1/messages"))
             .json(&json!({ "content": "hello" }))
             .send()
             .await
@@ -3213,7 +3087,7 @@ pub(crate) mod tests {
 
         // The owner keeps accepting input.
         let response = client
-            .post(format!("http://{addr}/sessions/root-1/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/root-1/messages"))
             .json(&json!({ "content": "hello" }))
             .send()
             .await
@@ -3241,14 +3115,14 @@ pub(crate) mod tests {
         let refused: Vec<(&str, reqwest::Response)> = vec![
             ("interrupt", {
                 client
-                    .post(format!("http://{addr}/sessions/child-1/interrupt"))
+                    .post(format!("http://{addr}/api/v1/sessions/child-1/interrupt"))
                     .send()
                     .await
                     .unwrap()
             }),
             ("permission", {
                 client
-                    .post(format!("http://{addr}/sessions/child-1/permission"))
+                    .patch(format!("http://{addr}/api/v1/sessions/child-1"))
                     .json(&json!({ "permission": "read_only" }))
                     .send()
                     .await
@@ -3256,7 +3130,7 @@ pub(crate) mod tests {
             }),
             ("persona", {
                 client
-                    .post(format!("http://{addr}/sessions/child-1/persona"))
+                    .patch(format!("http://{addr}/api/v1/sessions/child-1"))
                     .json(&json!({ "persona": "coder" }))
                     .send()
                     .await
@@ -3287,8 +3161,7 @@ pub(crate) mod tests {
         // Stop cascades: stopping this child (which has no subtree of its
         // own) removes its row.
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": "child-1" }))
+            .delete(format!("http://{addr}/api/v1/sessions/child-1"))
             .send()
             .await
             .unwrap();
@@ -3300,13 +3173,13 @@ pub(crate) mod tests {
 
         // The owner keeps accepting the same actions.
         let response = client
-            .post(format!("http://{addr}/sessions/root-1/interrupt"))
+            .post(format!("http://{addr}/api/v1/sessions/root-1/interrupt"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let response = client
-            .post(format!("http://{addr}/sessions/root-1/permission"))
+            .patch(format!("http://{addr}/api/v1/sessions/root-1"))
             .json(&json!({ "permission": "read_only" }))
             .send()
             .await
@@ -3378,7 +3251,7 @@ pub(crate) mod tests {
         });
         let request = HttpRequest::builder()
             .method("GET")
-            .uri("/tunnel/node/n1")
+            .uri("/node/v1/tunnel/n1")
             .header(header::HOST, addr.to_string())
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, "bosun-tunnel")
@@ -3589,7 +3462,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let personas: Value = client
-            .get(format!("http://{addr}/personas"))
+            .get(format!("http://{addr}/api/v1/personas"))
             .send()
             .await
             .unwrap()
@@ -3621,7 +3494,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .get(format!("http://{addr}/personas"))
+            .get(format!("http://{addr}/api/v1/personas"))
             .send()
             .await
             .unwrap();
@@ -3654,7 +3527,7 @@ pub(crate) mod tests {
         );
 
         let response = client
-            .post(format!("http://{addr}/poll"))
+            .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-1",
                 "status": "up",
@@ -3694,7 +3567,7 @@ pub(crate) mod tests {
         );
 
         let response = client
-            .post(format!("http://{addr}/poll"))
+            .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-1",
                 "status": "up",
@@ -3707,7 +3580,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         let nodes: Value = client
-            .get(format!("http://{addr}/nodes"))
+            .get(format!("http://{addr}/api/v1/nodes"))
             .send()
             .await
             .unwrap()
@@ -3735,7 +3608,7 @@ pub(crate) mod tests {
             Some(reply),
         );
         client
-            .post(format!("http://{addr}/poll"))
+            .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-1",
                 "status": "up",
@@ -3757,7 +3630,7 @@ pub(crate) mod tests {
             Some(reply),
         );
         client
-            .post(format!("http://{addr}/poll"))
+            .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-2",
                 "status": "up",
@@ -3770,7 +3643,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let nodes: Value = client
-            .get(format!("http://{addr}/nodes"))
+            .get(format!("http://{addr}/api/v1/nodes"))
             .send()
             .await
             .unwrap()
@@ -3950,9 +3823,43 @@ pub(crate) mod tests {
         json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [tool_call] } }] })
     }
 
+    /// Records a root session the way creating one does once the node has
+    /// prepared its directory, and starts its loop. `request` names `node`,
+    /// `dir`, and optionally `persona`, `prompt` and `mcp_servers`, so a test
+    /// that needs no node work gets a running session.
+    pub(crate) async fn record_session(state: &AppState, request: Value) -> Value {
+        let text = |key: &str| request[key].as_str().map(str::to_string);
+        let (persona, config, provider) = state.resolve_persona(&text("persona")).unwrap();
+        let requested: Vec<String> =
+            serde_json::from_value(request["mcp_servers"].clone()).unwrap_or_default();
+        let mcp_servers = resolve_mcp_servers(state, &requested).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let session = Session {
+            id: id.clone(),
+            node: text("node").unwrap(),
+            repo_url: None,
+            git_ref: None,
+            dir: text("dir").unwrap(),
+            model: config.model.clone(),
+            persona: Some(persona),
+            parent_id: None,
+            owner_id: id.clone(),
+            permission: config.permission,
+            allowed_tools: config.allowed_tools.clone(),
+            mcp_servers,
+            state: SessionState::Creating,
+            interrupt_cause: None,
+            created_at_secs: now_secs(),
+            prompt: text("prompt"),
+            summary: None,
+        };
+        start_session(state, &session, provider).await.unwrap();
+        serde_json::to_value(state.store.get_session(&id).await.unwrap().unwrap()).unwrap()
+    }
+
     /// A fake node: it polls the control plane, records every command it is
-    /// asked to run, and answers a `Start` by reporting the session in the
-    /// directory it was given — or in a directory of its own making when the
+    /// asked to run, and answers a `Start` or a `Dev` by reporting the session
+    /// in the directory it was given — or in a directory of its own making when the
     /// caller named none, as a real node does under its work directory.
     fn fake_node(
         addr: SocketAddr,
@@ -3970,7 +3877,7 @@ pub(crate) mod tests {
                     "result": result,
                 });
                 let response: Value = match client
-                    .post(format!("http://{addr}/poll"))
+                    .post(format!("http://{addr}/node/v1/poll"))
                     .json(&poll)
                     .send()
                     .await
@@ -4020,6 +3927,23 @@ pub(crate) mod tests {
                                 repo_url: Some(repo_url.clone()),
                                 git_ref: git_ref.clone(),
                                 dir: Some(std::path::PathBuf::from("/work").join(session_id)),
+                                status: "running".into(),
+                            },
+                        });
+                    }
+                    NodeCommand::Dev {
+                        ref dir,
+                        ref session_id,
+                        ..
+                    } => {
+                        let id = command.id();
+                        result = Some(CommandResult::Session {
+                            id,
+                            session: SessionInfo {
+                                id: session_id.clone(),
+                                repo_url: None,
+                                git_ref: None,
+                                dir: Some(dir.clone()),
                                 status: "running".into(),
                             },
                         });
@@ -4111,29 +4035,26 @@ pub(crate) mod tests {
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
             projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
 
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let session = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/tmp/x",
                 "persona": "test",
                 "prompt": "hello"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let session: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let id = session["id"].as_str().unwrap().to_string();
         wait_for("the session to wait for input", || {
             let client = client.clone();
             let id = id.clone();
             async move {
                 let sessions: Value = client
-                    .get(format!("http://{addr}/sessions"))
+                    .get(format!("http://{addr}/api/v1/sessions"))
                     .send()
                     .await
                     .unwrap()
@@ -4149,7 +4070,7 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/{id}/events?after=0"))
+                .get(format!("http://{addr}/api/v1/sessions/{id}/events?after=0"))
                 .send()
                 .await
                 .unwrap(),
@@ -4183,7 +4104,7 @@ pub(crate) mod tests {
         );
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{id}/messages"))
             .json(&json!({ "content": "again" }))
             .send()
             .await
@@ -4208,7 +4129,7 @@ pub(crate) mod tests {
         .await;
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/interrupt"))
+            .post(format!("http://{addr}/api/v1/sessions/{id}/interrupt"))
             .send()
             .await
             .unwrap();
@@ -4221,7 +4142,7 @@ pub(crate) mod tests {
         assert_eq!(stored.state, SessionState::WaitingForInput);
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/permission"))
+            .patch(format!("http://{addr}/api/v1/sessions/{id}"))
             .json(&json!({ "permission": "read_only" }))
             .send()
             .await
@@ -4239,15 +4160,14 @@ pub(crate) mod tests {
         .await;
 
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": id.clone() }))
+            .delete(format!("http://{addr}/api/v1/sessions/{id}"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
         let sessions: Value = client
-            .get(format!("http://{addr}/sessions"))
+            .get(format!("http://{addr}/api/v1/sessions"))
             .send()
             .await
             .unwrap()
@@ -4257,8 +4177,7 @@ pub(crate) mod tests {
         assert_eq!(sessions.as_array().unwrap().len(), 0);
 
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": id }))
+            .delete(format!("http://{addr}/api/v1/sessions/{id}"))
             .send()
             .await
             .unwrap();
@@ -4298,23 +4217,18 @@ pub(crate) mod tests {
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
             projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
 
         // No persona named: the default persona resolves, and the request's
         // permission field no longer exists on the wire.
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let session = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/tmp/x",
                 "prompt": "hello"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let session: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         assert_eq!(session["model"], "test");
         assert_eq!(session["permission"], "read_only");
         assert_eq!(session["allowed_tools"], "file_read, grep");
@@ -4452,7 +4366,7 @@ pub(crate) mod tests {
                     "result": result,
                 });
                 let response: Value = match client
-                    .post(format!("http://{addr_for_node}/poll"))
+                    .post(format!("http://{addr_for_node}/node/v1/poll"))
                     .json(&poll)
                     .send()
                     .await
@@ -4503,20 +4417,16 @@ pub(crate) mod tests {
         })
         .await;
 
-        let client = reqwest::Client::new();
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let root = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/work/repo",
                 "persona": "coder",
                 "prompt": "review the change for me"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let root: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let root_id = root["id"].as_str().unwrap().to_string();
 
         // The root's first turn calls spawn; the tool result carries the
@@ -4754,20 +4664,16 @@ pub(crate) mod tests {
         })
         .await;
 
-        let client = reqwest::Client::new();
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let root = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/work/repo",
                 "persona": "coder",
                 "prompt": "fan this out to the other machine"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let root: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let root_id = root["id"].as_str().unwrap().to_string();
 
         wait_for("the child report to reach the parent's thread", {
@@ -4938,20 +4844,16 @@ pub(crate) mod tests {
         })
         .await;
 
-        let client = reqwest::Client::new();
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let root = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/work/repo",
                 "persona": "coder",
                 "prompt": "fan this out to the other machine"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let root: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let root_id = root["id"].as_str().unwrap().to_string();
 
         wait_for("the child report to reach the parent's thread", {
@@ -5114,7 +5016,7 @@ pub(crate) mod tests {
                     "result": result,
                 });
                 let response: Value = match client
-                    .post(format!("http://{addr_for_node}/poll"))
+                    .post(format!("http://{addr_for_node}/node/v1/poll"))
                     .json(&poll)
                     .send()
                     .await
@@ -5154,19 +5056,16 @@ pub(crate) mod tests {
         .await;
 
         let client = reqwest::Client::new();
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let root = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/work/repo",
                 "persona": "coder",
                 "prompt": "review the change for me"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let root: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let root_id = root["id"].as_str().unwrap().to_string();
 
         wait_for("the refused spawn to reach the parent as a tool error", || {
@@ -5206,7 +5105,7 @@ pub(crate) mod tests {
         );
 
         let sessions: Value = client
-            .get(format!("http://{addr}/sessions"))
+            .get(format!("http://{addr}/api/v1/sessions"))
             .send()
             .await
             .unwrap()
@@ -5350,7 +5249,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
             .json(&json!({ "content": "how is the child doing?" }))
             .send()
             .await
@@ -5425,23 +5324,30 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
         let url = |path: &str| format!("http://{addr}{path}");
 
-        let bodies: Vec<(String, Option<serde_json::Value>)> = vec![
+        let bodies: Vec<(reqwest::Method, &str, Option<serde_json::Value>)> = vec![
             (
-                "/sessions/grand-watch/messages".to_string(),
+                reqwest::Method::POST,
+                "/api/v1/sessions/grand-watch/messages",
                 Some(json!({ "content": "hi" })),
             ),
-            ("/sessions/grand-watch/interrupt".to_string(), None),
             (
-                "/sessions/grand-watch/permission".to_string(),
+                reqwest::Method::POST,
+                "/api/v1/sessions/grand-watch/interrupt",
+                None,
+            ),
+            (
+                reqwest::Method::PATCH,
+                "/api/v1/sessions/grand-watch",
                 Some(json!({ "permission": "read_only" })),
             ),
             (
-                "/sessions/grand-watch/persona".to_string(),
+                reqwest::Method::PATCH,
+                "/api/v1/sessions/grand-watch",
                 Some(json!({ "persona": "coder" })),
             ),
         ];
-        for (path, body) in bodies {
-            let mut request = client.post(url(&path));
+        for (method, path, body) in bodies {
+            let mut request = client.request(method, url(path));
             if let Some(body) = body {
                 request = request.json(&body);
             }
@@ -5460,8 +5366,7 @@ pub(crate) mod tests {
 
         // Stopping the grandchild removes it and leaves the ancestor rows.
         let response = client
-            .post(url("/stop"))
-            .json(&json!({ "session_id": "grand-watch" }))
+            .delete(url("/api/v1/sessions/grand-watch"))
             .send()
             .await
             .unwrap();
@@ -5528,7 +5433,7 @@ pub(crate) mod tests {
         // The user answers. The answer routes verbatim to the child and no
         // root model call is spent on it.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
             .json(&json!({ "content": answer }))
             .send()
             .await
@@ -5666,7 +5571,7 @@ pub(crate) mod tests {
 
         // The user rejects the question instead of answering.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/reject"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/reject"))
             .send()
             .await
             .unwrap();
@@ -5701,7 +5606,7 @@ pub(crate) mod tests {
         // The next user message is a new instruction; it is not routed to the
         // child as an answer to the rejected question.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
             .json(&json!({ "content": "review the README instead" }))
             .send()
             .await
@@ -5739,7 +5644,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/reject"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/reject"))
             .send()
             .await
             .unwrap();
@@ -5912,7 +5817,7 @@ pub(crate) mod tests {
         // The user answers; the answer routes verbatim to the leaf and no
         // model at any level is spent relaying it.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
             .json(&json!({ "content": answer }))
             .send()
             .await
@@ -6035,7 +5940,7 @@ pub(crate) mod tests {
         // The user redirects instead of answering: the message is an ordinary
         // root message, so the root wakes to decide the pending ask's fate.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
             .json(&json!({ "content": redirect, "redirect": true }))
             .send()
             .await
@@ -6134,21 +6039,16 @@ pub(crate) mod tests {
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
             projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
 
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let session = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/tmp/x",
                 "prompt": "hello"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let session: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         assert_eq!(session["persona"], "coder");
 
         wait_for(
@@ -6206,7 +6106,7 @@ pub(crate) mod tests {
         store.create_session(&session("s1")).await.unwrap();
 
         let response = client
-            .post(format!("http://{addr}/sessions/s1/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/s1"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -6220,7 +6120,7 @@ pub(crate) mod tests {
         assert_eq!(stored.allowed_tools, "file_read, grep");
 
         let session: Value = client
-            .get(format!("http://{addr}/sessions/s1"))
+            .get(format!("http://{addr}/api/v1/sessions/s1"))
             .send()
             .await
             .unwrap()
@@ -6232,7 +6132,7 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events?after=0"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?after=0"))
                 .send()
                 .await
                 .unwrap(),
@@ -6257,6 +6157,111 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_patch_naming_persona_and_permission_applies_the_persona_first() {
+        let dir = tempdir().unwrap();
+        let state = state_with_catalog(
+            &dir,
+            HashMap::from([(
+                "cheap".to_string(),
+                Arc::new(DummyProvider) as Arc<dyn Provider>,
+            )]),
+            HashMap::from([(
+                "reviewer".to_string(),
+                persona_config("cheap", Permission::ReadOnly, "file_read, grep", None),
+            )]),
+            Some("reviewer"),
+        );
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        store.create_session(&session("s1")).await.unwrap();
+
+        let response = reqwest::Client::new()
+            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+            .json(&json!({ "persona": "reviewer", "permission": "read_write" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let stored = store.get_session("s1").await.unwrap().unwrap();
+        assert_eq!(stored.persona.as_deref(), Some("reviewer"));
+        assert_eq!(stored.model, "cheap");
+        assert_eq!(
+            stored.permission,
+            Permission::ReadWrite,
+            "the permission named beside the persona wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_patch_or_delete_of_an_unknown_session_is_not_found_or_done() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let client = reqwest::Client::new();
+
+        let patch = client
+            .patch(format!("http://{addr}/api/v1/sessions/ghost"))
+            .json(&json!({ "permission": "read_only" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch.status(), StatusCode::NOT_FOUND);
+        let delete = client
+            .delete(format!("http://{addr}/api/v1/sessions/ghost"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delete.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn the_routes_before_the_prefixes_are_gone() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        state.store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state).await;
+        let client = reqwest::Client::new();
+        let get = reqwest::Method::GET;
+        let post = reqwest::Method::POST;
+        for (method, path) in [
+            (get.clone(), "/sessions"),
+            (post.clone(), "/sessions"),
+            (get.clone(), "/sessions/s1"),
+            (get.clone(), "/sessions/s1/events"),
+            (get.clone(), "/sessions/s1/history?before=10"),
+            (get.clone(), "/api/v1/sessions/s1/history?before=10"),
+            (post.clone(), "/sessions/s1/messages"),
+            (post.clone(), "/sessions/s1/permission"),
+            (post.clone(), "/sessions/s1/persona"),
+            (post.clone(), "/api/v1/sessions/s1/permission"),
+            (post.clone(), "/api/v1/sessions/s1/persona"),
+            (post.clone(), "/clone"),
+            (post.clone(), "/dev"),
+            (post.clone(), "/stop"),
+            (get.clone(), "/nodes"),
+            (get.clone(), "/personas"),
+            (get.clone(), "/projects"),
+            (get.clone(), "/skills/repos"),
+            (post.clone(), "/skills/repos/owner%2Facme/enabled"),
+            (get.clone(), "/mcp/servers"),
+            (post.clone(), "/mcp/servers/srv/enabled"),
+            (post.clone(), "/api/v1/mcp/servers/srv/enabled"),
+            (get.clone(), "/push/key"),
+            (post.clone(), "/viewport-report"),
+            (post.clone(), "/poll"),
+            (get.clone(), "/tunnel/node/n1"),
+        ] {
+            let response = client
+                .request(method.clone(), format!("http://{addr}{path}"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_persona_switch_to_an_unknown_persona_is_refused_and_changes_nothing() {
         let dir = tempdir().unwrap();
         let state = state_with_catalog(
@@ -6277,7 +6282,7 @@ pub(crate) mod tests {
         store.create_session(&session("s1")).await.unwrap();
 
         let response = client
-            .post(format!("http://{addr}/sessions/s1/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/s1"))
             .json(&json!({ "persona": "ghost" }))
             .send()
             .await
@@ -6297,7 +6302,7 @@ pub(crate) mod tests {
 
         // A missing session 404s even when the persona exists.
         let response = client
-            .post(format!("http://{addr}/sessions/ghost/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/ghost"))
             .json(&json!({ "persona": "coder" }))
             .send()
             .await
@@ -6344,21 +6349,18 @@ pub(crate) mod tests {
         ]);
         let state = state_with_catalog(&dir, providers, personas, Some("coder"));
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
 
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let session = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/tmp/x",
                 "prompt": "hello"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let session: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let id = session["id"].as_str().unwrap().to_string();
 
         wait_for("the first model call to run under the coder persona", {
@@ -6385,7 +6387,7 @@ pub(crate) mod tests {
         }
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/{id}"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -6396,7 +6398,7 @@ pub(crate) mod tests {
         assert_eq!(stored.permission, Permission::ReadOnly);
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{id}/messages"))
             .json(&json!({ "content": "continue" }))
             .send()
             .await
@@ -6460,21 +6462,18 @@ pub(crate) mod tests {
         ]);
         let state = state_with_catalog(&dir, providers, personas, Some("coder"));
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
 
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let session = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/tmp/x",
                 "prompt": "hello"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let session: Value = response.json().await.unwrap();
+            }),
+        )
+        .await;
         let id = session["id"].as_str().unwrap().to_string();
 
         // The slow provider holds its first delta, so the request is still in
@@ -6486,7 +6485,7 @@ pub(crate) mod tests {
         .await;
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/{id}"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -6516,7 +6515,7 @@ pub(crate) mod tests {
         );
 
         let response = client
-            .post(format!("http://{addr}/sessions/{id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{id}/messages"))
             .json(&json!({ "content": "continue" }))
             .send()
             .await
@@ -6615,7 +6614,7 @@ pub(crate) mod tests {
 
         // coder (read_write) -> reviewer (read_only): the executor toggles.
         let response = client
-            .post(format!("http://{addr}/sessions/s1/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/s1"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -6629,7 +6628,7 @@ pub(crate) mod tests {
 
         // reviewer (read_only) -> architect (read_write): the executor toggles.
         let response = client
-            .post(format!("http://{addr}/sessions/s1/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/s1"))
             .json(&json!({ "persona": "architect" }))
             .send()
             .await
@@ -6653,7 +6652,7 @@ pub(crate) mod tests {
         // architect (read_write) -> coder (read_write): the permission does
         // not differ, so the executor is not touched again.
         let response = client
-            .post(format!("http://{addr}/sessions/s1/persona"))
+            .patch(format!("http://{addr}/api/v1/sessions/s1"))
             .json(&json!({ "persona": "coder" }))
             .send()
             .await
@@ -6702,7 +6701,7 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events"))
                 .send()
                 .await
                 .unwrap(),
@@ -6714,6 +6713,12 @@ pub(crate) mod tests {
             .map(|frame| frame.data["seq"].as_i64().unwrap())
             .collect();
         assert_eq!(seqs, [1, 2]);
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.event.as_deref() == Some("event")),
+            "durable frames are named event"
+        );
         assert_eq!(frames[0].id.as_deref(), Some("1"), "the sse id is the seq");
         assert_eq!(frames[1].id.as_deref(), Some("2"), "the sse id is the seq");
         assert_eq!(frames[0].data["event"]["kind"], "message");
@@ -6722,7 +6727,7 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events?after=1"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?after=1"))
                 .send()
                 .await
                 .unwrap(),
@@ -6736,7 +6741,7 @@ pub(crate) mod tests {
         // polling for new durable events, so no frame arrives.
         let frames = read_sse_frames_for(
             client
-                .get(format!("http://{addr}/sessions/s1/events?after=2"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?after=2"))
                 .send()
                 .await
                 .unwrap(),
@@ -6753,7 +6758,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let personas = |addr| async move {
-            reqwest::get(format!("http://{addr}/personas"))
+            reqwest::get(format!("http://{addr}/api/v1/personas"))
                 .await
                 .unwrap()
                 .json::<serde_json::Value>()
@@ -6769,7 +6774,9 @@ pub(crate) mod tests {
         assert_eq!(listed[0]["picture_at_secs"], serde_json::Value::Null);
 
         let shuffled: serde_json::Value = client
-            .post(format!("http://{addr}/personas/builder/avatar/shuffle"))
+            .post(format!(
+                "http://{addr}/api/v1/personas/builder/avatar/shuffle"
+            ))
             .send()
             .await
             .unwrap()
@@ -6789,14 +6796,14 @@ pub(crate) mod tests {
             )
             .unwrap();
         let response = client
-            .put(format!("http://{addr}/personas/builder/avatar"))
+            .put(format!("http://{addr}/api/v1/personas/builder/avatar"))
             .body(jpeg)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
         assert!(personas(addr).await[0]["picture_at_secs"].is_i64());
-        let served = reqwest::get(format!("http://{addr}/personas/builder/avatar"))
+        let served = reqwest::get(format!("http://{addr}/api/v1/personas/builder/avatar"))
             .await
             .unwrap();
         assert_eq!(served.headers()["content-type"], "image/png");
@@ -6804,7 +6811,7 @@ pub(crate) mod tests {
         assert_eq!((picture.width(), picture.height()), (256, 256));
 
         let svg = client
-            .put(format!("http://{addr}/personas/builder/avatar"))
+            .put(format!("http://{addr}/api/v1/personas/builder/avatar"))
             .body(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#)
             .send()
             .await
@@ -6812,11 +6819,11 @@ pub(crate) mod tests {
         assert_eq!(svg.status(), reqwest::StatusCode::BAD_REQUEST);
 
         client
-            .delete(format!("http://{addr}/personas/builder/avatar"))
+            .delete(format!("http://{addr}/api/v1/personas/builder/avatar"))
             .send()
             .await
             .unwrap();
-        let gone = reqwest::get(format!("http://{addr}/personas/builder/avatar"))
+        let gone = reqwest::get(format!("http://{addr}/api/v1/personas/builder/avatar"))
             .await
             .unwrap();
         assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
@@ -6827,7 +6834,9 @@ pub(crate) mod tests {
         );
 
         let unknown = client
-            .post(format!("http://{addr}/personas/nobody/avatar/shuffle"))
+            .post(format!(
+                "http://{addr}/api/v1/personas/nobody/avatar/shuffle"
+            ))
             .send()
             .await
             .unwrap();
@@ -6862,7 +6871,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let list: serde_json::Value = reqwest::get(format!("http://{addr}/sessions"))
+        let list: serde_json::Value = reqwest::get(format!("http://{addr}/api/v1/sessions"))
             .await
             .unwrap()
             .json()
@@ -6879,7 +6888,7 @@ pub(crate) mod tests {
             json!({ "total": 1, "done": 1, "in_progress": 0 })
         );
 
-        let detail: serde_json::Value = reqwest::get(format!("http://{addr}/sessions/s1"))
+        let detail: serde_json::Value = reqwest::get(format!("http://{addr}/api/v1/sessions/s1"))
             .await
             .unwrap()
             .json()
@@ -6950,14 +6959,6 @@ pub(crate) mod tests {
         assert_eq!(status("leaf").0, "asks you");
         let view = list.iter().find(|view| view["id"] == "root").unwrap();
         assert_eq!(view["asking"], true, "the overview stays at the top level");
-
-        let old: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/sessions"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(old.iter().all(|view| view.get("status").is_none()));
     }
 
     #[tokio::test]
@@ -7060,7 +7061,7 @@ pub(crate) mod tests {
         let mut received = Some(received_tx);
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events"))
                 .send()
                 .await
                 .unwrap(),
@@ -7133,22 +7134,19 @@ pub(crate) mod tests {
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
             projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
 
-        let response = client
-            .post(format!("http://{addr}/sessions"))
-            .json(&json!({
+        let id = record_session(
+            &state,
+            json!({
                 "node": "n1",
                 "dir": "/tmp/x",
                 "persona": "test",
                 "prompt": "hello"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let id = response.json::<Value>().await.unwrap()["id"]
+            }),
+        )
+        .await["id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -7167,7 +7165,7 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/{id}/events?after=0"))
+                .get(format!("http://{addr}/api/v1/sessions/{id}/events?after=0"))
                 .send()
                 .await
                 .unwrap(),
@@ -7192,6 +7190,12 @@ pub(crate) mod tests {
             Some(seq.to_string().as_str()),
             "the sse id matches the seq"
         );
+        let delta = frames
+            .iter()
+            .find(|frame| frame.event.as_deref() == Some("delta"))
+            .expect("the turn's live output arrives as a delta frame");
+        assert_eq!(delta.data, json!({ "text": "hi" }));
+        assert_eq!(delta.id, None, "a delta is not a cursor");
     }
 
     #[tokio::test]
@@ -7222,7 +7226,7 @@ pub(crate) mod tests {
         // the stream must resume past the replayed seq.
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events"))
                 .header("last-event-id", "1")
                 .send()
                 .await
@@ -7261,15 +7265,15 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events?tail=2"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=2"))
                 .send()
                 .await
                 .unwrap(),
             |frames| frames.len() >= 5,
         )
         .await;
-        assert_eq!(frames[0].data["history"]["before"], 3);
-        assert_eq!(frames[0].data["history"]["more"], true);
+        assert_eq!(frames[0].event.as_deref(), Some("history"));
+        assert_eq!(frames[0].data, json!({ "before": 3, "more": true }));
         assert_eq!(frames[0].id, None, "the history frame is not a cursor");
         let seqs: Vec<i64> = frames[1..]
             .iter()
@@ -7288,7 +7292,7 @@ pub(crate) mod tests {
         three_turns(&store).await;
 
         let response = client
-            .get(format!("http://{addr}/sessions/s1/events?tail=1"))
+            .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=1"))
             .send()
             .await
             .unwrap();
@@ -7329,14 +7333,14 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events?tail=0"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=0"))
                 .send()
                 .await
                 .unwrap(),
             |frames| frames.len() >= 3,
         )
         .await;
-        assert_eq!(frames[0].data["history"]["before"], 5);
+        assert_eq!(frames[0].data["before"], 5);
         let seqs: Vec<i64> = frames[1..]
             .iter()
             .map(|frame| frame.data["seq"].as_i64().unwrap())
@@ -7355,15 +7359,15 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events?tail=5"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=5"))
                 .send()
                 .await
                 .unwrap(),
             |frames| !frames.is_empty(),
         )
         .await;
-        assert_eq!(frames[0].data["history"]["before"], Value::Null);
-        assert_eq!(frames[0].data["history"]["more"], false);
+        assert_eq!(frames[0].event.as_deref(), Some("history"));
+        assert_eq!(frames[0].data, json!({ "before": null, "more": false }));
     }
 
     #[tokio::test]
@@ -7390,7 +7394,7 @@ pub(crate) mod tests {
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/sessions/s1/history?before={}&messages=100000",
+                "http://{addr}/api/v1/sessions/s1/events/history?before={}&messages=100000",
                 newest + 1
             ))
             .send()
@@ -7404,7 +7408,7 @@ pub(crate) mod tests {
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/sessions/s1/history?before=3&messages=0"
+                "http://{addr}/api/v1/sessions/s1/events/history?before=3&messages=0"
             ))
             .send()
             .await
@@ -7429,7 +7433,7 @@ pub(crate) mod tests {
         // last seq it saw: the stream resumes there and sends no history frame.
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/sessions/s1/events?tail=1"))
+                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=1"))
                 .header("last-event-id", "4")
                 .send()
                 .await
@@ -7455,7 +7459,7 @@ pub(crate) mod tests {
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/sessions/s1/history?before=5&messages=1"
+                "http://{addr}/api/v1/sessions/s1/events/history?before=5&messages=1"
             ))
             .send()
             .await
@@ -7474,7 +7478,9 @@ pub(crate) mod tests {
         assert_eq!(page["more"], true);
 
         let page: Value = client
-            .get(format!("http://{addr}/sessions/s1/history?before=3"))
+            .get(format!(
+                "http://{addr}/api/v1/sessions/s1/events/history?before=3"
+            ))
             .send()
             .await
             .unwrap()
@@ -7485,7 +7491,9 @@ pub(crate) mod tests {
         assert_eq!(page["more"], false);
 
         let response = client
-            .get(format!("http://{addr}/sessions/ghost/history?before=3"))
+            .get(format!(
+                "http://{addr}/api/v1/sessions/ghost/events/history?before=3"
+            ))
             .send()
             .await
             .unwrap();
@@ -7493,7 +7501,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn clone_with_an_unconfigured_persona_rejects_before_the_node_sees_a_command() {
+    async fn a_clone_with_an_unconfigured_persona_rejects_before_the_node_sees_a_command() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
         state
@@ -7503,10 +7511,10 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/clone"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "n1",
-                "repo_url": "https://example.com/repo",
+                "source": { "clone": { "repo_url": "https://example.com/repo" } },
                 "persona": "ghost"
             }))
             .send()
@@ -7523,7 +7531,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dev_with_an_unconfigured_persona_rejects_before_the_node_sees_a_command() {
+    async fn a_dir_session_with_an_unconfigured_persona_rejects_before_the_node_sees_a_command() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
         state
@@ -7533,10 +7541,10 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/dev"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "n1",
-                "dir": "/tmp/x",
+                "source": { "dir": { "path": "/tmp/x" } },
                 "persona": "ghost"
             }))
             .send()
@@ -7553,7 +7561,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn clone_without_any_persona_rejects_before_the_node_sees_a_command() {
+    async fn a_clone_without_any_persona_rejects_before_the_node_sees_a_command() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
         state
@@ -7563,10 +7571,10 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/clone"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "n1",
-                "repo_url": "https://example.com/repo"
+                "source": { "clone": { "repo_url": "https://example.com/repo" } }
             }))
             .send()
             .await
@@ -7596,7 +7604,7 @@ pub(crate) mod tests {
         });
         let request = HttpRequest::builder()
             .method("GET")
-            .uri("/tunnel/node/ghost")
+            .uri("/node/v1/tunnel/ghost")
             .header(header::HOST, addr.to_string())
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, "bosun-tunnel")
@@ -7617,14 +7625,14 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .get(format!("http://{addr}/sessions/missing"))
+            .get(format!("http://{addr}/api/v1/sessions/missing"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let response = client
-            .post(format!("http://{addr}/sessions/missing/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/missing/messages"))
             .json(&json!({ "content": "hi" }))
             .send()
             .await
@@ -7682,7 +7690,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let response = client
-            .get(format!("http://{addr}/sessions/s1/model-calls"))
+            .get(format!("http://{addr}/api/v1/sessions/s1/model-calls"))
             .send()
             .await
             .unwrap();
@@ -7711,7 +7719,7 @@ pub(crate) mod tests {
         assert_eq!(summary["compaction_calls"], 1);
 
         let response = client
-            .get(format!("http://{addr}/sessions/missing/model-calls"))
+            .get(format!("http://{addr}/api/v1/sessions/missing/model-calls"))
             .send()
             .await
             .unwrap();
@@ -7729,15 +7737,14 @@ pub(crate) mod tests {
         store.create_session(&session("s1")).await.unwrap();
 
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": "s1" }))
+            .delete(format!("http://{addr}/api/v1/sessions/s1"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
         let sessions: Value = client
-            .get(format!("http://{addr}/sessions"))
+            .get(format!("http://{addr}/api/v1/sessions"))
             .send()
             .await
             .unwrap()
@@ -7747,8 +7754,7 @@ pub(crate) mod tests {
         assert_eq!(sessions.as_array().unwrap().len(), 0);
 
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": "s1" }))
+            .delete(format!("http://{addr}/api/v1/sessions/s1"))
             .send()
             .await
             .unwrap();
@@ -7766,8 +7772,7 @@ pub(crate) mod tests {
         store.create_session(&session("s1")).await.unwrap();
 
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": "s1" }))
+            .delete(format!("http://{addr}/api/v1/sessions/s1"))
             .send()
             .await
             .unwrap();
@@ -7790,7 +7795,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -7820,7 +7825,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -7854,7 +7859,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
             .json(&json!({}))
             .send()
             .await
@@ -7883,7 +7888,7 @@ pub(crate) mod tests {
             .registry
             .upsert("n1", "", UpdateStatus::default(), SystemTime::now());
         let response = client
-            .post(format!("http://{addr}/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -7903,7 +7908,7 @@ pub(crate) mod tests {
             SystemTime::now(),
         );
         let response = client
-            .post(format!("http://{addr}/nodes/n2/update"))
+            .post(format!("http://{addr}/api/v1/nodes/n2/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -7923,7 +7928,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/nodes/ghost/update"))
+            .post(format!("http://{addr}/api/v1/nodes/ghost/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -8085,7 +8090,7 @@ pub(crate) mod tests {
 
         // First press: the root's own session stops, the child keeps running.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/interrupt"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/interrupt"))
             .send()
             .await
             .unwrap();
@@ -8117,7 +8122,7 @@ pub(crate) mod tests {
         // Second press: the root has nothing in flight, so every other
         // session in the tree stops.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/interrupt"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/interrupt"))
             .send()
             .await
             .unwrap();
@@ -8157,7 +8162,7 @@ pub(crate) mod tests {
         // interrupted child with message_child, which resumes it from its
         // archived thread.
         let response = client
-            .post(format!("http://{addr}/sessions/{root_id}/messages"))
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
             .json(&json!({ "content": "make sure the review still lands" }))
             .send()
             .await
@@ -8516,7 +8521,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
         let fork = |id: &str| {
             client
-                .post(format!("http://{addr}/sessions/{id}/fork"))
+                .post(format!("http://{addr}/api/v1/sessions/{id}/fork"))
                 .send()
         };
 
@@ -8575,7 +8580,7 @@ pub(crate) mod tests {
                     "result": result,
                 });
                 let response: Value = match client
-                    .post(format!("http://{addr}/poll"))
+                    .post(format!("http://{addr}/node/v1/poll"))
                     .json(&poll)
                     .send()
                     .await
@@ -8650,7 +8655,7 @@ pub(crate) mod tests {
         state.store.create_session(&original).await.unwrap();
 
         let response = reqwest::Client::new()
-            .post(format!("http://{addr}/sessions/original-1/fork"))
+            .post(format!("http://{addr}/api/v1/sessions/original-1/fork"))
             .send()
             .await
             .unwrap();
@@ -8754,7 +8759,7 @@ pub(crate) mod tests {
 
         let addr = serve(state.clone()).await;
         let response = reqwest::Client::new()
-            .post(format!("http://{addr}/sessions/original-1/fork"))
+            .post(format!("http://{addr}/api/v1/sessions/original-1/fork"))
             .send()
             .await
             .unwrap();
@@ -8823,7 +8828,7 @@ pub(crate) mod tests {
 
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions/original-1/fork"))
+            .post(format!("http://{addr}/api/v1/sessions/original-1/fork"))
             .send()
             .await
             .unwrap();
@@ -8902,7 +8907,10 @@ pub(crate) mod tests {
         // The fork's first turn carries the copied thread: the user takes it
         // somewhere, and its model reads what the original's had read.
         let response = client
-            .post(format!("http://{addr}/sessions/{}/messages", fork.id))
+            .post(format!(
+                "http://{addr}/api/v1/sessions/{}/messages",
+                fork.id
+            ))
             .json(&json!({ "content": "take it further" }))
             .send()
             .await
@@ -8958,7 +8966,7 @@ pub(crate) mod tests {
 
         let addr = serve(state.clone()).await;
         let response = reqwest::Client::new()
-            .post(format!("http://{addr}/sessions/root-1/clear"))
+            .post(format!("http://{addr}/api/v1/sessions/root-1/clear"))
             .send()
             .await
             .unwrap();
@@ -9034,7 +9042,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
         let clear = |id: &str| {
             client
-                .post(format!("http://{addr}/sessions/{id}/clear"))
+                .post(format!("http://{addr}/api/v1/sessions/{id}/clear"))
                 .send()
         };
 
@@ -9088,7 +9096,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
         for id in ["stopped-1", "interrupted-1"] {
             let response = client
-                .post(format!("http://{addr}/sessions/{id}/clear"))
+                .post(format!("http://{addr}/api/v1/sessions/{id}/clear"))
                 .send()
                 .await
                 .unwrap();
@@ -9589,8 +9597,7 @@ pub(crate) mod tests {
         // wait for its next poll), its loop is dropped, and its rows are
         // removed.
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": "root-s8s" }))
+            .delete(format!("http://{addr}/api/v1/sessions/root-s8s"))
             .send()
             .await
             .unwrap();
@@ -9627,8 +9634,7 @@ pub(crate) mod tests {
 
         // Stopping a child cascades only its subtree.
         let response = client
-            .post(format!("http://{addr}/stop"))
-            .json(&json!({ "session_id": "child2-s8s" }))
+            .delete(format!("http://{addr}/api/v1/sessions/child2-s8s"))
             .send()
             .await
             .unwrap();
@@ -9887,7 +9893,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap();
@@ -9927,7 +9933,7 @@ pub(crate) mod tests {
         let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/skills/repos"))
+            .post(format!("http://{addr}/api/v1/skills/repos"))
             .json(&json!({ "repo": "owner/acme" }))
             .send()
             .await
@@ -9954,7 +9960,7 @@ pub(crate) mod tests {
             "{requested:?}"
         );
         let repos: Value = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -10005,7 +10011,7 @@ pub(crate) mod tests {
         let state = state_with_github(&dir, client_at(stub, None));
         let addr = serve(state).await;
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/skills/repos");
+        let url = format!("http://{addr}/api/v1/skills/repos");
         let response = client
             .post(&url)
             .json(&json!({ "repo": "owner/acme" }))
@@ -10039,7 +10045,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/skills/repos"))
+            .post(format!("http://{addr}/api/v1/skills/repos"))
             .json(&json!({ "repo": "a/b/c" }))
             .send()
             .await
@@ -10053,7 +10059,7 @@ pub(crate) mod tests {
         );
         // The row is stored with the failure, so the pane can show it.
         let repos: Value = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -10083,7 +10089,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/skills/repos"))
+            .post(format!("http://{addr}/api/v1/skills/repos"))
             .json(&json!({ "repo": "owner/ghost" }))
             .send()
             .await
@@ -10097,7 +10103,7 @@ pub(crate) mod tests {
             "the add resolves the default branch and stops at the 404"
         );
         let repos: Value = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -10145,7 +10151,7 @@ pub(crate) mod tests {
         let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/skills/repos"))
+            .post(format!("http://{addr}/api/v1/skills/repos"))
             .json(&json!({ "repo": "owner/acme", "ref": "main" }))
             .send()
             .await
@@ -10180,7 +10186,9 @@ pub(crate) mod tests {
             ok("---\ndescription: Does beta\n---\n\nbeta instructions.\n"),
         );
         let response = client
-            .post(format!("http://{addr}/skills/repos/owner%2Facme/update"))
+            .post(format!(
+                "http://{addr}/api/v1/skills/repos/owner%2Facme/update"
+            ))
             .send()
             .await
             .unwrap();
@@ -10239,7 +10247,9 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/skills/repos/owner%2Facme/update"))
+            .post(format!(
+                "http://{addr}/api/v1/skills/repos/owner%2Facme/update"
+            ))
             .send()
             .await
             .unwrap();
@@ -10269,13 +10279,13 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .delete(format!("http://{addr}/skills/repos/owner%2Facme"))
+            .delete(format!("http://{addr}/api/v1/skills/repos/owner%2Facme"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let repos: Value = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -10289,7 +10299,7 @@ pub(crate) mod tests {
         );
         // Removing again is a 404: the row and its packages are gone.
         let response = client
-            .delete(format!("http://{addr}/skills/repos/owner%2Facme"))
+            .delete(format!("http://{addr}/api/v1/skills/repos/owner%2Facme"))
             .send()
             .await
             .unwrap();
@@ -10307,16 +10317,16 @@ pub(crate) mod tests {
             .unwrap();
         let addr = serve(state).await;
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/skills/repos/owner%2Facme/enabled");
+        let url = format!("http://{addr}/api/v1/skills/repos/owner%2Facme");
         let response = client
-            .post(&url)
+            .patch(&url)
             .json(&json!({ "enabled": false }))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let repos: Value = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -10325,14 +10335,14 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(repos[0]["enabled"], false);
         let response = client
-            .post(&url)
+            .patch(&url)
             .json(&json!({ "enabled": true }))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let repos: Value = client
-            .get(format!("http://{addr}/skills/repos"))
+            .get(format!("http://{addr}/api/v1/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -10342,7 +10352,7 @@ pub(crate) mod tests {
         assert_eq!(repos[0]["enabled"], true);
         // An unknown repo toggles to a 404.
         let response = client
-            .post(format!("http://{addr}/skills/repos/owner%2Facme2/enabled"))
+            .patch(format!("http://{addr}/api/v1/skills/repos/owner%2Facme2"))
             .json(&json!({ "enabled": false }))
             .send()
             .await
@@ -10356,7 +10366,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap();
@@ -10372,7 +10382,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -10396,7 +10406,7 @@ pub(crate) mod tests {
         assert!(created.get("oauth_refresh_token").is_none());
 
         let listed: Value = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -10415,7 +10425,7 @@ pub(crate) mod tests {
         let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -10438,7 +10448,7 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/mcp/servers");
+        let url = format!("http://{addr}/api/v1/mcp/servers");
         let body = json!({
             "name": "srv",
             "url": "https://srv.example",
@@ -10458,7 +10468,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "not a url",
@@ -10470,7 +10480,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         // A non-http scheme parses but is still refused, also before writing.
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "ftp",
                 "url": "ftp://srv.example",
@@ -10481,7 +10491,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let listed: Value = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -10497,7 +10507,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -10508,7 +10518,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = client
-            .post(format!("http://{addr}/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .json(&json!({
                 "url": "not a url",
                 "auth": "none",
@@ -10518,7 +10528,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let listed: Value = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -10534,7 +10544,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let update = client
-            .post(format!("http://{addr}/mcp/servers/ghost"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/ghost"))
             .json(&json!({
                 "url": "https://ghost.example",
                 "auth": "none",
@@ -10546,7 +10556,7 @@ pub(crate) mod tests {
         // An unknown name is 404 even when the body would otherwise be a 400:
         // the name check runs before the URL validation.
         let update = client
-            .post(format!("http://{addr}/mcp/servers/ghost"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/ghost"))
             .json(&json!({
                 "url": "not a url",
                 "auth": "none",
@@ -10556,13 +10566,13 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(update.status(), StatusCode::NOT_FOUND);
         let remove = client
-            .delete(format!("http://{addr}/mcp/servers/ghost"))
+            .delete(format!("http://{addr}/api/v1/mcp/servers/ghost"))
             .send()
             .await
             .unwrap();
         assert_eq!(remove.status(), StatusCode::NOT_FOUND);
         let toggle = client
-            .post(format!("http://{addr}/mcp/servers/ghost/enabled"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/ghost"))
             .json(&json!({ "enabled": false }))
             .send()
             .await
@@ -10576,7 +10586,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let created: Value = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -10589,16 +10599,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(created["enabled"], true);
-        let url = format!("http://{addr}/mcp/servers/srv/enabled");
+        let url = format!("http://{addr}/api/v1/mcp/servers/srv");
         let response = client
-            .post(&url)
+            .patch(&url)
             .json(&json!({ "enabled": false }))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.status(), StatusCode::OK);
         let listed: Value = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -10606,15 +10616,19 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(listed[0]["enabled"], false);
+        assert_eq!(
+            listed[0]["url"], "https://srv.example",
+            "a patch that names only enabled keeps the url"
+        );
         let response = client
-            .post(&url)
+            .patch(&url)
             .json(&json!({ "enabled": true }))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.status(), StatusCode::OK);
         let listed: Value = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -10631,7 +10645,7 @@ pub(crate) mod tests {
         let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -10643,7 +10657,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let updated = client
-            .post(format!("http://{addr}/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .json(&json!({
                 "url": "https://srv.example/v2",
                 "auth": "bearer",
@@ -10664,7 +10678,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -10676,7 +10690,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let updated: Value = client
-            .post(format!("http://{addr}/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .json(&json!({
                 "url": "https://srv.example/v2",
                 "auth": "oauth",
@@ -10704,7 +10718,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let response = client
-            .post(format!("http://{addr}/mcp/servers/ghost/retry"))
+            .post(format!("http://{addr}/api/v1/mcp/servers/ghost/retry"))
             .send()
             .await
             .unwrap();
@@ -10743,7 +10757,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let retry = client
-            .post(format!("http://{addr}/mcp/servers/srv/retry"))
+            .post(format!("http://{addr}/api/v1/mcp/servers/srv/retry"))
             .send()
             .await
             .unwrap();
@@ -10773,7 +10787,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "http://127.0.0.1:1/mcp",
@@ -10784,15 +10798,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let disabled = client
-            .post(format!("http://{addr}/mcp/servers/srv/enabled"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .json(&json!({ "enabled": false }))
             .send()
             .await
             .unwrap();
-        assert_eq!(disabled.status(), StatusCode::NO_CONTENT);
+        assert_eq!(disabled.status(), StatusCode::OK);
 
         let retry = client
-            .post(format!("http://{addr}/mcp/servers/srv/retry"))
+            .post(format!("http://{addr}/api/v1/mcp/servers/srv/retry"))
             .send()
             .await
             .unwrap();
@@ -10840,7 +10854,7 @@ pub(crate) mod tests {
     /// Creates one server through the route and waits until it is connected.
     async fn create_connected_mcp_server(addr: SocketAddr, state: &Arc<AppState>, url: &str) {
         let created = reqwest::Client::new()
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({ "name": "srv", "url": url, "auth": "none" }))
             .send()
             .await
@@ -10916,7 +10930,7 @@ pub(crate) mod tests {
         let expected = json!(state.mcp.reauthorize_url("srv").await.unwrap());
         let client = reqwest::Client::new();
         let listed: Value = client
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -10927,7 +10941,7 @@ pub(crate) mod tests {
         // An update answers with the same row shape, so the edit path in the
         // pane sees the step-up too.
         let updated: Value = client
-            .post(format!("http://{addr}/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .json(&json!({ "url": url, "auth": "oauth" }))
             .send()
             .await
@@ -11041,7 +11055,7 @@ pub(crate) mod tests {
 
         // The URL goes and the reason goes with it, in the response itself.
         let listed: Value = reqwest::Client::new()
-            .get(format!("http://{addr}/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -11060,15 +11074,15 @@ pub(crate) mod tests {
         let url = mcp_stub("served").await;
         create_connected_mcp_server(addr, &state, &url).await;
         let client = reqwest::Client::new();
-        let enabled_url = format!("http://{addr}/mcp/servers/srv/enabled");
+        let enabled_url = format!("http://{addr}/api/v1/mcp/servers/srv");
 
         let disabled = client
-            .post(&enabled_url)
+            .patch(&enabled_url)
             .json(&json!({ "enabled": false }))
             .send()
             .await
             .unwrap();
-        assert_eq!(disabled.status(), StatusCode::NO_CONTENT);
+        assert_eq!(disabled.status(), StatusCode::OK);
 
         // The route stops the server before it answers, so it is unavailable
         // to every session from here.
@@ -11077,12 +11091,12 @@ pub(crate) mod tests {
         assert_eq!(availability.unavailable, vec!["srv".to_string()]);
 
         let enabled = client
-            .post(&enabled_url)
+            .patch(&enabled_url)
             .json(&json!({ "enabled": true }))
             .send()
             .await
             .unwrap();
-        assert_eq!(enabled.status(), StatusCode::NO_CONTENT);
+        assert_eq!(enabled.status(), StatusCode::OK);
 
         wait_for("the re-enabled server to connect", || {
             let state = state.clone();
@@ -11101,7 +11115,7 @@ pub(crate) mod tests {
         create_connected_mcp_server(addr, &state, &url).await;
 
         let deleted = reqwest::Client::new()
-            .delete(format!("http://{addr}/mcp/servers/srv"))
+            .delete(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .send()
             .await
             .unwrap();
@@ -11126,7 +11140,7 @@ pub(crate) mod tests {
         // not rebuilt still reports the old one.
         let moved_url = mcp_stub("after").await;
         let updated = reqwest::Client::new()
-            .post(format!("http://{addr}/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
             .json(&json!({ "url": moved_url, "auth": "none" }))
             .send()
             .await
@@ -11146,7 +11160,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -11157,7 +11171,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let authorize = client
-            .post(format!("http://{addr}/mcp/servers/srv/authorize"))
+            .post(format!("http://{addr}/api/v1/mcp/servers/srv/authorize"))
             .send()
             .await
             .unwrap();
@@ -11170,7 +11184,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers/ghost/authorize"))
+            .post(format!("http://{addr}/api/v1/mcp/servers/ghost/authorize"))
             .send()
             .await
             .unwrap();
@@ -11204,7 +11218,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/mcp/servers/srv/authorize"))
+            .post(format!("http://{addr}/api/v1/mcp/servers/srv/authorize"))
             .send()
             .await
             .unwrap();
@@ -11239,36 +11253,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_callback_below_ui_is_served_beside_the_panes_assets() {
-        let dir = tempdir().unwrap();
-        let state =
-            test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090/ui/oauth/callback"));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-
-        let callback = client
-            .get(format!("http://{addr}/ui/oauth/callback"))
-            .send()
-            .await
-            .unwrap();
-        assert_ne!(
-            callback.status(),
-            StatusCode::NOT_FOUND,
-            "the callback is registered"
-        );
-        let module = client
-            .get(format!("http://{addr}/ui/main.js"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            module.status(),
-            StatusCode::OK,
-            "the pane's modules still serve"
-        );
-    }
-
-    #[tokio::test]
     async fn a_colliding_oauth_redirect_uri_leaves_the_router_working() {
         // A bare origin resolves to "/", which the router already serves, so
         // the callback is not registered there and the router still builds.
@@ -11281,7 +11265,7 @@ pub(crate) mod tests {
         assert_eq!(root.status(), StatusCode::OK);
         // The colliding callback was not registered.
         let callback = client
-            .get(format!("http://{addr}/mcp/oauth/callback"))
+            .get(format!("http://{addr}/api/v1/mcp/oauth/callback"))
             .send()
             .await
             .unwrap();
@@ -11315,7 +11299,7 @@ pub(crate) mod tests {
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/viewport-report"))
+            .post(format!("http://{addr}/api/v1/viewport-report"))
             .json(&viewport_report(vec![viewport_sample()]))
             .send()
             .await
@@ -11328,7 +11312,7 @@ pub(crate) mod tests {
             bare[field] = Value::Null;
         }
         let response = client
-            .post(format!("http://{addr}/viewport-report"))
+            .post(format!("http://{addr}/api/v1/viewport-report"))
             .json(&viewport_report(vec![bare]))
             .send()
             .await
@@ -11337,7 +11321,7 @@ pub(crate) mod tests {
 
         // A full batch, as the pane sends at most, fits the limit.
         let response = client
-            .post(format!("http://{addr}/viewport-report"))
+            .post(format!("http://{addr}/api/v1/viewport-report"))
             .json(&viewport_report(vec![viewport_sample(); 16]))
             .send()
             .await
@@ -11353,7 +11337,7 @@ pub(crate) mod tests {
         sample["event"] = Value::String("x".repeat(crate::ui::VIEWPORT_REPORT_MAX_BYTES));
         let report = viewport_report(vec![sample]);
         let response = reqwest::Client::new()
-            .post(format!("http://{addr}/viewport-report"))
+            .post(format!("http://{addr}/api/v1/viewport-report"))
             .json(&report)
             .send()
             .await
@@ -11366,7 +11350,7 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let addr = serve(test_state(&dir)).await;
         let response = reqwest::Client::new()
-            .post(format!("http://{addr}/viewport-report"))
+            .post(format!("http://{addr}/api/v1/viewport-report"))
             .json(&json!({ "page": "k3j9x2a1", "samples": [{ "event": "resize" }] }))
             .send()
             .await
@@ -11377,19 +11361,21 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_oauth_redirect_uri_on_the_viewport_report_is_not_registered() {
         let dir = tempdir().unwrap();
-        let state =
-            test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090/viewport-report"));
+        let state = test_state_with_redirect_uri(
+            &dir,
+            Some("http://127.0.0.1:8090/api/v1/viewport-report"),
+        );
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         // The callback answers GET; the report route answers POST only.
         let callback = client
-            .get(format!("http://{addr}/viewport-report"))
+            .get(format!("http://{addr}/api/v1/viewport-report"))
             .send()
             .await
             .unwrap();
         assert_eq!(callback.status(), StatusCode::METHOD_NOT_ALLOWED);
         let report = client
-            .post(format!("http://{addr}/viewport-report"))
+            .post(format!("http://{addr}/api/v1/viewport-report"))
             .json(&viewport_report(vec![viewport_sample()]))
             .send()
             .await
@@ -11405,12 +11391,18 @@ pub(crate) mod tests {
             "http://127.0.0.1:8090/ui",
             "http://127.0.0.1:8090/ui/mermaid.min.js",
             "http://127.0.0.1:8090/ui/main.js",
-            "http://127.0.0.1:8090/ui/callback",
-            "http://127.0.0.1:8090/sessions",
-            "http://127.0.0.1:8090/sessions/abc",
-            "http://127.0.0.1:8090/mcp/servers",
-            "http://127.0.0.1:8090/viewport-report",
+            "http://127.0.0.1:8090/ui/fonts/geist.woff2",
+            "http://127.0.0.1:8090/ui/oauth/callback",
+            "http://127.0.0.1:8090/manifest.webmanifest",
+            "http://127.0.0.1:8090/sw.js",
+            "http://127.0.0.1:8090/api/v1/sessions",
             "http://127.0.0.1:8090/api/v1/sessions/abc/crew",
+            "http://127.0.0.1:8090/api/v1/mcp/servers",
+            "http://127.0.0.1:8090/api/v1/viewport-report",
+            "http://127.0.0.1:8090/api/v1/push/subscriptions",
+            "http://127.0.0.1:8090/api/v2/anything",
+            "http://127.0.0.1:8090/node/v1/poll",
+            "http://127.0.0.1:8090/node/v1/tunnel/n1",
             // A path the router cannot register at all: a missing scheme
             // leaves a path with no leading slash.
             "localhost:8090/mcp/oauth/callback",
@@ -11425,11 +11417,6 @@ pub(crate) mod tests {
         assert_eq!(
             oauth_callback_path("http://127.0.0.1:8090/mcp/oauth/callback").unwrap(),
             "/mcp/oauth/callback"
-        );
-        // `/ui/{asset}` serves one segment below `/ui/`, so a deeper path is free.
-        assert_eq!(
-            oauth_callback_path("http://127.0.0.1:8090/ui/oauth/callback").unwrap(),
-            "/ui/oauth/callback"
         );
         // The URL parser percent-encodes braces, so a brace path is a plain
         // literal path, not axum parameter syntax.
@@ -11476,7 +11463,7 @@ pub(crate) mod tests {
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/skills/repos"))
+            .post(format!("http://{addr}/api/v1/skills/repos"))
             .json(&json!({ "repo": "owner/acme", "ref": "main" }))
             .send()
             .await
@@ -11506,6 +11493,116 @@ pub(crate) mod tests {
         }
     }
 
+    /// Starts [`fake_node`] as `name` and waits until the control plane
+    /// takes it as up. Returns the commands the node receives.
+    async fn start_fake_node(
+        state: &Arc<AppState>,
+        addr: SocketAddr,
+        name: &'static str,
+    ) -> Arc<Mutex<Vec<NodeCommand>>> {
+        let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        fake_node(addr, name, seen.clone());
+        wait_for("the fake node to register", || {
+            let state = state.clone();
+            async move { state.registry.node(name, SystemTime::now()).is_some() }
+        })
+        .await;
+        seen
+    }
+
+    #[tokio::test]
+    async fn creating_a_session_on_a_directory_opens_it_on_the_node_and_starts_the_loop() {
+        let dir = tempdir().unwrap();
+        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let addr = serve(state.clone()).await;
+        let seen = start_fake_node(&state, addr, "node-1").await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .json(&json!({
+                "node": "node-1",
+                "source": { "dir": { "path": "/work/repo" } },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Session = response.json().await.unwrap();
+        assert_eq!(session.node, "node-1");
+        assert_eq!(session.dir, "/work/repo");
+        assert_eq!(session.persona.as_deref(), Some("coder"));
+        assert_eq!(session.parent_id, None);
+        assert_eq!(session.state, SessionState::WaitingForInput);
+        let commands = seen.lock().unwrap().clone();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [NodeCommand::Dev { dir, session_id, .. }]
+                    if dir == std::path::Path::new("/work/repo") && *session_id == session.id
+            ),
+            "{commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_a_session_from_a_clone_clones_on_the_node_and_runs_the_prompt() {
+        let dir = tempdir().unwrap();
+        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let addr = serve(state.clone()).await;
+        let seen = start_fake_node(&state, addr, "node-1").await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .json(&json!({
+                "node": "node-1",
+                "source": { "clone": { "repo_url": "https://example.com/repo", "ref": "main" } },
+                "prompt": "fix the bug",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Session = response.json().await.unwrap();
+        assert_eq!(
+            session.repo_url.as_deref(),
+            Some("https://example.com/repo")
+        );
+        assert_eq!(session.git_ref.as_deref(), Some("main"));
+        assert_eq!(session.dir, format!("/work/{}", session.id));
+        assert_eq!(session.prompt.as_deref(), Some("fix the bug"));
+        let commands = seen.lock().unwrap().clone();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [NodeCommand::Clone { repo_url, git_ref, .. }]
+                    if repo_url == "https://example.com/repo" && git_ref.as_deref() == Some("main")
+            ),
+            "{commands:?}"
+        );
+        let thread = state.store.messages(&session.id, true).await.unwrap();
+        assert_eq!(thread_texts(&thread)[0], "fix the bug");
+    }
+
+    #[tokio::test]
+    async fn creating_a_session_on_a_node_that_is_not_up_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let addr = serve(state.clone()).await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .json(&json!({
+                "node": "node-1",
+                "source": { "dir": { "path": "/work/repo" } },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!state.commands.pending("node-1"));
+        assert!(state.store.list_sessions().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn creating_a_session_with_an_enabled_mcp_server_stores_its_name() {
         let dir = tempdir().unwrap();
@@ -11531,12 +11628,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let addr = serve(state.clone()).await;
+        start_fake_node(&state, addr, "node-1").await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "node-1",
-                "dir": "/tmp/x",
+                "source": { "dir": { "path": "/tmp/x" } },
                 "persona": "coder",
                 "mcp_servers": ["srv"],
             }))
@@ -11555,12 +11653,13 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
         let addr = serve(state.clone()).await;
+        start_fake_node(&state, addr, "node-1").await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "node-1",
-                "dir": "/tmp/x",
+                "source": { "dir": { "path": "/tmp/x" } },
                 "persona": "coder",
             }))
             .send()
@@ -11577,13 +11676,19 @@ pub(crate) mod tests {
     async fn creating_a_session_with_an_unknown_mcp_server_is_bad_request() {
         let dir = tempdir().unwrap();
         let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        state.registry.upsert(
+            "node-1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "node-1",
-                "dir": "/tmp/x",
+                "source": { "dir": { "path": "/tmp/x" } },
                 "persona": "coder",
                 "mcp_servers": ["ghost"],
             }))
@@ -11617,13 +11722,19 @@ pub(crate) mod tests {
             })
             .await
             .unwrap();
+        state.registry.upsert(
+            "node-1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state).await;
         let client = reqwest::Client::new();
         let response = client
-            .post(format!("http://{addr}/sessions"))
+            .post(format!("http://{addr}/api/v1/sessions"))
             .json(&json!({
                 "node": "node-1",
-                "dir": "/tmp/x",
+                "source": { "dir": { "path": "/tmp/x" } },
                 "persona": "coder",
                 "mcp_servers": ["srv"],
             }))
@@ -11703,7 +11814,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
 
         let key: Value = client
-            .get(format!("http://{addr}/push/key"))
+            .get(format!("http://{addr}/api/v1/push/key"))
             .send()
             .await
             .unwrap()
@@ -11711,7 +11822,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let again: Value = client
-            .get(format!("http://{addr}/push/key"))
+            .get(format!("http://{addr}/api/v1/push/key"))
             .send()
             .await
             .unwrap()
@@ -11727,7 +11838,7 @@ pub(crate) mod tests {
             "keys": { "p256dh": b64(&[[4u8].as_slice(), &[9u8; 64]].concat()), "auth": b64(&[1u8; 16]) },
         });
         let added = client
-            .post(format!("http://{addr}/push/subscriptions"))
+            .post(format!("http://{addr}/api/v1/push/subscriptions"))
             .header("Origin", "https://pane.example")
             .json(&subscription)
             .send()
@@ -11741,7 +11852,7 @@ pub(crate) mod tests {
         let mut plain = subscription.clone();
         plain["endpoint"] = json!("http://push.example/send/abc");
         let refused = client
-            .post(format!("http://{addr}/push/subscriptions"))
+            .post(format!("http://{addr}/api/v1/push/subscriptions"))
             .json(&plain)
             .send()
             .await
@@ -11749,7 +11860,7 @@ pub(crate) mod tests {
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 
         let removed = client
-            .delete(format!("http://{addr}/push/subscriptions"))
+            .delete(format!("http://{addr}/api/v1/push/subscriptions"))
             .json(&json!({ "endpoint": "https://push.example/send/abc" }))
             .send()
             .await
@@ -11794,7 +11905,7 @@ pub(crate) mod tests {
         assert!(
             oauth_callback_path("https://cp.example/sw.js").is_err()
                 && oauth_callback_path("https://cp.example/ui/icons/x").is_err()
-                && oauth_callback_path("https://cp.example/push/subscriptions").is_err(),
+                && oauth_callback_path("https://cp.example/api/v1/push/subscriptions").is_err(),
             "the OAuth callback cannot take a path the pane is served at"
         );
     }
@@ -11815,7 +11926,7 @@ pub(crate) mod tests {
         let id = touched.into_iter().next().unwrap();
 
         let list: Value = client
-            .get(format!("http://{addr}/projects"))
+            .get(format!("http://{addr}/api/v1/projects"))
             .send()
             .await
             .unwrap()
@@ -11826,7 +11937,7 @@ pub(crate) mod tests {
         assert_eq!(list[0]["name"], "bosun");
         assert_eq!(list[0]["sessions"], json!(["s1"]));
         let view: Value = client
-            .get(format!("http://{addr}/projects/{id}"))
+            .get(format!("http://{addr}/api/v1/projects/{id}"))
             .send()
             .await
             .unwrap()
@@ -11835,14 +11946,14 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(view["lanes"][0]["branch"], "feature");
         let missing = client
-            .get(format!("http://{addr}/projects/nope"))
+            .get(format!("http://{addr}/api/v1/projects/nope"))
             .send()
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         let response = client
-            .get(format!("http://{addr}/projects/{id}/events"))
+            .get(format!("http://{addr}/api/v1/projects/{id}/events"))
             .send()
             .await
             .unwrap();
@@ -11871,7 +11982,7 @@ pub(crate) mod tests {
         assert_eq!(frames[1].data["feed"][0]["kind"], "edited");
         assert_eq!(frames[2].data, json!({ "id": id }), "the gone frame");
         let list: Value = client
-            .get(format!("http://{addr}/projects"))
+            .get(format!("http://{addr}/api/v1/projects"))
             .send()
             .await
             .unwrap()

@@ -46,7 +46,7 @@ pub async fn run_poll_loop(
 ) {
     let client = bosun_common::tls::reqwest_client_with_tls(tls_config.clone())
         .expect("failed to build the polling HTTP client");
-    let url = format!("{}/poll", cp_url.trim_end_matches('/'));
+    let url = format!("{}/node/v1/poll", cp_url.trim_end_matches('/'));
     // The release feed the node fetches update archives from: the config's
     // base URL when set, else the BOSUN_UPDATE_BASE_URL mirror, else GitHub.
     let update_base_url = bosun_common::update::resolve_update_base_url(update_base_url.as_deref());
@@ -298,7 +298,7 @@ mod tests {
         }
 
         let app = Router::new()
-            .route("/poll", post(serve_poll))
+            .route("/node/v1/poll", post(serve_poll))
             .with_state(ServerState {
                 polls: polls.clone(),
                 last_status: last_status.clone(),

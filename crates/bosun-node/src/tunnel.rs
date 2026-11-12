@@ -421,9 +421,12 @@ async fn connect_tunnel(
             .build(),
     };
 
-    let uri: Uri = format!("{}/tunnel/node/{node_name}", cp_url.trim_end_matches('/'))
-        .parse()
-        .context("cp_url is not a valid URL")?;
+    let uri: Uri = format!(
+        "{}/node/v1/tunnel/{node_name}",
+        cp_url.trim_end_matches('/')
+    )
+    .parse()
+    .context("cp_url is not a valid URL")?;
     let authority = uri
         .authority()
         .context("cp_url must include a host and port")?
@@ -443,7 +446,7 @@ async fn connect_tunnel(
 
     let request = hyper::Request::builder()
         .method("GET")
-        .uri(format!("/tunnel/node/{node_name}"))
+        .uri(format!("/node/v1/tunnel/{node_name}"))
         .header(header::HOST, authority.as_str())
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, "bosun-tunnel")
@@ -1143,7 +1146,7 @@ mod tests {
             first,
         };
         let app = Router::new()
-            .route("/tunnel/node/{node}", get(serve_tunnel))
+            .route("/node/v1/tunnel/{node}", get(serve_tunnel))
             .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

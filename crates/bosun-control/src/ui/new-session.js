@@ -220,7 +220,7 @@ async function refreshPersonas() {
   if (personasFetching) return;
   personasFetching = true;
   try {
-    const response = await fetch('/personas');
+    const response = await fetch('/api/v1/personas');
     if (!response.ok) throw new Error('HTTP ' + response.status);
     personas = await response.json();
     if (!personaInitialized) {
@@ -473,7 +473,7 @@ btnDirClose.addEventListener('click', () => {
 });
 
 async function loadDirs() {
-  let url = '/nodes/' + encodeURIComponent(dirNode) + '/dirs';
+  let url = '/api/v1/nodes/' + encodeURIComponent(dirNode) + '/dirs';
   if (dirPath) url += '?path=' + encodeURIComponent(dirPath);
   try {
     const response = await fetch(url);
@@ -549,7 +549,7 @@ newSessionForm.addEventListener('submit', async (event) => {
   }
   const body = {
     node: selectedNode,
-    dir: formDir.value.trim(),
+    source: { dir: { path: formDir.value.trim() } },
   };
   const persona = formPersona.value.trim();
   if (persona) body.persona = persona;
@@ -557,7 +557,7 @@ newSessionForm.addEventListener('submit', async (event) => {
   try {
     // A directory-based session on the node: the executor starts there and
     // the loop can run tools immediately.
-    const response = await post('/dev', body);
+    const response = await post('/api/v1/sessions', body);
     const session = await response.json();
     if (persona) {
       rememberLastPersona(persona);

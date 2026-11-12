@@ -1,9 +1,9 @@
-// Helpers every screen uses: the POST call, the status line, toasts, and
+// Helpers every screen uses: the JSON requests, the status line, toasts, and
 // time and id formatting.
 
 import { statusEl, toastEl } from './dom.js';
 
-export { ago, post, shortId, shortSha, showStatus, showToast, toastError, toastOk };
+export { ago, patch, post, send, shortId, shortSha, showStatus, showToast, toastError, toastOk };
 
 function showStatus(text) {
   statusEl.textContent = text;
@@ -49,14 +49,25 @@ function shortSha(sha) {
   return sha.length > 8 ? sha.slice(0, 8) : sha;
 }
 
-async function post(url, body) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+// Sends `body` as JSON, or no body when it is undefined, and throws on an
+// error status.
+async function send(method, url, body) {
+  const init = { method };
+  if (body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch(url, init);
   if (!response.ok) {
     throw new Error('HTTP ' + response.status + ': ' + (await response.text()));
   }
   return response;
+}
+
+function post(url, body) {
+  return send('POST', url, body);
+}
+
+function patch(url, body) {
+  return send('PATCH', url, body);
 }

@@ -142,7 +142,7 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
 
     wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/nodes")).send().await else {
+            let Ok(response) = client.get(format!("{cp_url}/api/v1/nodes")).send().await else {
                 return None;
             };
             let Ok(nodes) = response.json::<Vec<Value>>().await else {
@@ -181,7 +181,7 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
     // session ends up waiting for input without ever contacting the provider.
     let session = wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/sessions")).send().await else {
+            let Ok(response) = client.get(format!("{cp_url}/api/v1/sessions")).send().await else {
                 return None;
             };
             let Ok(sessions) = response.json::<Vec<Value>>().await else {
@@ -221,7 +221,7 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
     // The session disappears and its data directory is removed.
     wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/sessions")).send().await else {
+            let Ok(response) = client.get(format!("{cp_url}/api/v1/sessions")).send().await else {
                 return None;
             };
             let Ok(sessions) = response.json::<Vec<Value>>().await else {
@@ -309,7 +309,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
 
     wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/nodes")).send().await else {
+            let Ok(response) = client.get(format!("{cp_url}/api/v1/nodes")).send().await else {
                 return None;
             };
             let Ok(nodes) = response.json::<Vec<Value>>().await else {
@@ -327,7 +327,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
     // The node lists the existing repository as a browsable directory.
     let canonical_root = root.canonicalize().unwrap();
     let listing: Value = client
-        .get(format!("{cp_url}/nodes/e2e-node/dirs"))
+        .get(format!("{cp_url}/api/v1/nodes/e2e-node/dirs"))
         .send()
         .await
         .unwrap()
@@ -342,7 +342,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
 
     let child_listing: Value = client
         .get(format!(
-            "{cp_url}/nodes/e2e-node/dirs?path={}",
+            "{cp_url}/api/v1/nodes/e2e-node/dirs?path={}",
             root.display()
         ))
         .send()
@@ -359,9 +359,12 @@ async fn dev_session_in_existing_directory_end_to_end() {
     );
 
     // Spawn a dev session in the existing directory.
-    let request = serde_json::json!({ "node": "e2e-node", "dir": repo.display().to_string() });
+    let request = serde_json::json!({
+        "node": "e2e-node",
+        "source": { "dir": { "path": repo.display().to_string() } },
+    });
     let dev_response: Value = client
-        .post(format!("{cp_url}/dev"))
+        .post(format!("{cp_url}/api/v1/sessions"))
         .json(&request)
         .send()
         .await

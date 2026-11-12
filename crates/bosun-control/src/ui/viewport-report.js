@@ -74,7 +74,7 @@ function send() {
   const body = JSON.stringify({ page, dropped, failed, samples });
   dropped = 0;
   failed = 0;
-  fetch('/viewport-report', {
+  fetch('/api/v1/viewport-report', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body,

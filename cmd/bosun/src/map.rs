@@ -609,7 +609,7 @@ fn choices(projects: &[ProjectSummary]) -> String {
 pub async fn run(cp_url: &str, wanted: Option<&str>) -> anyhow::Result<()> {
     let client = crate::cp_client()?;
     let projects: Vec<ProjectSummary> = client
-        .get(format!("{cp_url}/projects"))
+        .get(format!("{cp_url}/api/v1/projects"))
         .send()
         .await
         .with_context(|| format!("failed to reach control plane at {cp_url}"))?
@@ -622,7 +622,7 @@ pub async fn run(cp_url: &str, wanted: Option<&str>) -> anyhow::Result<()> {
     let sessions = crate::fetch_sessions(cp_url).await?;
     if !io::stdout().is_terminal() {
         let project: ProjectView = client
-            .get(format!("{cp_url}/projects/{id}"))
+            .get(format!("{cp_url}/api/v1/projects/{id}"))
             .send()
             .await
             .context("failed to reach the control plane")?
@@ -715,7 +715,7 @@ async fn follow(
     loop {
         draw(terminal, state)?;
         let stream = client
-            .get(format!("{cp_url}/projects/{id}/events"))
+            .get(format!("{cp_url}/api/v1/projects/{id}/events"))
             .send()
             .await
             .ok()

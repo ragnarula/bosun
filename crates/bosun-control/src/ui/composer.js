@@ -138,7 +138,7 @@ async function answer(text) {
   showChatComposer();
   sending = true;
   try {
-    await post('/sessions/' + encodeURIComponent(opened.id) + '/messages', {
+    await post('/api/v1/sessions/' + encodeURIComponent(opened.id) + '/messages', {
       content: text,
       redirect: false,
     });
@@ -159,7 +159,7 @@ async function dismissAsk() {
   sending = true;
   try {
     const response = await fetch(
-      '/sessions/' + encodeURIComponent(opened.id) + '/reject',
+      '/api/v1/sessions/' + encodeURIComponent(opened.id) + '/reject',
       { method: 'POST' }
     );
     if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -210,7 +210,7 @@ async function send() {
   sending = true;
   btnSend.disabled = true;
   try {
-    await post('/sessions/' + encodeURIComponent(opened.id) + '/messages', {
+    await post('/api/v1/sessions/' + encodeURIComponent(opened.id) + '/messages', {
       content: input.value,
       redirect: false,
     });
