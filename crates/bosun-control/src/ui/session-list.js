@@ -9,7 +9,7 @@ import { home } from './screens.js';
 import { memberAvatar, personaLabel } from './signal.js';
 import { setBadge } from './device.js';
 
-export { memberOf, refreshTrees, treeMembers, treeOf };
+export { listedMember, refreshTrees, treeMembers, treeOf };
 
 // One card per tree, newest first, as `GET /api/v1/trees` serves them.
 let trees = [];
@@ -19,7 +19,7 @@ function treeOf(id) {
   return trees.find((card) => card.members.some((member) => member.id === id)) || null;
 }
 
-function memberOf(id) {
+function listedMember(id) {
   const card = treeOf(id);
   return card ? card.members.find((member) => member.id === id) : null;
 }
@@ -78,7 +78,7 @@ function sessionCard({ root, members, group, tasks, cost }) {
     const now = document.createElement('div');
     now.className = 'bs-session__now is-ask';
     const text = document.createElement('span');
-    text.textContent = '! ' + (personaLabel(root.persona) || 'The lead') + ' asks you';
+    text.textContent = '! ' + personaLabel(root.persona) + ' asks you';
     now.appendChild(text);
     card.appendChild(now);
   } else if (group === 'working') {
@@ -153,6 +153,8 @@ const offlineEl = $('offline');
 function keepList(text) {
   try {
     localStorage.setItem(KEPT_LIST, JSON.stringify({ at_ms: Date.now(), text }));
+    // The list an earlier build kept, in another shape.
+    localStorage.removeItem('bosun.sessions');
   } catch (error) {
     // A browser that keeps nothing shows no list until it can reach the
     // control plane.

@@ -360,6 +360,8 @@ pub struct Member {
     pub model: String,
     pub permission: Permission,
     pub summary: Option<String>,
+    /// The first line of the session's prompt, for a member with no summary.
+    pub brief: Option<String>,
     pub cost: f64,
     pub created_at_secs: i64,
     pub session_state: SessionState,
@@ -388,6 +390,17 @@ pub fn ask_origin<'a>(
     asker: &'a str,
 ) -> &'a str {
     origin.or(child_id).unwrap_or(asker)
+}
+
+/// The longest brief a member carries, in characters: one line of a row.
+pub const MEMBER_BRIEF_CHARS: usize = 60;
+
+fn brief(prompt: Option<&str>) -> Option<String> {
+    let first = prompt?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(clip(first, MEMBER_BRIEF_CHARS))
 }
 
 /// The persona a session with none named runs: the catalog's default, or
@@ -472,6 +485,7 @@ pub fn crew_members(
                 model: session.model.clone(),
                 permission: session.permission,
                 summary: session.summary.clone(),
+                brief: brief(session.prompt.as_deref()),
                 cost: view.overview.cost,
                 created_at_secs: session.created_at_secs,
                 session_state: session.state,
@@ -2338,6 +2352,19 @@ mod tests {
         let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["Lead", "Builder 1", "Builder 2"]);
         assert_eq!(members[0].status.caption, "waiting on 2");
+    }
+
+    #[test]
+    fn a_members_brief_is_the_first_line_of_its_prompt() {
+        let mut root = view("root", "root", None, "lead");
+        root.session.prompt = Some(format!("\n  \n  look around {}\nthen fix", "x".repeat(80)));
+        let mut child = view("child", "root", Some("root"), "builder");
+        child.session.prompt = Some("  \n".into());
+        let members = crew_members("root", &[root, child], None, &[]);
+        let brief = members[0].brief.as_deref().unwrap();
+        assert!(brief.starts_with("look around x"), "{brief}");
+        assert!(brief.chars().count() <= MEMBER_BRIEF_CHARS, "{brief}");
+        assert_eq!(members[1].brief, None, "a blank prompt gives no brief");
     }
 
     #[test]

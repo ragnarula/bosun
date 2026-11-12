@@ -66,9 +66,8 @@ CHAIN_ROW = 'the chain session'
 CHAIN_BUILDER = 'chain-builder'
 CHAIN_RESEARCHER = 'chain-researcher'
 FILES = 'files-session'
-# A child's name when it has no summary: its name in the crew, the second
-# lead of its tree.
-CHILD_NAME = 'Lead 2'
+# A child's name when it has no summary: the first line of its instructions.
+CHILD_NAME = 'look around'
 ASK_BEFORE = 100
 ASK_AFTER = 59
 LIST_ROWS = 40

@@ -9,7 +9,7 @@ import { showStatus, toastOk } from './common.js';
 import { openSession } from './history.js';
 import { nodes } from './machines.js';
 import { leaveScreen, showScreen } from './screens.js';
-import { memberOf, treeMembers, treeOf } from './session-list.js';
+import { listedMember, treeMembers, treeOf } from './session-list.js';
 import { opened } from './session-view.js';
 import { hullOf, icon, memberAvatar, personaLabel } from './signal.js';
 
@@ -131,7 +131,7 @@ function nowLine(lane) {
   if (asking) {
     line.classList.add('is-ask');
     line.appendChild(memberAvatar(asking, 'xs'));
-    line.appendChild(el('span', null, (personaLabel(asking.persona) || 'The lead') + ' asks you'));
+    line.appendChild(el('span', null, personaLabel(asking.persona) + ' asks you'));
     return line;
   }
   let busy = null;
@@ -613,7 +613,7 @@ const FEED_ICONS = {
 // change made outside Bosun. News from GitHub has nobody.
 function feedWho(entry) {
   if (entry.session) {
-    const member = memberOf(entry.session);
+    const member = listedMember(entry.session);
     if (member) return { name: member.name, face: memberAvatar(member, 'sm') };
     return { name: personaLabel(entry.persona) || 'A crew member', face: null };
   }

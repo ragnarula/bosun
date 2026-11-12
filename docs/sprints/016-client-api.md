@@ -148,7 +148,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 
 ### Sessions for Projects and `bosun list`
 
-- **`GET /api/v1/sessions`** returns today's `SessionView`s, each with `status` from `member_status`. The Projects tab and `bosun list` read it, and the project map draws `status` instead of computing a state.
+- **`GET /api/v1/sessions`** returns today's `SessionView`s, each with `status` from `member_status`. `bosun list` reads it. The pane reads no flat session list: Home, the Projects tab, the session screen and the Log find each member in the tree cards.
 
 ### Trees for Home
 
@@ -160,7 +160,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
   - `tasks`: the root's counts, `{total, done, in_progress}`.
   - `cost`: the sum over the members.
 - The question leaf for each member's status comes from the root's newest `Ask` block, which now names its origin, so the route needs no reducer. The route reads the sessions and overviews as `GET /sessions` does, and groups them by `owner_id`.
-- Home polls it as it polls `GET /sessions` today. Machines polls `GET /api/v1/nodes`. `push::question` becomes public, and push notifications use `member_status` for the root's question, so the question has one derivation.
+- Home polls it as it polls `GET /sessions` today. Machines polls `GET /api/v1/nodes`. `push::question` becomes public and reads the root's question with `bosun_common::crew::open_question`, as the cards and the crew do, so the question has one derivation.
 
 ### Routes follow resources
 
@@ -308,7 +308,7 @@ As a UI implementor, I want Home's cards from one request, so I do not group ses
 - Home draws the cards and polls the route as it polls `GET /sessions` today. `treeGroup` and the grouping code in `session-list.js` go. The service worker keeps the route's last reply in place of the session list.
 - `push::question` becomes public, and the push loop reads the root's question from the stored `Ask`.
 - Tests: two trees, one asking the reader and one working, give two cards in the right groups. A tree that is still being created is in Working. A tree's cost sums its members. `tasks` holds the root's counts.
-- Note: the pane reads no flat session list. The Projects tab, the session screen and the Log find a member and its tree in the cards. The Log names a child with no summary by its member name, such as "Lead 2", because a member carries no prompt.
+- Note: the pane reads no flat session list. The Projects tab, the session screen and the Log find a member and its tree in the cards. A member carries `brief`, the first line of its prompt cut to 60 characters, so the Log names a child with no summary as before.
 - Note: `push::question` reads the root's newest message event and `bosun_common::crew::open_question` gives its origin and text, as the cards and the crew read them. The push loop still takes `asking` and `tasks_complete` from the overviews, so notifications behave as before.
 - Note: `bosun list` still reads `GET /sessions`. S6 moves it.
 

@@ -1504,28 +1504,6 @@ impl Store {
         .await
     }
 
-    /// The session's most recent message, when it has one. The loop reads
-    /// this to validate that a child a root wants to bind actually has its
-    /// own unanswered question at the end of its thread.
-    pub async fn last_message(&self, session_id: &str) -> Result<Option<Message>, StoreError> {
-        self.with_session(session_id, move |conn, session_id| {
-            let row = conn.query_row(
-                "SELECT role, block FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
-                [session_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            );
-            match row {
-                Ok((role, block)) => Ok(Some(Message {
-                    role: serde_json::from_str(&role).context("failed to parse role")?,
-                    block: serde_json::from_str(&block).context("failed to parse block")?,
-                })),
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(error) => Err(error.into()),
-            }
-        })
-        .await
-    }
-
     /// The append time of the session's newest stamped event, in unix
     /// seconds: the store's record of when the session last did anything.
     /// None when the session has no stamped event. The stamp lives inside the
@@ -6165,42 +6143,6 @@ mod tests {
                 .await
                 .unwrap()
         );
-    }
-
-    #[tokio::test]
-    async fn last_message_returns_the_newest_message_or_none() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("a")).await.unwrap();
-
-        assert!(store.last_message("a").await.unwrap().is_none());
-        store
-            .append_message("a", Role::User, &Block::Text { text: "one".into() })
-            .await
-            .unwrap();
-        store
-            .append_message(
-                "a",
-                Role::Assistant,
-                &Block::Ask {
-                    message: "may I push?".into(),
-                    options: vec![],
-                    child_id: None,
-                    answer: None,
-                    origin: None,
-                },
-            )
-            .await
-            .unwrap();
-        let last = store.last_message("a").await.unwrap().unwrap();
-        assert_eq!(last.role, Role::Assistant);
-        assert!(
-            matches!(&last.block, Block::Ask { message, .. } if message == "may I push?"),
-            "the child's pending ask is its last message"
-        );
-
-        let error = store.last_message("ghost").await.unwrap_err();
-        assert!(matches!(error, StoreError::SessionNotFound { id } if id == "ghost"));
     }
 
     #[tokio::test]
