@@ -69,8 +69,13 @@ pub enum McpOAuthError {
     Internal(#[from] anyhow::Error),
 }
 
+/// A store failure as an internal error whose outermost context names the
+/// step that failed, not the store's own "internal error".
 fn store_error(error: StoreError) -> McpOAuthError {
-    McpOAuthError::Internal(error.into())
+    match error {
+        StoreError::Internal(error) => McpOAuthError::Internal(error),
+        error => McpOAuthError::Internal(error.into()),
+    }
 }
 
 /// The state recorded between authorize-start and the callback, keyed by the
@@ -886,7 +891,9 @@ fn resolve_credential(value: &str) -> Result<String, McpOAuthError> {
     match resolve_api_key(value) {
         Ok(resolved) => Ok(resolved),
         Err(ProviderError::MissingEnvVar { var }) => Err(McpOAuthError::MissingEnvVar { var }),
-        Err(error) => Err(McpOAuthError::Internal(error.into())),
+        Err(error) => Err(McpOAuthError::Internal(
+            anyhow::Error::from(error).context("failed to resolve an OAuth client credential"),
+        )),
     }
 }
 
@@ -1176,6 +1183,17 @@ mod tests {
             token_requests,
             token_authorizations,
         )
+    }
+
+    #[test]
+    fn a_store_failure_names_the_step_that_failed() {
+        let error = store_error(StoreError::Internal(anyhow::anyhow!(
+            "failed to load MCP server srv"
+        )));
+        let McpOAuthError::Internal(error) = error else {
+            panic!("a store failure is internal");
+        };
+        assert_eq!(error.to_string(), "failed to load MCP server srv");
     }
 
     async fn context(dir: &tempfile::TempDir) -> (McpOAuthContext, Store) {

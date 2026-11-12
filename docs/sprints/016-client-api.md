@@ -205,7 +205,7 @@ All client routes move under `/api/v1/`, and the node routes under `/node/v1/`. 
 
 - Every error body is JSON: `{"error": {"code": "session_not_found", "message": "session 3ea3… was not found"}}`. `code` is the `ApiError` variant in snake case. A client branches on `code`, not on `message`.
 - `ApiError::Conflict` splits into one variant per conflict, so each has its own code. An internal error, including the `McpOAuth` internal errors that return no body today, has code `internal` and a message that names what failed.
-- axum's extractor rejections return `invalid_json`, `invalid_path` or `invalid_query`, with the status the rejection had. The router's fallback returns `not_found` for a path under `/api/` or `/node/`, and a method that a path does not take returns `method_not_allowed`. No error from these paths returns an empty body. A pane path that no route serves keeps its bare `404`.
+- axum's extractor rejections return `invalid_body`, `invalid_json`, `invalid_path` or `invalid_query`, with the status the rejection had. A tunnel request that is no upgrade returns `tunnel_upgrade_required`. The router's fallback returns `not_found` for a path under `/api/` or `/node/`, and a method that a path does not take returns `method_not_allowed`. No error from these paths returns an empty body. A pane path that no route serves keeps its bare `404`.
 
 ### A JSON Schema of the client API
 
@@ -330,6 +330,7 @@ As a UI implementor, I want one consistent, versioned API with a schema and erro
 - Note: a terminal client on an earlier release reads the control plane's version from `GET /nodes`, so `bosun update` cannot find the version on this release. The deployment installs this release of the CLI by hand too.
 - Note: `PATCH /api/v1/mcp/servers/{name}` returns the server's row, also when the request names only `enabled`. A field the request leaves out keeps its stored value. `PATCH /api/v1/sessions/{id}` and `PATCH /api/v1/skills/repos/{repo}` return `204`.
 - Note: `/ui/` is a reserved prefix, so an `oauth_redirect_uri` below `/ui/` fails boot. Before, only one segment below `/ui/` was refused.
+- Note: the OAuth callback answers its errors in the JSON error format too, because it is a route of the same router. The messages of `mcp_oauth` and `skill_repo_fetch` carry the wrapper's prefix, for example "OAuth authorization failed: …" and "failed to fetch skill repo: …".
 
 - [ ] **S7 — The docs that describe the current state say so**
 

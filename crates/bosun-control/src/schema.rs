@@ -89,6 +89,7 @@ pub fn client_api_schema() -> Value {
     json!({
         "$schema": meta_schema,
         "title": "Bosun client API",
+        "description": "Every type the client routes under /api/v1 take or send, each under its name in $defs. A frame type (CrewFrame, SessionEventsFrame, ProjectFrame) describes one Server-Sent Events frame as {event, data}: event is the frame's SSE event: field, not a JSON field, and data is the frame's JSON body, the whole of the SSE data: field.",
         "$defs": generator.take_definitions(true),
     })
 }
@@ -127,6 +128,12 @@ mod tests {
             ["event", "delta", "history"]
         );
         assert_eq!(frame_names(&schema, "ProjectFrame"), ["project", "gone"]);
+        assert!(
+            schema["description"]
+                .as_str()
+                .unwrap()
+                .contains("SSE event")
+        );
         for body in [
             "CrewView",
             "Member",

@@ -238,6 +238,8 @@ pub enum ApiError {
     InvalidPath(#[from] PathRejection),
     #[error("the request query is not valid: {0}")]
     InvalidQuery(#[from] QueryRejection),
+    #[error("the tunnel request for node {node} is not an upgrade to bosun-tunnel")]
+    TunnelUpgradeRequired { node: String },
     #[error("no route serves {path}")]
     NotFound { path: String },
     #[error("{path} does not take {method}")]
@@ -289,7 +291,8 @@ impl ApiError {
             | ApiError::McpServerUrlInvalid
             | ApiError::McpServerNameRequired
             | ApiError::McpServerUnavailable { .. }
-            | ApiError::McpServerNotOAuth { .. } => StatusCode::BAD_REQUEST,
+            | ApiError::McpServerNotOAuth { .. }
+            | ApiError::TunnelUpgradeRequired { .. } => StatusCode::BAD_REQUEST,
             ApiError::NodeRejected { .. } | ApiError::NodeUnreachable { .. } => {
                 StatusCode::BAD_GATEWAY
             }
@@ -377,6 +380,7 @@ impl ApiError {
             ApiError::InvalidJson(_) => "invalid_json",
             ApiError::InvalidPath(_) => "invalid_path",
             ApiError::InvalidQuery(_) => "invalid_query",
+            ApiError::TunnelUpgradeRequired { .. } => "tunnel_upgrade_required",
             ApiError::NotFound { .. } => "not_found",
             ApiError::MethodNotAllowed { .. } => "method_not_allowed",
             ApiError::Internal(_) => "internal",
@@ -401,13 +405,26 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
+        let code = self.code();
         let body = ErrorBody {
             error: ErrorDetail {
-                code: self.code().to_string(),
+                code: code.to_string(),
                 message: self.message(),
             },
         };
-        tracing::error!("error: {}", self.display_chain());
+        let quiet = matches!(
+            self,
+            ApiError::NotFound { .. } | ApiError::MethodNotAllowed { .. }
+        );
+        let error = self.display_chain();
+        let status_code = status.as_u16();
+        if status.is_server_error() {
+            tracing::error!(code, status = status_code, %error, "request failed");
+        } else if quiet {
+            tracing::debug!(code, status = status_code, %error, "request refused");
+        } else {
+            tracing::warn!(code, status = status_code, %error, "request refused");
+        }
         (status, Json(body)).into_response()
     }
 }
@@ -2558,11 +2575,9 @@ async fn tunnel(
     // before any clone or dev session exists. A tunnel for a node the store
     // has no sessions on is inert — no loop dispatches tools on it — so it is
     // harmless.
-    if !wants_tunnel_upgrade(&req) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let Some(upgrade) = req.extensions_mut().remove::<OnUpgrade>() else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let upgrade = match req.extensions_mut().remove::<OnUpgrade>() {
+        Some(upgrade) if wants_tunnel_upgrade(&req) => upgrade,
+        _ => return ApiError::TunnelUpgradeRequired { node }.into_response(),
     };
 
     let tunnels = state.tunnels.clone();
@@ -2586,8 +2601,10 @@ async fn tunnel(
         .header(header::UPGRADE, "bosun-tunnel")
         .body(Body::empty())
         .unwrap_or_else(|error| {
-            warn!(error = %error, "failed to build the 101 response");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            ApiError::Internal(
+                anyhow::Error::from(error).context("failed to build the 101 response"),
+            )
+            .into_response()
         })
 }
 
@@ -12323,6 +12340,7 @@ pub(crate) mod tests {
             ApiError::InvalidJson(json),
             ApiError::InvalidPath(path),
             ApiError::InvalidQuery(query),
+            ApiError::TunnelUpgradeRequired { node: id() },
             ApiError::NotFound { path: id() },
             ApiError::MethodNotAllowed {
                 method: id(),
@@ -12371,6 +12389,7 @@ pub(crate) mod tests {
             | ApiError::InvalidJson(_)
             | ApiError::InvalidPath(_)
             | ApiError::InvalidQuery(_)
+            | ApiError::TunnelUpgradeRequired { .. }
             | ApiError::NotFound { .. }
             | ApiError::MethodNotAllowed { .. }
             | ApiError::Internal(_) => true,
@@ -12541,5 +12560,16 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error_code(response).await, "invalid_body");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_request_that_is_no_upgrade_answers_in_the_error_format() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let response = reqwest::get(format!("http://{addr}/node/v1/tunnel/n1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "tunnel_upgrade_required");
     }
 }

@@ -29,6 +29,7 @@ use bosun_common::session::LiveDelta;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_common::session::SessionEventsFrame;
+use bosun_common::types::error_message;
 use bosun_control::api::PersonaSummary;
 use chrono::FixedOffset;
 use chrono::Local;
@@ -2180,6 +2181,21 @@ fn open_persona_picker(app: &mut App) {
         .unwrap_or(0);
 }
 
+/// Why a request failed: the server's error message for an error status, or
+/// the transport error. None when it succeeded.
+async fn request_failure(result: reqwest::Result<reqwest::Response>) -> Option<String> {
+    let response = match result {
+        Ok(response) if response.status().is_success() => return None,
+        Ok(response) => response,
+        Err(error) => return Some(error.to_string()),
+    };
+    let status = response.status();
+    match response.text().await {
+        Ok(text) if !text.is_empty() => Some(error_message(&text)),
+        _ => Some(status.to_string()),
+    }
+}
+
 /// Sends the input as a session message. `redirect` marks it as a new
 /// instruction rather than an answer, which matters while a surfaced child
 /// ask is pending: an answer routes mechanically to the child that asked, and
@@ -2200,15 +2216,12 @@ async fn send_message(
             .send(),
     )
     .await;
-    let result = match send {
-        Ok(result) => result.and_then(reqwest::Response::error_for_status),
-        Err(_) => {
-            app.state.note("request timed out");
-            return;
-        }
+    let Ok(result) = send else {
+        app.state.note("request timed out");
+        return;
     };
-    if let Err(error) = result {
-        app.state.note(format!("send failed: {error}"));
+    if let Some(failure) = request_failure(result).await {
+        app.state.note(format!("send failed: {failure}"));
     }
 }
 
@@ -2222,15 +2235,12 @@ async fn reject_question(app: &mut App, client: &reqwest::Client, cp_url: &str, 
             .send(),
     )
     .await;
-    let result = match send {
-        Ok(result) => result.and_then(reqwest::Response::error_for_status),
-        Err(_) => {
-            app.state.note("request timed out");
-            return;
-        }
+    let Ok(result) = send else {
+        app.state.note("request timed out");
+        return;
     };
-    if let Err(error) = result {
-        app.state.note(format!("reject failed: {error}"));
+    if let Some(failure) = request_failure(result).await {
+        app.state.note(format!("reject failed: {failure}"));
     }
 }
 
@@ -2242,15 +2252,12 @@ async fn interrupt(app: &mut App, client: &reqwest::Client, cp_url: &str, sessio
             .send(),
     )
     .await;
-    let result = match send {
-        Ok(result) => result.and_then(reqwest::Response::error_for_status),
-        Err(_) => {
-            app.state.note("request timed out");
-            return;
-        }
+    let Ok(result) = send else {
+        app.state.note("request timed out");
+        return;
     };
-    if let Err(error) = result {
-        app.state.note(format!("interrupt failed: {error}"));
+    if let Some(failure) = request_failure(result).await {
+        app.state.note(format!("interrupt failed: {failure}"));
     }
 }
 
@@ -2277,23 +2284,22 @@ async fn toggle_permission(
             .send(),
     )
     .await;
-    let result = match send {
-        Ok(result) => result.and_then(reqwest::Response::error_for_status),
-        Err(_) => {
-            app.state.note("request timed out");
-            return;
-        }
+    let Ok(result) = send else {
+        app.state.note("request timed out");
+        return;
     };
-    match result {
+    match request_failure(result).await {
+        Some(failure) => app
+            .state
+            .note(format!("permission change failed: {failure}")),
         // The next `members` frame confirms it; until then a second toggle
         // starts from the new value.
-        Ok(_) => {
+        None => {
             let root_id = app.state.crew.root_id.clone();
             if let Some(root) = app.state.crew.members.iter_mut().find(|m| m.id == root_id) {
                 root.permission = next;
             }
         }
-        Err(error) => app.state.note(format!("permission change failed: {error}")),
     }
 }
 
@@ -2312,15 +2318,12 @@ async fn switch_persona(
             .send(),
     )
     .await;
-    let result = match send {
-        Ok(result) => result.and_then(reqwest::Response::error_for_status),
-        Err(_) => {
-            app.state.note("request timed out");
-            return;
-        }
+    let Ok(result) = send else {
+        app.state.note("request timed out");
+        return;
     };
-    if let Err(error) = result {
-        app.state.note(format!("persona switch failed: {error}"));
+    if let Some(failure) = request_failure(result).await {
+        app.state.note(format!("persona switch failed: {failure}"));
     }
 }
 
@@ -4365,6 +4368,28 @@ mod tests {
             None,
             "only a working lead counts"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_names_the_server_s_message() {
+        let response = |status: u16, body: &str| {
+            Ok(reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(status)
+                    .body(body.to_string())
+                    .unwrap(),
+            ))
+        };
+        let refused = r#"{"error":{"code":"session_running","message":"session s1 is running"}}"#;
+        assert_eq!(
+            request_failure(response(409, refused)).await.as_deref(),
+            Some("session s1 is running")
+        );
+        assert_eq!(
+            request_failure(response(502, "")).await.as_deref(),
+            Some("502 Bad Gateway")
+        );
+        assert_eq!(request_failure(response(204, "")).await, None);
     }
 
     #[tokio::test]
