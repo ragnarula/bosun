@@ -38,9 +38,14 @@ pub const MAX_FILES: usize = 500;
 /// Open `edit` and `file_write` calls waiting for their result. A call whose
 /// result never comes is forgotten when the map is cleared at the cap.
 const MAX_PENDING_CALLS: usize = 256;
-/// Diff lines an item or a file entry carries; the rest are counted in its
-/// diff's `more`.
+/// Diff lines a file entry carries; the rest are counted in its diff's
+/// `more`.
 pub const MAX_DIFF_LINES: usize = 100;
+/// Diff lines a thread item carries. A crew holds thousands of items, so an
+/// item carries fewer lines than a file entry.
+pub const MAX_ITEM_DIFF_LINES: usize = 30;
+/// The longest diff line kept; a longer one is cut.
+pub const MAX_DIFF_LINE_CHARS: usize = 200;
 /// Calls one folded line lists; further calls are counted, not listed.
 const MAX_FOLD_CALLS: usize = 8;
 /// The longest target `tool_target` gives. A command or a pattern can be any
@@ -604,8 +609,7 @@ pub struct FoldCall {
     pub target: Option<String>,
 }
 
-/// The lines an edit changed, at most `MAX_DIFF_LINES`, and how many more it
-/// changed.
+/// The lines an edit changed, up to a cap, and how many more it changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diff {
     pub lines: Vec<DiffLine>,
@@ -670,14 +674,15 @@ pub enum ItemBody {
     /// The tool calls the member made between two messages.
     Tools {
         text: String,
-        /// The first `MAX_FOLD_CALLS` calls.
+        /// The first `MAX_FOLD_CALLS` calls, and how many came after them.
         calls: Vec<FoldCall>,
+        more_calls: usize,
         /// The calls counted by kind, which the next call adds to.
         #[serde(skip)]
         counts: Vec<(FoldItem, usize)>,
     },
     /// An `edit` or `file_write` call. The counts are None until its result
-    /// arrives, and a failed call carries no lines.
+    /// arrives, and stay None when the call failed.
     Diff {
         path: String,
         added: Option<u64>,
@@ -859,7 +864,7 @@ pub fn tool_file_changes(
                 content["added"].as_u64().unwrap_or(0),
                 content["removed"].as_u64().unwrap_or(0),
             );
-            let diff = call_diff(name, args);
+            let diff = call_diff(name, args, MAX_DIFF_LINES);
             let Some(path) = args["path"].as_str() else {
                 return Vec::new();
             };
@@ -883,12 +888,12 @@ pub fn tool_file_changes(
 }
 
 /// The lines an `edit` or `file_write` call changes, read from its
-/// arguments: a write's whole content is added.
-pub fn call_diff(name: &str, args: &Value) -> Diff {
+/// arguments, at most `max_lines`: a write's whole content is added.
+pub fn call_diff(name: &str, args: &Value, max_lines: usize) -> Diff {
     let text = |key: &str| args[key].as_str().unwrap_or_default();
     match name {
-        "edit" => edit_diff(text("old"), text("new")),
-        "file_write" => edit_diff("", text("content")),
+        "edit" => edit_diff(text("old"), text("new"), max_lines),
+        "file_write" => edit_diff("", text("content"), max_lines),
         _ => Diff::default(),
     }
 }
@@ -1240,7 +1245,14 @@ impl Crew {
             _ => {}
         }
         self.change.question = self.question != question;
-        if !self.change.items.is_empty() {
+        if self.change.items.iter().any(|id| {
+            self.item(id).is_some_and(|item| {
+                matches!(
+                    item.body,
+                    ItemBody::Order(_) | ItemBody::Report { .. } | ItemBody::Received { .. }
+                )
+            })
+        }) {
             self.change.members |= self.refresh_latest();
         }
         if matches!(
@@ -1577,7 +1589,7 @@ impl Crew {
                         added: None,
                         removed: None,
                         failed: false,
-                        diff: call_diff(name, args),
+                        diff: call_diff(name, args, MAX_ITEM_DIFF_LINES),
                     },
                 );
             }
@@ -1639,7 +1651,6 @@ impl Crew {
                             added,
                             removed,
                             failed,
-                            diff,
                             ..
                         },
                     ..
@@ -1653,7 +1664,6 @@ impl Crew {
                 };
                 if is_error {
                     *failed = true;
-                    *diff = Diff::default();
                 } else {
                     *added = Some(content["added"].as_u64().unwrap_or(0));
                     *removed = Some(content["removed"].as_u64().unwrap_or(0));
@@ -1684,6 +1694,7 @@ impl Crew {
                 ItemBody::Tools {
                     text,
                     calls,
+                    more_calls,
                     counts,
                 },
             ..
@@ -1695,6 +1706,8 @@ impl Crew {
             }
             if calls.len() < MAX_FOLD_CALLS {
                 calls.push(call);
+            } else {
+                *more_calls += 1;
             }
             *text = fold_text(counts);
             self.change.items.push(item_id.clone());
@@ -1708,6 +1721,7 @@ impl Crew {
             ItemBody::Tools {
                 text: fold_text(&counts),
                 calls: vec![call],
+                more_calls: 0,
                 counts,
             },
         );
@@ -1959,34 +1973,32 @@ pub fn tool_target(name: &str, args: &Value) -> Option<String> {
     Some(line.chars().take(TOOL_TARGET_MAX_CHARS).collect())
 }
 
-/// The lines an edit changed: the old text's lines after the start and end it
-/// shares with the new text, then the new text's, at most `MAX_DIFF_LINES`.
-pub fn edit_diff(old: &str, new: &str) -> Diff {
-    let old: Vec<&str> = old.lines().collect();
-    let new: Vec<&str> = new.lines().collect();
-    let start = old
-        .iter()
-        .zip(new.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let end = old[start..]
-        .iter()
-        .rev()
-        .zip(new[start..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let removed = old[start..old.len() - end].iter().map(|text| DiffLine {
-        added: false,
-        text: text.to_string(),
-    });
-    let added = new[start..new.len() - end].iter().map(|text| DiffLine {
-        added: true,
-        text: text.to_string(),
-    });
-    let mut lines: Vec<DiffLine> = removed.chain(added).collect();
-    let more = lines.len().saturating_sub(MAX_DIFF_LINES);
-    lines.truncate(MAX_DIFF_LINES);
-    Diff { lines, more }
+/// The lines an edit changed: every non-empty line of the old text, then of
+/// the new text, at most `max_lines`, each cut to `MAX_DIFF_LINE_CHARS`. The
+/// lines past the cap are counted, not kept.
+pub fn edit_diff(old: &str, new: &str, max_lines: usize) -> Diff {
+    let changed = || {
+        let removed = old
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| (false, line));
+        let added = new
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| (true, line));
+        removed.chain(added)
+    };
+    let lines = changed()
+        .take(max_lines)
+        .map(|(added, text)| DiffLine {
+            added,
+            text: clip(text, MAX_DIFF_LINE_CHARS),
+        })
+        .collect();
+    Diff {
+        lines,
+        more: changed().skip(max_lines).count(),
+    }
 }
 
 pub fn clip(text: &str, max: usize) -> String {
@@ -3038,7 +3050,13 @@ mod tests {
         for (seq, (name, args)) in tools.into_iter().enumerate() {
             crew.apply(seq as i64 + 1, "child", &call(&seq.to_string(), name, args));
         }
-        let ItemBody::Tools { text, calls, .. } = &crew.item("1").unwrap().body else {
+        let ItemBody::Tools {
+            text,
+            calls,
+            more_calls,
+            ..
+        } = &crew.item("1").unwrap().body
+        else {
             panic!("a tools item");
         };
         assert_eq!(
@@ -3047,6 +3065,7 @@ mod tests {
              · read 1 file · used 2 tools"
         );
         assert_eq!(calls.len(), MAX_FOLD_CALLS, "the list is capped");
+        assert_eq!(*more_calls, 1, "the calls past the cap are counted");
         assert_eq!(calls[6].target, None, "a tool with no target names none");
     }
 
@@ -3238,16 +3257,18 @@ mod tests {
         let now = crew.now.clone().expect("the edit is now");
         assert!(!now.finished);
         assert_eq!(now.tail, vec!["new line", "end"]);
+        let line = |added, text: &str| DiffLine {
+            added,
+            text: text.into(),
+        };
         let diff = Diff {
             lines: vec![
-                DiffLine {
-                    added: false,
-                    text: "old line".into(),
-                },
-                DiffLine {
-                    added: true,
-                    text: "new line".into(),
-                },
+                line(false, "keep"),
+                line(false, "old line"),
+                line(false, "end"),
+                line(true, "keep"),
+                line(true, "new line"),
+                line(true, "end"),
             ],
             more: 0,
         };
@@ -3295,35 +3316,57 @@ mod tests {
         let Some(ItemBody::Diff { diff, .. }) = crew.item("1").map(|item| &item.body) else {
             panic!("a write is a diff item");
         };
-        assert_eq!(diff, &edit_diff("", "one\ntwo"));
+        assert_eq!(diff, &edit_diff("", "one\ntwo", MAX_ITEM_DIFF_LINES));
         assert_eq!(diff.lines.len(), 2);
         assert!(diff.lines.iter().all(|line| line.added));
     }
 
     #[test]
-    fn edit_diff_keeps_its_cap_of_changed_lines_and_counts_the_rest() {
+    fn edit_diff_lists_every_old_line_then_every_new_line_within_its_cap() {
+        let diff = edit_diff("keep\n\nold\n  ", "keep\nnew", MAX_DIFF_LINES);
+        let lines: Vec<(bool, &str)> = diff
+            .lines
+            .iter()
+            .map(|line| (line.added, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (false, "keep"),
+                (false, "old"),
+                (false, "  "),
+                (true, "keep"),
+                (true, "new")
+            ],
+            "only empty lines are left out"
+        );
+        assert_eq!(diff.more, 0);
+
         const LINES: usize = 70;
-        let old = (0..LINES)
-            .map(|i| format!("o{i}"))
+        let many = (0..LINES)
+            .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let new = (0..LINES)
-            .map(|i| format!("n{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let diff = edit_diff(&old, &new);
-        assert_eq!(diff.lines.len(), MAX_DIFF_LINES);
+        let diff = edit_diff(&many, &many, MAX_ITEM_DIFF_LINES);
+        assert_eq!(diff.lines.len(), MAX_ITEM_DIFF_LINES);
         assert_eq!(
             diff.more,
-            2 * LINES - MAX_DIFF_LINES,
+            2 * LINES - MAX_ITEM_DIFF_LINES,
             "the rest are counted"
         );
-        assert!(
-            diff.lines[..LINES].iter().all(|line| !line.added),
-            "removed lines come first"
-        );
-        assert_eq!(edit_diff("same", "same"), Diff::default());
-        assert_eq!(edit_diff("a", "b").more, 0);
+        assert_eq!(edit_diff("", "", MAX_DIFF_LINES), Diff::default());
+    }
+
+    #[test]
+    fn a_write_with_a_long_line_or_many_lines_keeps_a_bounded_diff() {
+        let long = "x".repeat(100_000);
+        let diff = call_diff("file_write", &json!({"content": long}), MAX_ITEM_DIFF_LINES);
+        assert_eq!(diff.lines.len(), 1);
+        assert_eq!(diff.lines[0].text.chars().count(), MAX_DIFF_LINE_CHARS);
+        let huge = "a line of text\n".repeat(200_000);
+        let diff = call_diff("file_write", &json!({"content": huge}), MAX_DIFF_LINES);
+        assert_eq!(diff.lines.len(), MAX_DIFF_LINES);
+        assert_eq!(diff.more, 200_000 - MAX_DIFF_LINES);
     }
 
     #[test]
@@ -3344,7 +3387,7 @@ mod tests {
                 lines: Some((1, 1)),
                 by: "child".into(),
                 at_ms: Some(5),
-                diff: edit_diff("keep\nold", "keep\nnew"),
+                diff: edit_diff("keep\nold", "keep\nnew", MAX_DIFF_LINES),
             }]
         );
         let write = tool_file_changes(
@@ -3357,7 +3400,11 @@ mod tests {
         );
         assert_eq!(
             (write[0].op, write[0].lines, write[0].diff.clone()),
-            (FileOp::Created, Some((1, 0)), edit_diff("", "a")),
+            (
+                FileOp::Created,
+                Some((1, 0)),
+                edit_diff("", "a", MAX_DIFF_LINES)
+            ),
             "a write's diff adds its whole content"
         );
         assert_eq!(write[0].diff.lines.len(), 1);
@@ -3420,7 +3467,7 @@ mod tests {
             at_ms: None,
             diff,
         };
-        let diff = edit_diff("a", "c");
+        let diff = edit_diff("a", "c", MAX_DIFF_LINES);
         let written = change(FileOp::Created, Some((2, 0)), "child", Diff::default());
         let edited = record_file(
             written,
@@ -3474,7 +3521,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_edit_finishes_and_its_card_says_it_failed() {
+    fn a_failed_edit_finishes_and_its_card_keeps_its_lines_and_says_it_failed() {
         let mut crew = crew();
         crew.apply(
             1,
@@ -3503,7 +3550,7 @@ mod tests {
                 added: None,
                 removed: None,
                 failed: true,
-                diff: Diff::default(),
+                diff: edit_diff("x", "y", MAX_ITEM_DIFF_LINES),
             }]
         );
         assert!(crew.now.unwrap().finished);

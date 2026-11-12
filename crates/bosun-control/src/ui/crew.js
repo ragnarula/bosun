@@ -759,7 +759,7 @@ function drawThread(crew, thread) {
 function placeItem(crew, thread, item) {
   const old = thread.pieces.get(item.id);
   if (old) {
-    const piece = replacement(crew, thread, item);
+    const piece = replacement(crew, thread, item, old);
     if (piece) {
       old.replaceWith(piece);
       thread.pieces.set(item.id, piece);
@@ -772,14 +772,15 @@ function placeItem(crew, thread, item) {
 }
 
 // The element that takes an earlier copy's place. A post's body, an order's
-// row and a whole line are each replaced where they stand.
-function replacement(crew, thread, item) {
+// row and a whole line are each replaced where they stand, and a card the
+// reader opened stays open.
+function replacement(crew, thread, item, old) {
   switch (item.type) {
     case 'text': return markdown(item.text);
     case 'received':
       return thread.memberId === crew.rootId ? yourMessage(item.text, item.at_ms) : markdown(item.text);
-    case 'tools': return foldLine(item);
-    case 'diff': return diffCard(item, false);
+    case 'tools': return foldLine(item, !old.querySelector('.bs-activity__calls').hidden);
+    case 'diff': return diffCard(item, old.dataset.open === 'true');
     case 'order': return orderRow(crew, item);
     case 'question':
       return thread.memberId === crew.rootId ? askCard(crew, item) : childAsk(item);
@@ -812,7 +813,7 @@ function drawItem(crew, thread, item) {
       return post(crew, thread, item.author, item.at_ms, body);
     }
     case 'tools':
-      return appendAlone(thread, foldLine(item));
+      return appendAlone(thread, foldLine(item, false));
     case 'diff':
       return post(crew, thread, item.author, item.at_ms, diffCard(item, false));
     case 'order':
@@ -960,7 +961,7 @@ function note(text, kind) {
 
 // The tool calls a member made between two messages, as one quiet line. A
 // tap lists them.
-function foldLine(item) {
+function foldLine(item, open) {
   const el = document.createElement('div');
   el.className = 'bs-activity-wrap';
   const button = document.createElement('button');
@@ -972,12 +973,18 @@ function foldLine(item) {
   button.appendChild(label);
   const list = document.createElement('div');
   list.className = 'bs-activity__calls';
-  list.hidden = true;
+  list.hidden = !open;
   for (const call of item.calls) {
     const line = document.createElement('div');
     line.className = 'bs-activity__call';
     line.textContent = call.name + (call.target ? ' ' + call.target : '');
     list.appendChild(line);
+  }
+  if (item.more_calls) {
+    const more = document.createElement('div');
+    more.className = 'bs-activity__call';
+    more.textContent = 'and ' + item.more_calls + ' more';
+    list.appendChild(more);
   }
   button.addEventListener('click', () => {
     list.hidden = !list.hidden;
@@ -1009,7 +1016,8 @@ function countEl(added, removed) {
 }
 
 // A changed file's card: its path, its counts and the lines its edit changed.
-// An edit still running has no counts yet, and a failed one says so.
+// An edit still running has no counts yet, and a failed one says so in their
+// place.
 function diffCard(item, open) {
   const card = document.createElement('div');
   card.className = 'bs-diff';
@@ -1029,7 +1037,12 @@ function diffCard(item, open) {
     head.appendChild(countEl(item.added, item.removed));
   }
   card.appendChild(head);
-  card.appendChild(diffBody(item.diff, open, () => card.replaceWith(diffCard(item, true))));
+  card.dataset.open = String(open);
+  const openAll = () => {
+    card.dataset.open = 'true';
+    card.lastChild.replaceWith(diffBody(item.diff, true, null));
+  };
+  card.appendChild(diffBody(item.diff, open, openAll));
   return card;
 }
 

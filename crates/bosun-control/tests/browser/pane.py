@@ -1351,8 +1351,11 @@ def check_files(browser, errors):
     page.tap(f'{card} .bs-diff__more')
     lines = texts(page, f'{card} .bs-diff__line')
     check('a tap on the card shows every line', len(lines) == 8, lines)
-    failed = texts(page, f'{CHAT} .bs-diff:has(.bs-diff__path:text-is("a.md")) .bs-count.error')
-    check('a failed edit\'s card says it failed', failed == ['failed'], failed)
+    failed_card = f'{CHAT} .bs-diff:has(.bs-diff__path:text-is("a.md"))'
+    failed = texts(page, f'{failed_card} .bs-count')
+    lines = texts(page, f'{failed_card} .bs-diff__line')
+    check('a failed edit\'s card says it failed in place of its counts and keeps its lines',
+          failed == ['failed'] and lines == ['x', 'y'], [failed, lines])
     page.tap('#view-tabs [data-view="files"]')
     page.tap('#files-list .bs-file')
     page.wait_for_selector('#files-list .bs-diff')

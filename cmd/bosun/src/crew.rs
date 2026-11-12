@@ -1203,7 +1203,7 @@ mod tests {
                 FileOp::Created,
                 Some((3, 1)),
                 "child",
-                bosun_common::crew::edit_diff("a", "c"),
+                bosun_common::crew::edit_diff("a", "c", bosun_common::crew::MAX_DIFF_LINES),
             ),
         ]);
         let lines = texts(&files_lines(&crew, Some(2), false, 80, 0));

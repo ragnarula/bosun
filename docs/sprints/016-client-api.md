@@ -80,8 +80,8 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 |---|---|---|
 | `received` | `text` | A user-role text: the reader's message in the root's thread, an order in a child's |
 | `text` | `text` | The member's own text |
-| `tools` | `text`, `calls` | The tool calls folded between two messages, as `fold_text` writes them: "read 3 files · ran 2 commands". `calls` lists the first eight calls as `{name, target}` |
-| `diff` | `path`, `added`, `removed`, `failed`, `diff` | An `edit` or `file_write` call. The call creates the item, with no counts, and its result sends it again with `added` and `removed`, or with `failed` and no lines. `diff` is `{lines, more}`: at most `MAX_DIFF_LINES` (100) lines, and a count of the lines left out. A write's lines are its whole content |
+| `tools` | `text`, `calls`, `more_calls` | The tool calls folded between two messages, as `fold_text` writes them: "read 3 files · ran 2 commands". `calls` lists the first eight calls as `{name, target}`, and `more_calls` counts the calls after them |
+| `diff` | `path`, `added`, `removed`, `failed`, `diff` | An `edit` or `file_write` call. The call creates the item, with no counts, and its result sends it again with `added` and `removed`, or with `failed`, which keeps the lines. `diff` is `{lines, more}`: every non-empty line of the edit's old text, then of its new text, or of a write's content, at most `MAX_ITEM_DIFF_LINES` (30), each cut to 200 characters, and a count of the lines left out. A file entry's `diff` holds at most `MAX_DIFF_LINES` (100) |
 | `order` | `child`, `persona`, `text`, `outcome` | A `spawn` or `message_child` call and the child id in its result |
 | `question` | `message`, `options`, `raised_from`, `origin`, `path`, `answer` | An `Ask` block. `path` lists the members from `origin` to the root |
 | `report` | `child`, `kind` (`report`, `ask` or `failure`), `text`, `origin` | A `ChildEvent` block |
@@ -232,7 +232,7 @@ No command or flag changes. `bosun open`, `bosun list`, `bosun map`, `bosun clon
   - `2026-10-08-pane-kept-by-a-service-worker.md`: the session list the service worker keeps comes from `/api/v1/trees`.
   - `2026-10-08-push-notifications-from-the-control-plane.md`: the push routes move under `/api/v1/`.
 - **`docs/developer/error-handling.md`** shows the plain-text error response, and changes to the JSON format.
-- **Bounded cost.** A connection holds one crew, capped as the terminal client caps it today: `MAX_CHAT_ENTRIES` (5,000) items, `MAX_FILES` (500) paths and `MAX_DIFF_LINES` lines per diff, the oldest dropping first. It holds one `broadcast` receiver per live member, and runs the session poll every 2 seconds. A `file` frame carries one path, never the whole list.
+- **Bounded cost.** A connection holds one crew, capped as the terminal client caps it today: `MAX_CHAT_ENTRIES` (5,000) items, `MAX_FILES` (500) paths, `MAX_ITEM_DIFF_LINES` (30) lines per item's diff and `MAX_DIFF_LINES` (100) per file's, each line cut to 200 characters, the oldest dropping first. It holds one `broadcast` receiver per live member, and runs the session poll every 2 seconds. A `file` frame carries one path, never the whole list.
 - **Fault isolation.** A crew is built per connection. The store skips an event whose payload does not parse and logs it at `warn` with `session_id` and `seq`, for every reader of events: the crew, `/events`, `/tree-events` and the history routes. A cursor moves past the skipped row, so it is logged once per read and does not end the stream or touch another crew.
 - **The engineering principles.** The reducer stays plain functions over plain data, as in `crew.rs` today, with no service object.
 - **The pane principles.** `docs/developer/web-ui-principles.md` is unchanged. The pane draws the same views. The terminal client's words change to the pane's.

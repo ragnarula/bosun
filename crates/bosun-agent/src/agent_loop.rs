@@ -7139,7 +7139,11 @@ mod tests {
                     lines: Some((1, 1)),
                     by: "s-files".into(),
                     at_ms: None,
-                    diff: bosun_common::crew::edit_diff("x", "y"),
+                    diff: bosun_common::crew::edit_diff(
+                        "x",
+                        "y",
+                        bosun_common::crew::MAX_DIFF_LINES
+                    ),
                 },
                 FileChange {
                     path: "new.md".into(),
@@ -7147,7 +7151,11 @@ mod tests {
                     lines: Some((2, 0)),
                     by: "s-files".into(),
                     at_ms: None,
-                    diff: bosun_common::crew::edit_diff("", "a\nb"),
+                    diff: bosun_common::crew::edit_diff(
+                        "",
+                        "a\nb",
+                        bosun_common::crew::MAX_DIFF_LINES
+                    ),
                 },
             ],
             "newest first"

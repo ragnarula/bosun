@@ -6304,7 +6304,7 @@ mod tests {
             .await
             .unwrap();
         let mut edit = file("new.md", FileOp::Edited, Some((1, 1)), "child-1");
-        edit.diff = bosun_common::crew::edit_diff("a", "c");
+        edit.diff = bosun_common::crew::edit_diff("a", "c", bosun_common::crew::MAX_DIFF_LINES);
         store
             .append_tool_result("child-1", &tool_result("edit"), vec![edit.clone()])
             .await
