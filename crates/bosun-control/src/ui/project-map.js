@@ -9,9 +9,9 @@ import { showStatus, toastOk } from './common.js';
 import { openSession } from './history.js';
 import { nodes } from './machines.js';
 import { leaveScreen, showScreen } from './screens.js';
-import { avatarOf, sessions, treeMembers } from './session-list.js';
+import { memberOf, treeMembers, treeOf } from './session-list.js';
 import { opened } from './session-view.js';
-import { hullOf, icon, memberName, personaLabel } from './signal.js';
+import { hullOf, icon, memberAvatar, personaLabel } from './signal.js';
 
 export { refreshProjects, updateProjectLink };
 
@@ -130,7 +130,7 @@ function nowLine(lane) {
   const asking = members.find((member) => member.status.state === 'needs_you');
   if (asking) {
     line.classList.add('is-ask');
-    line.appendChild(avatarOf(asking, 'xs'));
+    line.appendChild(memberAvatar(asking, 'xs'));
     line.appendChild(el('span', null, (personaLabel(asking.persona) || 'The lead') + ' asks you'));
     return line;
   }
@@ -140,9 +140,8 @@ function nowLine(lane) {
     if (!busy || member.status.since_ms > busy.status.since_ms) busy = member;
   }
   if (busy) {
-    line.appendChild(avatarOf(busy, 'xs'));
-    const owner = busy.owner_id || busy.id;
-    line.appendChild(el('span', null, memberName(busy, treeMembers(owner)) + ' is ' + busy.status.caption));
+    line.appendChild(memberAvatar(busy, 'xs'));
+    line.appendChild(el('span', null, busy.name + ' is ' + busy.status.caption));
     return line;
   }
   line.classList.add('is-quiet');
@@ -539,11 +538,11 @@ function renderLane(project, lane) {
     const row = el('button', 'pm-crewrow');
     row.type = 'button';
     const faces = el('div', 'bs-avatars');
-    for (const member of members.slice(0, 4)) faces.appendChild(avatarOf(member, 'sm'));
+    for (const member of members.slice(0, 4)) faces.appendChild(memberAvatar(member, 'sm'));
     row.appendChild(faces);
     const root = members.find((member) => member.id === rootId);
     row.appendChild(el('span', 'pm-crewrow__text', (root && root.summary) ||
-      members.map((member) => memberName(member, members)).join(', ') || rootId));
+      members.map((member) => member.name).join(', ') || rootId));
     row.appendChild(el('span', 'bs-muted', 'Open ›'));
     row.addEventListener('click', () => {
       closeProject();
@@ -614,10 +613,8 @@ const FEED_ICONS = {
 // change made outside Bosun. News from GitHub has nobody.
 function feedWho(entry) {
   if (entry.session) {
-    const session = sessions.find((each) => each.id === entry.session);
-    if (session) {
-      return { name: memberName(session, treeMembers(session.owner_id || session.id)), face: avatarOf(session, 'sm') };
-    }
+    const member = memberOf(entry.session);
+    if (member) return { name: member.name, face: memberAvatar(member, 'sm') };
     return { name: personaLabel(entry.persona) || 'A crew member', face: null };
   }
   if (['pr_opened', 'checks', 'review', 'merged', 'overlap'].includes(entry.kind)) return { name: null, face: null };
@@ -899,8 +896,8 @@ async function refreshProjects() {
 
 // The open session's header links to its project's map, on its lane.
 function updateProjectLink() {
-  const session = opened && sessions.find((each) => each.id === opened.id);
-  const root = session ? session.owner_id || session.id : opened && opened.id;
+  const tree = opened && treeOf(opened.id);
+  const root = tree ? tree.root.id : opened && opened.id;
   const summary = root && summaries.find((each) => each.sessions.includes(root));
   projectLink.hidden = !summary;
   if (!summary) return;

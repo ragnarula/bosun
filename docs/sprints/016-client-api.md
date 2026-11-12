@@ -308,6 +308,9 @@ As a UI implementor, I want Home's cards from one request, so I do not group ses
 - Home draws the cards and polls the route as it polls `GET /sessions` today. `treeGroup` and the grouping code in `session-list.js` go. The service worker keeps the route's last reply in place of the session list.
 - `push::question` becomes public, and the push loop reads the root's question from the stored `Ask`.
 - Tests: two trees, one asking the reader and one working, give two cards in the right groups. A tree that is still being created is in Working. A tree's cost sums its members. `tasks` holds the root's counts.
+- Note: the pane reads no flat session list. The Projects tab, the session screen and the Log find a member and its tree in the cards. The Log names a child with no summary by its member name, such as "Lead 2", because a member carries no prompt.
+- Note: `push::question` reads the root's newest message event and `bosun_common::crew::open_question` gives its origin and text, as the cards and the crew read them. The push loop still takes `asking` and `tasks_complete` from the overviews, so notifications behave as before.
+- Note: `bosun list` still reads `GET /sessions`. S6 moves it.
 
 - [ ] **S6 — Routes, errors and the schema**
 

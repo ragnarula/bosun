@@ -8,7 +8,7 @@
 // the `message_child` calls drawn in it, by call id. The session's transcript,
 // a crew member's Log and a page read back each pass their own.
 
-import { sessions } from './session-list.js';
+import { memberOf } from './session-list.js';
 import { openMember } from './history.js';
 import { USER_REJECTED_TEXT } from './composer.js';
 import { renderMarkdown } from './markdown.js';
@@ -427,7 +427,7 @@ function drawBlock(message, atMs, record) {
       const head = document.createElement('span');
       head.textContent = '[child ';
       line.appendChild(head);
-      const child = sessions.find((session) => session.id === block.child_id);
+      const child = memberOf(block.child_id);
       const link = document.createElement('span');
       link.className = 'child-link';
       link.textContent = childName(child) || block.child_id;

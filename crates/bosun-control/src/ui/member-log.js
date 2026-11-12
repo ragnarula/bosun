@@ -15,16 +15,10 @@ const memberLog = $('member-log');
 const CHILD_NAME_MAX = 60;
 
 // What a child is called in the transcript: its own one-line summary once its
-// model has written one, otherwise the first line of the instructions it was
-// spawned with. The id is the last resort.
+// model has written one, otherwise its name in the crew.
 function childName(child) {
   if (!child) return '';
-  if (child.summary) return clip(child.summary, CHILD_NAME_MAX);
-  const first = (child.prompt || '')
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line);
-  return first ? clip(first, CHILD_NAME_MAX) : child.id;
+  return child.summary ? clip(child.summary, CHILD_NAME_MAX) : child.name;
 }
 
 // The control that opens a child's screen, wherever the transcript names one.

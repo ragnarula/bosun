@@ -66,8 +66,9 @@ CHAIN_ROW = 'the chain session'
 CHAIN_BUILDER = 'chain-builder'
 CHAIN_RESEARCHER = 'chain-researcher'
 FILES = 'files-session'
-# A child's name when it has no summary: the first line of its instructions.
-CHILD_NAME = 'look around'
+# A child's name when it has no summary: its name in the crew, the second
+# lead of its tree.
+CHILD_NAME = 'Lead 2'
 ASK_BEFORE = 100
 ASK_AFTER = 59
 LIST_ROWS = 40
@@ -969,9 +970,9 @@ def wait_for(page, condition, timeout=5000):
 
 
 def wait_for_poll(page):
-    """Waits for the session list's next poll to answer and be drawn."""
+    """Waits for Home's next poll to answer and be drawn."""
     try:
-        with page.expect_response(lambda r: r.url.endswith('/sessions'), timeout=6000):
+        with page.expect_response(lambda r: r.url.endswith('/api/v1/trees'), timeout=6000):
             pass
     except PlaywrightTimeout:
         return False
@@ -1010,6 +1011,25 @@ def check_list(browser, errors):
     polled = wait_for_poll(page)
     check('the cards survive a refresh of the list',
           polled and page.locator('.bs-session', has_text=LONG_ROW).count() == 1)
+
+    def long_needs_you(route):
+        response = route.fetch()
+        cards = response.json()
+        for card in cards:
+            if card['root']['id'] == LONG:
+                card['group'] = 'needs_you'
+        route.fulfill(response=response, json=cards)
+    page.route('**/api/v1/trees', long_needs_you)
+    polled = wait_for_poll(page)
+    first = page.evaluate("""() => {
+      const heading = document.querySelector('.session-group');
+      const card = heading && heading.nextElementSibling;
+      return [heading && heading.textContent.split(' · ')[0], card && card.dataset.session];
+    }""")
+    check('Home puts each card in the group the control plane names',
+          polled and first[0] == 'Needs you'
+          and page.locator('.bs-session.is-needs-you[data-session="%s"]' % LONG).count() == 1, first)
+    page.unroute('**/api/v1/trees')
     page.context.close()
 
 
@@ -2203,16 +2223,16 @@ def check_needs_you_pill(browser, errors):
 
     def asking(route):
         response = route.fetch()
-        listed = response.json()
-        for session in listed:
-            if session['id'] == DIAGRAM:
-                session['asking'] = True
-        route.fulfill(response=response, json=listed)
-    page.route('**/api/v1/sessions', asking)
+        cards = response.json()
+        for card in cards:
+            if card['root']['id'] == DIAGRAM:
+                card['group'] = 'needs_you'
+        route.fulfill(response=response, json=cards)
+    page.route('**/api/v1/trees', asking)
     check('another tree that starts asking while a session is open shows in the pill',
           until(page, f'(n) => ({count})("{pill}") === n', before + 1, timeout=7000)
           and session_showing(page), [before, page.inner_text(pill)])
-    page.unroute('**/api/v1/sessions')
+    page.unroute('**/api/v1/trees')
     page.context.close()
 
 
@@ -2223,7 +2243,7 @@ def check_polls_follow_visibility(browser, errors):
     page.context.add_init_script(VISIBILITY_SWITCH)
     reads = []
     page.on('request', lambda request: reads.append(request.url)
-            if request.url.endswith('/sessions') and request.method == 'GET' else None)
+            if request.url.endswith('/api/v1/trees') and request.method == 'GET' else None)
     open_list(page)
     page.evaluate('setPageHidden(true)')
     before = len(reads)

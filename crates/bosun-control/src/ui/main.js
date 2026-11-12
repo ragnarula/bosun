@@ -6,7 +6,7 @@ import { refreshNodes } from './machines.js';
 import { refreshSkillRepos } from './skills.js';
 import { refreshMcpServers } from './mcp.js';
 import { refreshPersonas } from './new-session.js';
-import { refreshSessions } from './session-list.js';
+import { refreshTrees } from './session-list.js';
 import { refreshProjects } from './project-map.js';
 import { followHistory, startFromLink } from './history.js';
 import { icon } from './signal.js';
@@ -29,7 +29,7 @@ for (const control of document.querySelectorAll('[data-icon]')) {
 // Each poll and how often it runs, in ms.
 const POLLS = [
   [refreshNodes, 5000],
-  [refreshSessions, 3000],
+  [refreshTrees, 3000],
   [refreshPersonas, 30000],
   [refreshSkillRepos, 30000],
   [refreshMcpServers, 30000],

@@ -15,7 +15,7 @@ import { ago, showStatus } from './common.js';
 import { closeSession, opened, updateHeader } from './session-view.js';
 import { closeMember, markListEntry, openMember, openTreeAt } from './history.js';
 import { renderMarkdown } from './markdown.js';
-import { avatar, flag, icon, personaLabel } from './signal.js';
+import { avatar, flag, icon, memberAvatar, personaLabel } from './signal.js';
 import { scheduleAskSync } from './composer.js';
 import { closeMemberLog, followMemberLog } from './member-log.js';
 import { setView } from './views.js';
@@ -95,13 +95,7 @@ function ringOf(member) {
 function avatarOf(crew, id, size, state) {
   const member = memberOf(crew, id);
   if (!member) return avatar({ seed: id, size });
-  return avatar({
-    seed: member.avatar.seed,
-    persona: member.persona,
-    state,
-    size,
-    src: member.avatar.picture_url,
-  });
+  return memberAvatar(member, size, state);
 }
 
 function pill(state, word) {

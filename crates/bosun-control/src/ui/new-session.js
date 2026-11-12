@@ -25,7 +25,7 @@ import {
 import { ago, post, showStatus, showToast, toastError, toastOk } from './common.js';
 import { nodes } from './machines.js';
 import { mcpServers } from './mcp.js';
-import { refreshSessions } from './session-list.js';
+import { refreshTrees } from './session-list.js';
 import { openSession } from './history.js';
 
 export { personas, refreshPersonas, renderMcpOptions, renderNodeOptions };
@@ -578,7 +578,7 @@ newSessionForm.addEventListener('submit', async (event) => {
     renderPersonaOptions();
     renderMcpOptions();
     renderRecents();
-    await refreshSessions();
+    await refreshTrees();
     openSession(session.id);
   } catch (error) {
     toastError('new session: ' + error.message);

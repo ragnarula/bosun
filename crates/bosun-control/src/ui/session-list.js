@@ -1,5 +1,4 @@
-// Home's session list, one card per session tree, and the poll that
-// refreshes it.
+// Home's cards, one per session tree, and the poll that refreshes them.
 
 import { $, needsYouPill, sessionListEl, view } from './dom.js';
 import { ago, showStatus } from './common.js';
@@ -7,54 +6,36 @@ import { openSession } from './history.js';
 import { opened } from './session-view.js';
 import { followCrew } from './crew.js';
 import { home } from './screens.js';
-import { personas } from './new-session.js';
-import { avatar, memberName, personaLabel } from './signal.js';
+import { memberAvatar, personaLabel } from './signal.js';
 import { setBadge } from './device.js';
 
-export { avatarOf, refreshSessions, sessions, treeMembers };
+export { memberOf, refreshTrees, treeMembers, treeOf };
 
-// Every session, each with its status, as `GET /api/v1/sessions` serves them.
-let sessions = [];
+// One card per tree, newest first, as `GET /api/v1/trees` serves them.
+let trees = [];
 
-// The sessions of the tree `rootId` owns, root first, then in the order they
-// were created.
+// The card of the tree that holds member `id`, or null.
+function treeOf(id) {
+  return trees.find((card) => card.members.some((member) => member.id === id)) || null;
+}
+
+function memberOf(id) {
+  const card = treeOf(id);
+  return card ? card.members.find((member) => member.id === id) : null;
+}
+
+// The members of the tree whose root is `rootId`, root first.
 function treeMembers(rootId) {
-  return sessions
-    .filter((session) => session.owner_id === rootId || session.id === rootId)
-    .sort((a, b) =>
-      a.id === rootId ? -1 : b.id === rootId ? 1 : (a.created_at_secs || 0) - (b.created_at_secs || 0)
-    );
+  const card = trees.find((each) => each.root.id === rootId);
+  return card ? card.members : [];
 }
 
-// The face a listed session shows: the persona's uploaded picture, or the
-// robot its seed draws. A root draws from its persona's stored seed, a child
-// from its own id, as the crew's members do.
-function avatarOf(session, size) {
-  const persona = personas.find((each) => each.name === session.persona);
-  const src = persona && persona.picture_at_secs
-    ? '/personas/' + encodeURIComponent(persona.name) + '/avatar?v=' + persona.picture_at_secs
-    : null;
-  const seed = session.parent_id ? session.id : persona ? persona.avatar_seed : session.persona;
-  return avatar({ seed, persona: session.persona, size, src });
-}
-
-// The groups Home shows, in this order: trees with a question for the reader,
-// trees with a member at work, and the rest.
+// The groups Home shows, in this order, by the group each card names.
 const GROUPS = [
-  ['needs-you', 'Needs you'],
+  ['needs_you', 'Needs you'],
   ['working', 'Working'],
   ['idle', 'Idle'],
 ];
-
-// Which group a tree belongs in. The root carries the reader's questions: a
-// child's question reaches the reader through it.
-function treeGroup(root, members) {
-  if (root.asking) return 'needs-you';
-  if (members.some((member) => member.state === 'running' || member.state === 'creating')) {
-    return 'working';
-  }
-  return 'idle';
-}
 
 // The working member whose newest activity is the tree's newest.
 function newestWork(members) {
@@ -73,10 +54,10 @@ function formatCost(cost) {
 // One card per tree: the crew's faces, what the tree is for, one line on what
 // is happening now, its task progress, and where it runs and what it has cost.
 // The now line takes the place of the state word: the card never shows both.
-function sessionCard(root, members, group) {
+function sessionCard({ root, members, group, tasks, cost }) {
   const card = document.createElement('button');
   card.type = 'button';
-  card.className = 'bs-session session-row' + (group === 'needs-you' ? ' is-needs-you' : '');
+  card.className = 'bs-session session-row' + (group === 'needs_you' ? ' is-needs-you' : '');
   card.dataset.session = root.id;
   if (opened && (opened.id === root.id || members.some((member) => member.id === opened.id))) {
     card.classList.add('is-selected');
@@ -85,7 +66,7 @@ function sessionCard(root, members, group) {
   top.className = 'bs-session__top';
   const faces = document.createElement('div');
   faces.className = 'bs-avatars';
-  for (const member of members.slice(0, 4)) faces.appendChild(avatarOf(member, 'sm'));
+  for (const member of members.slice(0, 4)) faces.appendChild(memberAvatar(member, 'sm'));
   top.appendChild(faces);
   const title = document.createElement('div');
   title.className = 'bs-session__title';
@@ -93,7 +74,7 @@ function sessionCard(root, members, group) {
   top.appendChild(title);
   card.appendChild(top);
 
-  if (group === 'needs-you') {
+  if (group === 'needs_you') {
     const now = document.createElement('div');
     now.className = 'bs-session__now is-ask';
     const text = document.createElement('span');
@@ -105,14 +86,13 @@ function sessionCard(root, members, group) {
     if (busy) {
       const now = document.createElement('div');
       now.className = 'bs-session__now';
-      now.appendChild(avatarOf(busy, 'xs'));
+      now.appendChild(memberAvatar(busy, 'xs'));
       const text = document.createElement('span');
-      text.textContent = memberName(busy, members) + ' is ' + busy.status.caption;
+      text.textContent = busy.name + ' is ' + busy.status.caption;
       now.appendChild(text);
       card.appendChild(now);
     }
   }
-  const tasks = root.tasks || { total: 0, done: 0, in_progress: 0 };
   if (tasks.total > 0) {
     const bar = document.createElement('div');
     bar.className = 'bs-progress';
@@ -133,7 +113,6 @@ function sessionCard(root, members, group) {
   if (group === 'idle') parts.push(ago(root.created_at_secs));
   parts.push(root.node);
   if (root.summary) parts.push(root.dir.split('/').filter(Boolean).pop() || root.dir);
-  const cost = members.reduce((sum, member) => sum + (member.cost || 0), 0);
   if (cost > 0) parts.push(formatCost(cost));
   for (const part of parts) {
     const span = document.createElement('span');
@@ -145,37 +124,30 @@ function sessionCard(root, members, group) {
   return card;
 }
 
-function renderSessions() {
+function renderTrees() {
   sessionListEl.textContent = '';
   sessionListEl.hidden = false;
-  const roots = sessions.filter((session) => !session.parent_id);
-  if (roots.length === 0) {
+  if (trees.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty bs-empty';
     empty.textContent = 'No sessions yet. Start one with New.';
     sessionListEl.appendChild(empty);
     return;
   }
-  const byGroup = new Map(GROUPS.map(([key]) => [key, []]));
-  for (const root of roots) {
-    const members = treeMembers(root.id);
-    byGroup.get(treeGroup(root, members)).push({ root, members });
-  }
   for (const [key, label] of GROUPS) {
-    const trees = byGroup.get(key);
-    if (!trees.length) continue;
-    trees.sort((a, b) => (b.root.created_at_secs || 0) - (a.root.created_at_secs || 0));
+    const cards = trees.filter((card) => card.group === key);
+    if (!cards.length) continue;
     const heading = document.createElement('div');
     heading.className = 'bs-label session-group';
-    heading.textContent = label + ' · ' + trees.length;
+    heading.textContent = label + ' · ' + cards.length;
     sessionListEl.appendChild(heading);
-    for (const { root, members } of trees) sessionListEl.appendChild(sessionCard(root, members, key));
+    for (const card of cards) sessionListEl.appendChild(sessionCard(card));
   }
 }
 
 // The newest list the control plane served, kept on the device so a pane
 // that opens while the control plane cannot be reached still shows it.
-const KEPT_LIST = 'bosun.sessions';
+const KEPT_LIST = 'bosun.trees';
 const offlineEl = $('offline');
 
 function keepList(text) {
@@ -191,17 +163,17 @@ function keepList(text) {
 // the control plane cannot be reached.
 function showUnreachable() {
   let kept = null;
-  let keptSessions = null;
+  let keptTrees = null;
   try {
     kept = JSON.parse(localStorage.getItem(KEPT_LIST) || 'null');
-    keptSessions = kept && JSON.parse(kept.text);
+    keptTrees = kept && JSON.parse(kept.text);
   } catch (error) {
     kept = null;
   }
   let note = 'Cannot reach the control plane.';
-  if (keptSessions && sessionListEl.hidden) {
-    sessions = keptSessions;
-    renderSessions();
+  if (keptTrees && sessionListEl.hidden) {
+    trees = keptTrees;
+    renderTrees();
   }
   if (kept && !sessionListEl.hidden) {
     const at = new Date(kept.at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -211,48 +183,46 @@ function showUnreachable() {
   offlineEl.hidden = false;
 }
 
-let sessionsFetching = false;
-// While a session screen covers Home, the list feeds only the pill and the
+let treesFetching = false;
+// While a session screen covers Home, the cards feed only the pill and the
 // app badge: the screen draws its crew from the crew stream.
-async function refreshSessions() {
-  if (sessionsFetching) return;
-  sessionsFetching = true;
+async function refreshTrees() {
+  if (treesFetching) return;
+  treesFetching = true;
   let response;
   try {
-    response = await fetch('/api/v1/sessions');
+    response = await fetch('/api/v1/trees');
   } catch (error) {
     // fetch rejects only when no answer came: the control plane or the
     // network is down.
     showUnreachable();
-    sessionsFetching = false;
+    treesFetching = false;
     return;
   }
   try {
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const text = await response.text();
-    sessions = JSON.parse(text);
+    trees = JSON.parse(text);
     keepList(text);
     offlineEl.hidden = true;
-    if (view.hidden || !home.hidden) renderSessions();
+    if (view.hidden || !home.hidden) renderTrees();
     updateNeedsYouPill();
     // The pill sits above an open session's views and changes their height.
     followCrew();
-    setBadge(sessions.filter((session) => !session.parent_id && session.asking).length);
+    setBadge(trees.filter((card) => card.group === 'needs_you').length);
   } catch (error) {
     showStatus('sessions: ' + error.message);
   } finally {
-    sessionsFetching = false;
+    treesFetching = false;
   }
 }
 
 // The pill above the view tabs that names other trees that need the reader.
 function updateNeedsYouPill() {
   if (!needsYouPill) return;
-  const roots = sessions.filter((session) => !session.parent_id);
-  const openRootId = opened
-    ? ((sessions.find((s) => s.id === opened.id) || {}).owner_id || opened.id)
-    : null;
-  const count = roots.filter((root) => root.asking && root.id !== openRootId).length;
+  const openTree = opened ? treeOf(opened.id) : null;
+  const openRootId = openTree ? openTree.root.id : opened ? opened.id : null;
+  const count = trees.filter((card) => card.group === 'needs_you' && card.root.id !== openRootId).length;
   if (count > 0) {
     needsYouPill.hidden = false;
     const label = ' ' + count + ' session' + (count !== 1 ? 's' : '')

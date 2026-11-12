@@ -2,7 +2,7 @@
 // seed draws, and the pane's line icons. Every one is built with
 // `createElementNS`, so the pane inserts no markup.
 
-export { avatar, flag, flagLetter, hullOf, icon, memberName, personaLabel };
+export { avatar, flag, flagLetter, hullOf, icon, memberAvatar, personaLabel };
 
 const NS = 'http://www.w3.org/2000/svg';
 
@@ -176,14 +176,15 @@ function personaLabel(persona) {
   return persona.charAt(0).toUpperCase() + persona.slice(1);
 }
 
-// The name a crew member goes by: its persona, numbered when more than one
-// member of the crew flies the same flag. `order` is the crew in the order
-// its members joined.
-function memberName(member, order) {
-  const label = personaLabel(member.persona) || 'Agent';
-  const same = order.filter((other) => other.persona === member.persona);
-  if (same.length < 2) return label;
-  return label + ' ' + (same.indexOf(member) + 1);
+// The face a crew member shows: the picture or the robot its avatar names.
+function memberAvatar(member, size, state) {
+  return avatar({
+    seed: member.avatar.seed,
+    persona: member.persona,
+    state,
+    size,
+    src: member.avatar.picture_url,
+  });
 }
 
 // Line icons on a 24 grid, 1.75 stroke, round ends, drawn in currentColor.

@@ -47,7 +47,7 @@ import {
   renderActivityConsole,
   updateStatusLabel,
 } from './activity.js';
-import { refreshSessions, sessions } from './session-list.js';
+import { refreshTrees, treeOf } from './session-list.js';
 import { markListEntry, openSession, openTreeAt } from './history.js';
 import { loadDraft, saveDraft } from './composer.js';
 import { follow, syncBtnBottom } from './scroll.js';
@@ -133,11 +133,11 @@ const coarsePointer = () => window.matchMedia('(pointer: coarse)').matches;
 // The view half of opening: the session's header, transcript and event stream,
 // with the previous session's teardown first.
 function showSession(id) {
-  const session = sessions.find((listed) => listed.id === id);
+  const tree = treeOf(id);
   // A child takes no input of its own: its address opens its tree, with the
   // child's screen over the root's session.
-  if (session && session.parent_id) {
-    openTreeAt(session.owner_id, id);
+  if (tree && tree.root.id !== id) {
+    openTreeAt(tree.root.id, id);
     return;
   }
   closeSession();
@@ -145,9 +145,9 @@ function showSession(id) {
   opened = s;
   showScreen(view);
   // The crew stream resolves a session the list does not hold yet to its tree.
-  openCrew(s, session ? session.owner_id || session.id : id);
+  openCrew(s, tree ? tree.root.id : id);
   // The reader has the tree on screen, so its notification has done its job.
-  closeNotifications(session ? session.owner_id || session.id : id);
+  closeNotifications(tree ? tree.root.id : id);
   updateProjectLink();
   fetchSession(s);
   syncLogStream();
@@ -230,7 +230,7 @@ function closeSession() {
   clearHeader();
   leaveScreen(view);
   // Home was not redrawn while the session covered it.
-  refreshSessions();
+  refreshTrees();
 }
 
 // The header and the ⋯ sheet carry the open session's identity. Clearing them
@@ -355,7 +355,7 @@ btnFork.addEventListener('click', async () => {
   try {
     const response = await post('/sessions/' + encodeURIComponent(started.id) + '/fork', {});
     const fork = await response.json();
-    await refreshSessions();
+    await refreshTrees();
     // The reader may have left while the clone ran: the fork is in the list
     // either way, and the pane only acts on a session it is still showing.
     if (opened !== started) return;
@@ -455,7 +455,7 @@ btnStop.addEventListener('click', async () => {
       markListEntry();
       closeSession();
     }
-    await refreshSessions();
+    await refreshTrees();
   } catch (error) {
     toastError('stop: ' + error.message);
   }
