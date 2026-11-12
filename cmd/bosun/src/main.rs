@@ -71,6 +71,7 @@ use tracing::warn;
 
 mod attach;
 mod crew;
+mod crew_state;
 mod map;
 mod markdown;
 mod update;

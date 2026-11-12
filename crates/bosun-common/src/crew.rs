@@ -973,10 +973,6 @@ pub struct Crew {
     pub members: Vec<Member>,
     /// The items of every thread in the tree, in stream order.
     pub items: Vec<Item>,
-    /// The root's streaming text, until the durable text replaces it. A
-    /// client keeps it from the live output, so it is not sent.
-    #[serde(skip)]
-    pub chat_delta: Option<String>,
     pub tasks: Vec<TodoItem>,
     /// Newest change first, from the store: the reducer does not build it.
     pub files: Vec<FileChange>,
@@ -1233,9 +1229,6 @@ impl Crew {
                         view.session.interrupt_cause = *interrupt_cause;
                     }
                 }
-                if is_root {
-                    self.chat_delta = None;
-                }
             }
             Event::Permission { permission, .. } => {
                 if let Some(view) = self.view_mut(session_id) {
@@ -1265,13 +1258,6 @@ impl Crew {
             self.change.members |= self.refresh_members();
         }
         std::mem::take(&mut self.change)
-    }
-
-    /// Appends a live text delta of the root's.
-    pub fn apply_delta(&mut self, text: &str) {
-        self.chat_delta
-            .get_or_insert_with(String::new)
-            .push_str(text);
     }
 
     fn apply_message(&mut self, id: &str, session_id: &str, message: &Message, at_ms: Option<u64>) {
@@ -1304,9 +1290,6 @@ impl Crew {
                 }
             }
             (Role::Assistant, Block::Text { text }) => {
-                if is_root {
-                    self.chat_delta = None;
-                }
                 if !text.trim().is_empty() {
                     self.push(id, session_id, at_ms, ItemBody::Text { text: text.clone() });
                 }
@@ -1431,15 +1414,6 @@ impl Crew {
         *slot = Some(text.to_string());
         self.change.items.push(id.clone());
         true
-    }
-
-    /// Where a member's questions and reports go: the reader for the root,
-    /// the parent for a child. None for a session the crew does not list.
-    pub fn upward(&self, id: &str) -> Option<Party> {
-        if id == self.root_id {
-            return Some(Party::You);
-        }
-        self.member(id)?.parent_id.as_deref().map(Party::member)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1769,10 +1743,24 @@ impl Crew {
 }
 
 /// The items the thread of member `id` draws, oldest first.
-pub fn thread_items<'a>(crew: &'a Crew, id: &'a str) -> impl Iterator<Item = &'a Item> {
-    crew.items
+pub fn thread_items<'a>(items: &'a [Item], id: &'a str) -> impl Iterator<Item = &'a Item> {
+    items
         .iter()
         .filter(move |item| item.threads.iter().any(|thread| thread == id))
+}
+
+/// Where a member's questions and reports go: the reader for the root `root_id`,
+/// the parent for a child. None for a session `members` does not list.
+pub fn upward(members: &[Member], root_id: &str, id: &str) -> Option<Party> {
+    if id == root_id {
+        return Some(Party::You);
+    }
+    members
+        .iter()
+        .find(|member| member.id == id)?
+        .parent_id
+        .as_deref()
+        .map(Party::member)
 }
 
 /// The sessions from `id` up its `parent_id` chain to the root, `id` first.
@@ -1825,7 +1813,7 @@ impl OrderState {
     }
 }
 
-pub fn order_state(crew: &Crew, order: &Order) -> OrderState {
+pub fn order_state(members: &[Member], order: &Order) -> OrderState {
     if let Some(outcome) = order.outcome {
         return OrderState::Ended(outcome);
     }
@@ -1834,7 +1822,9 @@ pub fn order_state(crew: &Crew, order: &Order) -> OrderState {
     };
     // A child the crew does not list yet has just been started.
     OrderState::Live(
-        crew.member(child)
+        members
+            .iter()
+            .find(|member| &member.id == child)
             .map_or(StateWord::Working, |member| member.status.word),
     )
 }
@@ -2380,7 +2370,7 @@ mod tests {
             &call("1", "message_child", json!({"id": "new", "text": "go"})),
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[0]),
+            order_state(&crew.members, orders(&crew)[0]),
             OrderState::Live(StateWord::Working),
             "a child the crew does not list yet has just started"
         );
@@ -2554,7 +2544,7 @@ mod tests {
         crew.apply(4, "child", &call("1", "file_read", json!({"path": "a"})));
         crew.apply(5, "root", &text(Role::Assistant, "lead says"));
         assert_eq!(
-            bodies(thread_items(&crew, "root")),
+            bodies(thread_items(&crew.items, "root")),
             vec![
                 &ItemBody::Received {
                     text: "please start".into()
@@ -2570,7 +2560,7 @@ mod tests {
             "the reader's message is in the flow"
         );
         assert_eq!(crew.item("2").unwrap().flow, None);
-        let child: Vec<&str> = thread_items(&crew, "child")
+        let child: Vec<&str> = thread_items(&crew.items, "child")
             .map(|item| item.id.as_str())
             .collect();
         assert_eq!(
@@ -2597,7 +2587,10 @@ mod tests {
             ),
         );
         assert_eq!(change.items, vec!["1"]);
-        assert_eq!(order_state(&crew, orders(&crew)[0]), OrderState::Starting);
+        assert_eq!(
+            order_state(&crew.members, orders(&crew)[0]),
+            OrderState::Starting
+        );
         assert_eq!(
             crew.item("1").unwrap().flow,
             Some(Flow::new(
@@ -2624,7 +2617,7 @@ mod tests {
             Some(Flow::new(Party::member("root"), Party::member("child")))
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[0]),
+            order_state(&crew.members, orders(&crew)[0]),
             OrderState::Live(StateWord::Working)
         );
 
@@ -2639,7 +2632,7 @@ mod tests {
             "the report sends the order again with its old id, then itself"
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[0]),
+            order_state(&crew.members, orders(&crew)[0]),
             OrderState::Ended(OrderOutcome::Done)
         );
 
@@ -2653,7 +2646,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[1]),
+            order_state(&crew.members, orders(&crew)[1]),
             OrderState::Live(StateWord::Working)
         );
         let change = crew.apply(
@@ -2664,7 +2657,7 @@ mod tests {
         assert_eq!(change.items, vec!["4", "5"], "only the open order changes");
         let states: Vec<OrderState> = orders(&crew)
             .iter()
-            .map(|o| order_state(&crew, o))
+            .map(|o| order_state(&crew.members, o))
             .collect();
         assert_eq!(
             states,
@@ -2689,7 +2682,7 @@ mod tests {
             &child_event("child", ChildEventKind::Failure, "crashed", None),
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[2]),
+            order_state(&crew.members, orders(&crew)[2]),
             OrderState::Ended(OrderOutcome::Failed)
         );
 
@@ -2730,7 +2723,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            order_state(&crew, orders(&crew)[4]),
+            order_state(&crew.members, orders(&crew)[4]),
             OrderState::Ended(OrderOutcome::Failed)
         );
     }
@@ -2964,7 +2957,7 @@ mod tests {
             "root",
             &child_event("child", ChildEventKind::Report, "built", None),
         );
-        let thread = bodies(thread_items(&crew, "child"));
+        let thread = bodies(thread_items(&crew.items, "child"));
         assert_eq!(thread.len(), 4, "{thread:?}");
         assert!(matches!(thread[0], ItemBody::Received { .. }));
         assert!(matches!(thread[1], ItemBody::Text { .. }));
@@ -3176,7 +3169,7 @@ mod tests {
         let change = crew.apply(2, "root", &text(Role::User, "yes"));
         assert_eq!(change.items, vec!["1", "2"]);
         assert_ne!(crew.members[0].status.word, StateWord::NeedsYou);
-        let thread = bodies(thread_items(&crew, "root"));
+        let thread = bodies(thread_items(&crew.items, "root"));
         assert!(
             matches!(thread[0], ItemBody::Question { answer: Some(answer), .. } if answer == "yes"),
             "{thread:?}"
@@ -3280,7 +3273,7 @@ mod tests {
             diff: diff.clone(),
         };
         assert_eq!(
-            bodies(thread_items(&crew, "child")),
+            bodies(thread_items(&crew.items, "child")),
             vec![&card(None, None)]
         );
         let change = crew.apply(
@@ -3296,7 +3289,7 @@ mod tests {
         assert_eq!(change.items, vec!["1"], "the result changes the card");
         assert!(crew.now.as_ref().unwrap().finished);
         assert_eq!(
-            bodies(thread_items(&crew, "child")),
+            bodies(thread_items(&crew.items, "child")),
             vec![&card(Some(1), Some(1))]
         );
     }
@@ -3544,7 +3537,7 @@ mod tests {
         assert_eq!(change.items, vec!["1"]);
         assert!(crew.files.is_empty());
         assert_eq!(
-            bodies(thread_items(&crew, "child")),
+            bodies(thread_items(&crew.items, "child")),
             vec![&ItemBody::Diff {
                 path: "a".into(),
                 added: None,

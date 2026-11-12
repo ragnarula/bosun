@@ -1,7 +1,8 @@
-//! Interactive terminal client for a session tree: renders the tree stream
+//! Interactive terminal client for a session tree: renders the crew stream
 //! over SSE in a TUI (the root's chat, the crew, tasks, files, and each
-//! member's thread and transcript, with an input box pinned under them) and
-//! sends the user's input to the root over the session API.
+//! member's thread, with an input box pinned under them), reads a session's
+//! events while its Log or the console shows, and sends the user's input to
+//! the root over the session API.
 
 use std::borrow::Cow;
 use std::io;
@@ -9,14 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context;
 use bosun_agent::sse::SseError;
 use bosun_agent::sse::SseEvent;
 use bosun_agent::sse::sse_stream;
-use bosun_common::crew::Crew;
-use bosun_common::crew::PersonaLook;
+use bosun_common::crew::CrewView;
+use bosun_common::crew::Member;
+use bosun_common::crew::MemberState;
 use bosun_common::crew::USER_REJECTED_TEXT;
 use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
@@ -24,9 +25,6 @@ use bosun_common::session::ChildEventKind;
 use bosun_common::session::Event;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
-use bosun_common::session::Session;
-use bosun_common::session::SessionState;
-use bosun_common::session::SessionView;
 use bosun_control::api::PersonaSummary;
 use chrono::FixedOffset;
 use chrono::Local;
@@ -45,8 +43,8 @@ use crossterm::execute;
 use crossterm::terminal;
 use crossterm::terminal::EnterAlternateScreen;
 use crossterm::terminal::LeaveAlternateScreen;
-use futures_util::Stream;
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Constraint;
@@ -69,19 +67,17 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::crew;
+use crate::crew_state::CrewFrame;
+use crate::crew_state::CrewState;
 use crate::markdown::DiagramCache;
 use crate::markdown::markdown_rows;
 
 /// How long to wait before reconnecting after the event stream ends.
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
-/// How often the attached TUI re-fetches the child count behind the status
-/// line. A second or two of staleness is fine: the label is read, not acted
-/// on, and the state events already redraw it on change.
-const LIVE_CHILDREN_INTERVAL: Duration = Duration::from_secs(2);
-/// How often the status line redraws so the running phase's elapsed counter
-/// advances without a stream or input event. Only a running session with
-/// activity redraws.
-const ACTIVITY_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the status line redraws so the lead's elapsed counter advances
+/// without a stream or input event, and how soon a Log whose events stream
+/// failed tries again.
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a tool call's inline args or result may render before it is cut.
 /// The TUI row is final — there is no click to expand — so the cap is generous.
 /// The web pane clips its result preview at `TOOL_RESULT_PREVIEW` (400) instead,
@@ -182,73 +178,35 @@ pub struct Line {
     pub at_ms: Option<u64>,
 }
 
-/// One loop-activity phase received over the stream, with the local time it
-/// arrived. The elapsed counter counts from `received`, not `at_ms`, so a
-/// clock-skewed timestamp cannot distort it.
+/// One loop-activity phase of a session's events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityRecord {
     pub at_ms: u64,
     pub phase: ActivityPhase,
-    pub received: Instant,
 }
 
-/// A question the attached session is live-asking: the last durable message
-/// is an unanswered ask, so the session is waiting for an answer. While it is
-/// set, the input box title names the ask, Enter answers it, and an empty
-/// ^R rejects it instead of sending nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveAsk {
-    pub message: String,
-    pub options: Vec<String>,
-    pub child_id: Option<String>,
-}
-
-/// The client's view of a session: the durable transcript, the input line,
-/// and the stream cursor for reconnects.
+/// The Log of one session: its transcript and its loop's activity, read from
+/// the session's events while the Log or the console shows them.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ClientState {
+pub struct SessionLog {
+    pub id: String,
     pub lines: Vec<Line>,
-    pub input: String,
+    /// The seq of the newest event applied, so a reconnect resumes after it.
     pub last_seq: i64,
     pub pending_delta: Option<String>,
-    pub permission: Permission,
-    pub session_state: SessionState,
-    /// The question the session is live-asking, when its last message is an
-    /// unanswered ask. Cleared the moment any other message resolves it.
-    pub live_ask: Option<LiveAsk>,
-    /// The loop-activity phases received, each with its `at_ms`. It feeds the
-    /// waiting indicator and the debug console; activity never enters the
-    /// transcript.
+    /// The loop-activity phases, for the debug console. Activity never enters
+    /// the transcript.
     pub activities: Vec<ActivityRecord>,
-    /// The crew of the tree the session belongs to, built from every frame
-    /// of the tree stream.
-    pub crew: Crew,
-    /// The other members' transcript rows with the session that wrote each.
-    /// They share one buffer of `MAX_LINES` rows; the oldest drop first.
-    member_lines: Vec<(String, Line)>,
-    /// The opened session's id. A frame with no session id is the opened
-    /// session's.
-    own_id: String,
-    /// Rendered diagrams, held between redraws because a draw renders every
-    /// line again and one diagram costs milliseconds.
-    diagram_cache: DiagramCache,
 }
 
-impl ClientState {
-    pub fn new(permission: Permission, session_state: SessionState) -> Self {
+impl SessionLog {
+    pub fn new(id: &str) -> Self {
         Self {
+            id: id.to_string(),
             lines: Vec::new(),
-            input: String::new(),
             last_seq: 0,
             pending_delta: None,
-            permission,
-            session_state,
-            live_ask: None,
             activities: Vec::new(),
-            crew: Crew::default(),
-            member_lines: Vec::new(),
-            own_id: String::new(),
-            diagram_cache: DiagramCache::new(),
         }
     }
 
@@ -260,17 +218,10 @@ impl ClientState {
             return false;
         }
         self.last_seq = seq;
-        if let Event::Permission { permission, .. } = event {
-            self.permission = *permission;
-        }
-        if let Event::State { state, .. } = event {
-            self.session_state = *state;
-        }
         if let Event::Activity { at_ms, phase } = event {
             self.push_activity(ActivityRecord {
                 at_ms: *at_ms,
                 phase: phase.clone(),
-                received: Instant::now(),
             });
         }
         if matches!(
@@ -286,48 +237,8 @@ impl ClientState {
             // next, so any streaming text from the prior turn is stale.
             self.pending_delta = None;
         }
-        if let Event::Message { message, .. } = event {
-            self.live_ask = match &message.block {
-                Block::Ask {
-                    message,
-                    options,
-                    child_id,
-                    answer: None,
-                    ..
-                } => Some(LiveAsk {
-                    message: message.clone(),
-                    options: options.clone(),
-                    child_id: child_id.clone(),
-                }),
-                _ => None,
-            };
-        }
         for line in event_lines(event) {
             self.push_line(line);
-        }
-        true
-    }
-
-    /// Applies one durable frame of the tree stream. Every frame feeds the
-    /// crew; the opened session's own frames also feed its transcript and its
-    /// state, and another member's frames feed that member's transcript.
-    /// Frames at or below the last applied seq are a replay and are skipped.
-    /// Returns true when the frame was applied.
-    pub fn apply_frame(&mut self, seq: i64, session_id: Option<&str>, event: &Event) -> bool {
-        if seq <= self.last_seq {
-            return false;
-        }
-        let session_id = session_id.unwrap_or(&self.own_id).to_string();
-        self.crew.apply(seq, &session_id, event);
-        if session_id == self.own_id {
-            return self.apply_event(seq, event);
-        }
-        self.last_seq = seq;
-        for line in event_lines(event) {
-            if self.member_lines.len() >= MAX_LINES {
-                self.member_lines.remove(0);
-            }
-            self.member_lines.push((session_id.clone(), line));
         }
         true
     }
@@ -365,13 +276,44 @@ impl ClientState {
         }
         self.activities.push(activity);
     }
+}
 
-    /// The newest activity's phase with the seconds since it arrived locally.
-    /// `at_ms` is never used, so clock skew cannot distort the counter.
-    fn newest_activity(&self, now: Instant) -> Option<(&ActivityPhase, u64)> {
-        let newest = self.activities.last()?;
-        let elapsed_secs = now.saturating_duration_since(newest.received).as_secs();
-        Some((&newest.phase, elapsed_secs))
+/// The client's view of a tree: the crew the crew stream gives, the Log of
+/// the session it follows, and the input line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientState {
+    pub input: String,
+    pub crew: CrewState,
+    /// The Log of the session whose events are open, while one is.
+    pub log: Option<SessionLog>,
+    /// The client's own notes, such as a failed request, each stamped when it
+    /// was made. The root's Log draws them among its rows.
+    notes: Vec<Line>,
+    /// Rendered diagrams, held between redraws because a draw renders every
+    /// line again and one diagram costs milliseconds.
+    diagram_cache: DiagramCache,
+}
+
+impl ClientState {
+    pub fn new(crew: CrewState) -> Self {
+        Self {
+            input: String::new(),
+            crew,
+            log: None,
+            notes: Vec::new(),
+            diagram_cache: DiagramCache::new(),
+        }
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        if self.notes.len() >= MAX_LINES {
+            self.notes.remove(0);
+        }
+        self.notes.push(Line {
+            kind: LineKind::Status,
+            text: text.into(),
+            at_ms: Some(now_ms()),
+        });
     }
 }
 
@@ -728,10 +670,10 @@ fn line_rows(
 }
 
 /// The wrapped, prefixed transcript rows of session `id` as styled spans:
-/// its durable lines, plus the live delta when it is the opened session,
-/// wrapped to the width left after the time gutter. Its diagram cache is
-/// borrowed alongside the lines so a redraw can draw a diagram it has already
-/// rendered.
+/// its Log's lines and live delta when the client follows its events, and
+/// for the root the client's own notes among them, wrapped to the width left
+/// after the time gutter. Its diagram cache is borrowed alongside the lines so
+/// a redraw can draw a diagram it has already rendered.
 fn transcript_rows(
     state: &mut ClientState,
     id: &str,
@@ -739,24 +681,17 @@ fn transcript_rows(
 ) -> Vec<(LineKind, Vec<Span<'static>>)> {
     let width = width.max(1);
     let mut rows = Vec::new();
-    let own = id == state.own_id;
     let ClientState {
-        lines,
-        member_lines,
-        pending_delta,
+        crew,
+        log,
+        notes,
         diagram_cache,
         ..
     } = state;
-    let picked: Vec<&Line> = if own {
-        lines.iter().collect()
-    } else {
-        member_lines
-            .iter()
-            .filter(|(session, _)| session == id)
-            .map(|(_, line)| line)
-            .collect()
-    };
-    for line in picked {
+    let log = log.as_ref().filter(|log| log.id == id);
+    let lines = log.map_or(&[][..], |log| &log.lines);
+    let notes = if id == crew.root_id { &notes[..] } else { &[] };
+    for line in by_time(lines, notes) {
         let gutter = match line.at_ms {
             Some(at_ms) => Cow::Owned(time_gutter(at_ms, local_offset(at_ms))),
             None => Cow::Borrowed(BLANK_GUTTER),
@@ -769,7 +704,7 @@ fn transcript_rows(
             diagram_cache,
         ));
     }
-    if own && let Some(pending) = pending_delta.as_deref() {
+    if let Some(pending) = log.and_then(|log| log.pending_delta.as_deref()) {
         // A live delta is not durable yet, so it carries no time; the blank
         // gutter keeps it aligned with the durable assistant rows around it.
         rows.extend(line_rows(
@@ -781,6 +716,23 @@ fn transcript_rows(
         ));
     }
     rows
+}
+
+/// The Log's lines with the notes placed among them by time. A line with no
+/// time keeps its place after the line before it.
+fn by_time<'a>(lines: &'a [Line], notes: &'a [Line]) -> Vec<&'a Line> {
+    let mut merged = Vec::with_capacity(lines.len() + notes.len());
+    let mut notes = notes.iter().peekable();
+    for line in lines {
+        if let Some(at_ms) = line.at_ms {
+            while let Some(note) = notes.next_if(|note| note.at_ms.is_none_or(|at| at < at_ms)) {
+                merged.push(note);
+            }
+        }
+        merged.push(line);
+    }
+    merged.extend(notes);
+    merged
 }
 
 /// The color an error tool result renders with, distinct from the kind color.
@@ -874,7 +826,6 @@ fn span_rows_to_lines(rows: &[(LineKind, Vec<Span<'static>>)]) -> Vec<TuiLine<'s
 /// The full client UI state, including the scroll position.
 #[derive(Debug)]
 pub struct App {
-    pub session: Session,
     pub state: ClientState,
     /// The view the main pane shows.
     pub view: View,
@@ -915,24 +866,15 @@ pub struct App {
     pick_index: usize,
     /// The debug activity console is open and renders over the transcript.
     show_console: bool,
-    /// The count of the attached session's direct children that can still
-    /// act, for the status line's waiting-for-children label. Refreshed
-    /// while attached from the session list.
-    live_children: usize,
 }
 
 impl App {
-    /// The client for the tree whose root is `session`, open on the Chat.
-    pub fn new(session: Session) -> Self {
-        let permission = session.permission;
-        let session_state = session.state;
-        let mut state = ClientState::new(permission, session_state);
-        state.own_id = session.id.clone();
-        state.crew = Crew::new(&session.owner_id);
-        let picked = session.id.clone();
-        Self {
-            session,
-            state,
+    /// The client for the tree of `crew`, opened as session `opened`: the
+    /// root opens on the Chat, and a child on its thread.
+    pub fn new(crew: CrewView, opened: &str) -> Self {
+        let picked = crew.root_id.clone();
+        let mut app = Self {
+            state: ClientState::new(crew.into()),
             view: View::Chat,
             wide: false,
             picked,
@@ -951,7 +893,26 @@ impl App {
             pick_persona: false,
             pick_index: 0,
             show_console: false,
-            live_children: 0,
+        };
+        if opened != app.root_id() {
+            app.open_member(opened);
+        }
+        app
+    }
+
+    fn root_id(&self) -> &str {
+        &self.state.crew.root_id
+    }
+
+    /// The session whose events the client reads: the picked member while
+    /// its Log shows, otherwise the root while the console shows.
+    fn log_target(&self) -> Option<&str> {
+        if self.main_view() == View::Log {
+            Some(&self.picked)
+        } else if self.show_console {
+            Some(self.root_id())
+        } else {
+            None
         }
     }
 
@@ -981,13 +942,13 @@ impl App {
     /// The main pane shows a child's thread or log. A child takes orders
     /// only from its parent, so no input box is offered there.
     fn watching_child(&self) -> bool {
-        matches!(self.main_view(), View::Thread | View::Log) && self.picked != self.session.id
+        matches!(self.main_view(), View::Thread | View::Log) && self.picked != self.root_id()
     }
 
     /// Opens member `id`'s thread. The root's thread is the Chat.
     fn open_member(&mut self, id: &str) {
         self.picked = id.to_string();
-        if id == self.session.id {
+        if id == self.root_id() {
             self.show_view(View::Chat);
         } else {
             self.show_view(View::Thread);
@@ -1094,13 +1055,13 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     let inner_width = input.width.saturating_sub(2) as usize;
     let input_widget = if interactive {
         let (text, _tail_len) = input_row(&app.state.input, inner_width);
-        let title = if app.state.live_ask.is_some() {
+        let title = if app.state.crew.question.is_some() {
             "question — Enter answers · ^R rejects · esc/^C interrupt".to_string()
         } else {
             let lead = app
                 .state
                 .crew
-                .member(&app.session.id)
+                .root()
                 .map_or_else(|| "the lead".to_string(), |member| member.name.clone());
             format!(
                 "message {lead} (^R redirect)  ·  esc/^C interrupt  ·  ^P permission  ·  ^O persona  ·  ^D console  ·  ^Q quit  ·  alt+1-5 or F1-F5 views  ·  ↑/↓ history  ·  pgup/pgdn scroll"
@@ -1124,7 +1085,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
             crew.member(&app.picked)
                 .and_then(|member| member.parent_id.as_deref()),
         );
-        let lead = name(Some(&app.session.id));
+        let lead = name(Some(app.root_id()));
         Paragraph::new(TuiLine::from(Span::styled(
             format!("{child} takes orders from {parent}. To change its work, tell {lead}."),
             Style::default().fg(Color::DarkGray),
@@ -1194,7 +1155,7 @@ fn draw_main_pane(frame: &mut ratatui::Frame, app: &mut App, output: ratatui::la
 
     let member = || crew::member_path(&app.state.crew, &app.picked);
     let title = match view {
-        View::Log if app.picked == app.session.id => "transcript".to_string(),
+        View::Log if app.picked == app.root_id() => "transcript".to_string(),
         View::Log => format!("{} · log (esc crew)", member()),
         View::Chat => "chat".to_string(),
         View::Crew => "crew (↑/↓ pick, enter thread, alt+5 log)".to_string(),
@@ -1406,13 +1367,15 @@ fn render_activity_console(frame: &mut ratatui::Frame, area: ratatui::layout::Re
         width,
         height,
     };
-    let rows: Vec<TuiLine> = console_rows(
-        &app.state.activities,
-        popup.width.saturating_sub(2) as usize,
-    )
-    .into_iter()
-    .map(TuiLine::from)
-    .collect();
+    let activities = app
+        .state
+        .log
+        .as_ref()
+        .map_or(&[][..], |log| &log.activities);
+    let rows: Vec<TuiLine> = console_rows(activities, popup.width.saturating_sub(2) as usize)
+        .into_iter()
+        .map(TuiLine::from)
+        .collect();
     let mut state = ListState::default();
     if !rows.is_empty() {
         state.select(Some(rows.len() - 1));
@@ -1447,45 +1410,11 @@ fn phase_label(phase: &ActivityPhase) -> Option<String> {
     })
 }
 
-/// The running status text: the newest phase label plus the elapsed whole
-/// seconds, or None when there is no phase to show. It takes no clock, so the
-/// formatted label is testable directly.
-fn activity_status(phase: Option<&ActivityPhase>, elapsed_secs: u64) -> Option<String> {
-    let label = phase_label(phase?)?;
-    Some(format!("{label} · {elapsed_secs}s"))
-}
-
-/// The status-line state text: a running session names its newest loop phase
-/// with the elapsed time, a session parked while its children can still act
-/// names them, and every other state renders as its wire name.
-fn state_label(
-    session_state: SessionState,
-    live_children: usize,
-    phase: Option<&ActivityPhase>,
-    elapsed_secs: u64,
-) -> String {
-    match session_state {
-        SessionState::Running => activity_status(phase, elapsed_secs)
-            .unwrap_or_else(|| session_state.as_str().to_string()),
-        SessionState::WaitingForInput if live_children > 0 => {
-            format!("waiting for children ({live_children})")
-        }
-        state => state.as_str().to_string(),
-    }
-}
-
 fn status_line(app: &App) -> TuiLine<'static> {
-    let id = clip(&app.session.id, 12);
-    let (phase, elapsed_secs) = match app.state.newest_activity(Instant::now()) {
-        Some((phase, elapsed_secs)) => (Some(phase), elapsed_secs),
-        None => (None, 0),
-    };
-    let state = state_label(
-        app.state.session_state,
-        app.live_children,
-        phase,
-        elapsed_secs,
-    );
+    let id = clip(app.root_id(), 12);
+    let root = app.state.crew.root();
+    let model = root.map_or("", |root| root.model.as_str());
+    let permission = root.map_or(Permission::ReadOnly, |root| root.permission);
     let connection = if app.connected {
         "connected"
     } else {
@@ -1493,12 +1422,22 @@ fn status_line(app: &App) -> TuiLine<'static> {
     };
     let mut spans = vec![
         Span::styled("session", Style::default().fg(Color::Cyan)),
-        Span::raw(format!(" {id} · {} · ", app.session.model)),
-        Span::styled(state, Style::default().fg(Color::Cyan)),
-        Span::raw(format!(" · {} · ", permission_name(app.state.permission))),
+        Span::raw(format!(" {id} · {model} · ")),
+    ];
+    if let Some(root) = root {
+        spans.extend(crew::word_spans(root, true));
+        if let Some(elapsed) = elapsed_secs(root, now_ms()) {
+            spans.push(Span::styled(
+                format!(" · {elapsed}s"),
+                Style::default().fg(crew::MUTED),
+            ));
+        }
+    }
+    spans.extend([
+        Span::raw(format!(" · {} · ", permission_name(permission))),
         Span::styled(connection, Style::default().fg(Color::DarkGray)),
         Span::raw("  "),
-    ];
+    ]);
     // A member's thread opens from Crew, so Crew stays marked while it shows.
     let shown = match app.main_view() {
         View::Thread => View::Crew,
@@ -1524,6 +1463,16 @@ fn status_line(app: &App) -> TuiLine<'static> {
     TuiLine::from(spans)
 }
 
+/// The whole seconds a working member has spent on its newest activity at
+/// `now_ms`, or None when it is not working or has no activity.
+fn elapsed_secs(member: &Member, now_ms: u64) -> Option<u64> {
+    if member.status.state != MemberState::Working {
+        return None;
+    }
+    let since_ms = member.status.since_ms?;
+    Some(now_ms.saturating_sub(since_ms) / 1000)
+}
+
 /// The input box content and the length of the visible text tail. The text is
 /// the input tail that fits the box, prefixed with a prompt; the caller places
 /// the cursor after it.
@@ -1544,57 +1493,38 @@ fn input_row(input: &str, inner_width: usize) -> (TuiLine<'static>, usize) {
     (line, tail.chars().count())
 }
 
+/// One frame of a session's events: a live delta, or a durable event.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum SseFrame {
-    Live {
-        delta: String,
-        #[serde(default)]
-        session_id: Option<String>,
-    },
-    Durable {
-        seq: i64,
-        #[serde(default)]
-        session_id: Option<String>,
-        event: Event,
-    },
+    Live { delta: String },
+    Durable { seq: i64, event: Event },
 }
 
-/// Applies one SSE frame of the tree stream to the state: the root's live
-/// delta streams into the chat, and into the transcript when the root is the
-/// opened session; a durable event goes through `apply_frame`. A frame that
-/// names no session is the opened session's.
-fn apply_sse(state: &mut ClientState, sse: &SseEvent) {
-    let Ok(frame) = serde_json::from_str::<SseFrame>(&sse.data) else {
-        return;
-    };
-    match frame {
-        SseFrame::Live { delta, session_id } => {
-            let session_id = session_id.as_deref();
-            if session_id == Some(state.crew.root_id.as_str()) {
-                state.crew.apply_delta(&delta);
-            }
-            if session_id.is_none_or(|id| id == state.own_id) {
-                state.apply_delta(&delta);
-            }
+/// Applies one SSE frame of a session's events to its Log.
+fn apply_log_sse(log: &mut SessionLog, sse: &SseEvent) {
+    match serde_json::from_str::<SseFrame>(&sse.data) {
+        Ok(SseFrame::Live { delta }) => log.apply_delta(&delta),
+        Ok(SseFrame::Durable { seq, event }) => {
+            log.apply_event(seq, &event);
         }
-        SseFrame::Durable {
-            seq,
-            session_id,
-            event,
-        } => {
-            state.apply_frame(seq, session_id.as_deref(), &event);
-        }
+        Err(_) => {}
     }
+}
+
+/// The crew frame an SSE event of the crew stream carries.
+fn crew_frame(sse: &SseEvent) -> Option<CrewFrame> {
+    CrewFrame::parse(sse.event.as_deref()?, &sse.data)
 }
 
 /// Attaches to a session's tree: renders it live and forwards the user's
 /// input, interrupt, and permission changes to the tree's root until the user
-/// exits. A child's id opens its root's tree on the child's thread.
+/// exits or the root's session ends. A child's id opens its root's tree on
+/// the child's thread.
 pub async fn attach(cp_url: &str, session_id: &str) -> anyhow::Result<()> {
     let client = crate::cp_client()?;
     let response = client
-        .get(format!("{cp_url}/sessions/{session_id}"))
+        .get(format!("{cp_url}/api/v1/sessions/{session_id}/crew"))
         .send()
         .await
         .with_context(|| format!("failed to reach control plane at {cp_url}"))?;
@@ -1602,29 +1532,12 @@ pub async fn attach(cp_url: &str, session_id: &str) -> anyhow::Result<()> {
         .error_for_status()
         .with_context(|| format!("session {session_id} is not available"))?;
     crate::maybe_print_update_notice(response.headers());
-    let opened: Session = response.json().await.context("failed to parse session")?;
-    // A child opens its root's tree on the child's thread: the reader talks
-    // to the root, and the child is watched there.
-    let session = if opened.parent_id.is_some() {
-        let root_id = &opened.owner_id;
-        client
-            .get(format!("{cp_url}/sessions/{root_id}"))
-            .send()
-            .await
-            .with_context(|| format!("failed to reach control plane at {cp_url}"))?
-            .error_for_status()
-            .with_context(|| format!("root session {root_id} is not available"))?
-            .json()
-            .await
-            .context("failed to parse the root session")?
-    } else {
-        opened.clone()
-    };
-    let root_id = session.id.clone();
+    let crew: CrewView = response.json().await.context("failed to parse the crew")?;
+    let root_id = crew.root_id.clone();
 
     terminal::enable_raw_mode()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let _restore = RestoreTerminal;
+    let restore = RestoreTerminal;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
 
     let quit = Arc::new(AtomicBool::new(false));
@@ -1638,14 +1551,8 @@ pub async fn attach(cp_url: &str, session_id: &str) -> anyhow::Result<()> {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     spawn_signal_waiter(stop_tx);
 
-    let mut app = App::new(session);
+    let mut app = App::new(crew, session_id);
     fetch_personas(&client, cp_url, &mut app).await;
-    if let Ok(sessions) = fetch_session_list(&client, cp_url).await {
-        apply_session_list(&mut app, &sessions);
-    }
-    if opened.id != root_id {
-        app.open_member(&opened.id);
-    }
     let result = run_attach(
         &mut terminal,
         &client,
@@ -1658,7 +1565,11 @@ pub async fn attach(cp_url: &str, session_id: &str) -> anyhow::Result<()> {
     .await;
     quit.store(true, Ordering::Relaxed);
     let _ = terminal.show_cursor();
-    result
+    drop(restore);
+    if result? == StreamOutcome::Ended {
+        println!("session {root_id} ended");
+    }
+    Ok(())
 }
 
 /// Watches for SIGINT and SIGTERM and resolves `stop` on the first one. The
@@ -1729,14 +1640,12 @@ fn push_input(state: &mut ClientState, text: &str) {
     let kept: String = text.chars().take(room).collect();
     state.input.push_str(&kept);
     if kept.chars().count() < text.chars().count() {
-        state.push_line(Line {
-            kind: LineKind::Status,
-            text: "input limit reached".into(),
-            at_ms: None,
-        });
+        state.note("input limit reached");
     }
 }
 
+/// Follows the crew stream of tree `session_id` until the user exits or the
+/// root's session ends, reconnecting when the stream drops.
 async fn run_attach(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     client: &reqwest::Client,
@@ -1745,19 +1654,19 @@ async fn run_attach(
     app: &mut App,
     mut input_rx: mpsc::UnboundedReceiver<TermEvent>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<StreamOutcome> {
     redraw(terminal, app)?;
     let mut noticed = false;
+    let mut log_events = None;
+    let crew_url = format!("{cp_url}/api/v1/sessions/{session_id}/crew/stream");
     loop {
         let opened = tokio::select! {
-            result = open_stream(client, cp_url, session_id, app.state.last_seq) => result,
-            _ = &mut stop_rx => return Ok(()),
+            result = open_sse(client, &crew_url) => result,
+            _ = &mut stop_rx => return Ok(StreamOutcome::Exited),
         };
         if let Ok(stream) = opened {
-            // The stream restarted: live deltas do not survive a reconnect,
-            // and the outage is over, so the next drop reports again.
-            app.state.pending_delta = None;
-            app.state.crew.chat_delta = None;
+            // The outage is over, so the next drop reports again. The
+            // stream's snapshot replaces the crew.
             noticed = false;
             app.connected = true;
             redraw(terminal, app)?;
@@ -1769,59 +1678,83 @@ async fn run_attach(
                 cp_url,
                 session_id,
                 stream,
+                &mut log_events,
                 &mut stop_rx,
             )
             .await?;
-            if outcome == StreamOutcome::Exited {
-                return Ok(());
+            if outcome != StreamOutcome::Reconnect {
+                return Ok(outcome);
             }
             app.connected = false;
-            if !noticed {
-                noticed = true;
-                app.state.push_line(Line {
-                    kind: LineKind::Status,
-                    text: "connection lost; reconnecting".to_string(),
-                    at_ms: None,
-                });
-                redraw(terminal, app)?;
-            }
-        } else if !noticed {
+        }
+        if !noticed {
             noticed = true;
-            app.state.push_line(Line {
-                kind: LineKind::Status,
-                text: "connection lost; reconnecting".to_string(),
-                at_ms: None,
-            });
+            app.state.note("connection lost; reconnecting");
             redraw(terminal, app)?;
         }
         tokio::select! {
             _ = tokio::time::sleep(RECONNECT_DELAY) => {}
-            _ = &mut stop_rx => return Ok(()),
+            _ = &mut stop_rx => return Ok(StreamOutcome::Exited),
         }
     }
 }
 
-async fn open_stream(
-    client: &reqwest::Client,
-    cp_url: &str,
-    session_id: &str,
-    after: i64,
-) -> anyhow::Result<impl Stream<Item = Result<SseEvent, SseError>>> {
-    let response = client
-        .get(format!("{cp_url}/sessions/{session_id}/tree-events"))
-        .query(&[("after", after)])
-        .send()
-        .await
-        .context("failed to reach the control plane")?
+type SseStream = BoxStream<'static, Result<SseEvent, SseError>>;
+
+async fn open_sse(client: &reqwest::Client, url: &str) -> anyhow::Result<SseStream> {
+    let send = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url).send()).await;
+    let response = match send {
+        Ok(response) => response.context("failed to reach the control plane")?,
+        Err(_) => anyhow::bail!("the stream request timed out"),
+    };
+    let response = response
         .error_for_status()
         .context("the control plane returned an error")?;
-    Ok(sse_stream(response.bytes_stream()))
+    Ok(sse_stream(response.bytes_stream()).boxed())
+}
+
+/// Opens the events of the session the Log or the console shows, and closes
+/// them when neither does. A Log the client stops following is dropped, and
+/// a stream that failed opens again from the Log's last seq.
+async fn follow_log(
+    app: &mut App,
+    client: &reqwest::Client,
+    cp_url: &str,
+    events: &mut Option<SseStream>,
+) {
+    let target = app.log_target().map(str::to_string);
+    if app.state.log.as_ref().map(|log| &log.id) != target.as_ref() {
+        *events = None;
+        app.state.log = target.as_deref().map(SessionLog::new);
+    }
+    let Some(log) = &mut app.state.log else {
+        return;
+    };
+    if events.is_some() {
+        return;
+    }
+    let url = format!("{cp_url}/sessions/{}/events?after={}", log.id, log.last_seq);
+    if let Ok(stream) = open_sse(client, &url).await {
+        // Live deltas do not survive a reconnect.
+        log.pending_delta = None;
+        *events = Some(stream);
+    }
+}
+
+/// The next frame of `events`, or never while none are open.
+async fn next_log_frame(events: &mut Option<SseStream>) -> Option<Result<SseEvent, SseError>> {
+    match events {
+        Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamOutcome {
     Exited,
     Reconnect,
+    /// The root's session is gone.
+    Ended,
 }
 
 #[allow(clippy::too_many_arguments)] // the stream loop needs the whole attach context
@@ -1832,16 +1765,13 @@ async fn stream_events(
     client: &reqwest::Client,
     cp_url: &str,
     session_id: &str,
-    stream: impl Stream<Item = Result<SseEvent, SseError>>,
+    mut stream: SseStream,
+    log_events: &mut Option<SseStream>,
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> anyhow::Result<StreamOutcome> {
-    tokio::pin!(stream);
-    let mut children_interval = tokio::time::interval(LIVE_CHILDREN_INTERVAL);
-    // The first tick completes immediately; the count was just fetched at
-    // attach, so skip it and tick on the real cadence from here.
-    children_interval.tick().await;
-    let mut activity_interval = tokio::time::interval(ACTIVITY_TICK_INTERVAL);
-    activity_interval.tick().await;
+    let mut tick = tokio::time::interval(TICK_INTERVAL);
+    tick.tick().await;
+    follow_log(app, client, cp_url, log_events).await;
     loop {
         tokio::select! {
             event = input_rx.recv() => {
@@ -1852,26 +1782,30 @@ async fn stream_events(
                 if action == Action::Exit {
                     return Ok(StreamOutcome::Exited);
                 }
+                follow_log(app, client, cp_url, log_events).await;
                 redraw(terminal, app)?;
             }
             item = stream.next() => match item {
-                Some(Ok(sse)) => {
-                    apply_sse(&mut app.state, &sse);
-                    redraw(terminal, app)?;
-                }
+                Some(Ok(sse)) => match crew_frame(&sse) {
+                    Some(CrewFrame::Ended) => return Ok(StreamOutcome::Ended),
+                    Some(frame) => {
+                        app.state.crew.apply(frame);
+                        redraw(terminal, app)?;
+                    }
+                    None => {}
+                },
                 Some(Err(_)) | None => return Ok(StreamOutcome::Reconnect),
             },
-            _ = children_interval.tick() => {
-                if let Ok(sessions) = fetch_session_list(client, cp_url).await
-                    && apply_session_list(app, &sessions)
-                {
-                    redraw(terminal, app)?;
+            item = next_log_frame(log_events) => {
+                match (item, &mut app.state.log) {
+                    (Some(Ok(sse)), Some(log)) => apply_log_sse(log, &sse),
+                    _ => *log_events = None,
                 }
+                redraw(terminal, app)?;
             }
-            _ = activity_interval.tick() => {
-                if app.state.session_state == SessionState::Running
-                    && !app.state.activities.is_empty()
-                {
+            _ = tick.tick() => {
+                follow_log(app, client, cp_url, log_events).await;
+                if app.state.crew.root().is_some_and(|root| elapsed_secs(root, now_ms()).is_some()) {
                     redraw(terminal, app)?;
                 }
             }
@@ -2010,7 +1944,7 @@ async fn handle_key(
         // instead: the durable note lands in the transcript and the session
         // keeps waiting for the user's next message.
         KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            if app.state.input.is_empty() && app.state.live_ask.is_some() {
+            if app.state.input.is_empty() && app.state.crew.question.is_some() {
                 reject_question(app, client, cp_url, session_id).await;
                 Ok(Action::Continue)
             } else {
@@ -2183,7 +2117,12 @@ fn open_persona_picker(app: &mut App) {
     app.pick_index = app
         .personas
         .iter()
-        .position(|persona| app.session.persona.as_deref() == Some(persona.name.as_str()))
+        .position(|persona| {
+            app.state
+                .crew
+                .root()
+                .is_some_and(|root| root.persona == persona.name)
+        })
         .unwrap_or(0);
 }
 
@@ -2210,20 +2149,12 @@ async fn send_message(
     let result = match send {
         Ok(result) => result.and_then(reqwest::Response::error_for_status),
         Err(_) => {
-            app.state.push_line(Line {
-                kind: LineKind::Status,
-                text: "request timed out".into(),
-                at_ms: None,
-            });
+            app.state.note("request timed out");
             return;
         }
     };
     if let Err(error) = result {
-        app.state.push_line(Line {
-            kind: LineKind::Status,
-            text: format!("send failed: {error}"),
-            at_ms: None,
-        });
+        app.state.note(format!("send failed: {error}"));
     }
 }
 
@@ -2240,20 +2171,12 @@ async fn reject_question(app: &mut App, client: &reqwest::Client, cp_url: &str, 
     let result = match send {
         Ok(result) => result.and_then(reqwest::Response::error_for_status),
         Err(_) => {
-            app.state.push_line(Line {
-                kind: LineKind::Status,
-                text: "request timed out".into(),
-                at_ms: None,
-            });
+            app.state.note("request timed out");
             return;
         }
     };
     if let Err(error) = result {
-        app.state.push_line(Line {
-            kind: LineKind::Status,
-            text: format!("reject failed: {error}"),
-            at_ms: None,
-        });
+        app.state.note(format!("reject failed: {error}"));
     }
 }
 
@@ -2268,20 +2191,12 @@ async fn interrupt(app: &mut App, client: &reqwest::Client, cp_url: &str, sessio
     let result = match send {
         Ok(result) => result.and_then(reqwest::Response::error_for_status),
         Err(_) => {
-            app.state.push_line(Line {
-                kind: LineKind::Status,
-                text: "request timed out".into(),
-                at_ms: None,
-            });
+            app.state.note("request timed out");
             return;
         }
     };
     if let Err(error) = result {
-        app.state.push_line(Line {
-            kind: LineKind::Status,
-            text: format!("interrupt failed: {error}"),
-            at_ms: None,
-        });
+        app.state.note(format!("interrupt failed: {error}"));
     }
 }
 
@@ -2291,7 +2206,12 @@ async fn toggle_permission(
     cp_url: &str,
     session_id: &str,
 ) {
-    let next = match app.state.permission {
+    let current = app
+        .state
+        .crew
+        .root()
+        .map_or(Permission::ReadOnly, |root| root.permission);
+    let next = match current {
         Permission::ReadOnly => Permission::ReadWrite,
         Permission::ReadWrite => Permission::ReadOnly,
     };
@@ -2306,21 +2226,20 @@ async fn toggle_permission(
     let result = match send {
         Ok(result) => result.and_then(reqwest::Response::error_for_status),
         Err(_) => {
-            app.state.push_line(Line {
-                kind: LineKind::Status,
-                text: "request timed out".into(),
-                at_ms: None,
-            });
+            app.state.note("request timed out");
             return;
         }
     };
     match result {
-        Ok(_) => app.state.permission = next,
-        Err(error) => app.state.push_line(Line {
-            kind: LineKind::Status,
-            text: format!("permission change failed: {error}"),
-            at_ms: None,
-        }),
+        // The next `members` frame confirms it; until then a second toggle
+        // starts from the new value.
+        Ok(_) => {
+            let root_id = app.state.crew.root_id.clone();
+            if let Some(root) = app.state.crew.members.iter_mut().find(|m| m.id == root_id) {
+                root.permission = next;
+            }
+        }
+        Err(error) => app.state.note(format!("permission change failed: {error}")),
     }
 }
 
@@ -2342,20 +2261,12 @@ async fn switch_persona(
     let result = match send {
         Ok(result) => result.and_then(reqwest::Response::error_for_status),
         Err(_) => {
-            app.state.push_line(Line {
-                kind: LineKind::Status,
-                text: "request timed out".into(),
-                at_ms: None,
-            });
+            app.state.note("request timed out");
             return;
         }
     };
     if let Err(error) = result {
-        app.state.push_line(Line {
-            kind: LineKind::Status,
-            text: format!("persona switch failed: {error}"),
-            at_ms: None,
-        });
+        app.state.note(format!("persona switch failed: {error}"));
     }
 }
 
@@ -2383,68 +2294,6 @@ async fn fetch_personas(client: &reqwest::Client, cp_url: &str, app: &mut App) {
     }
 }
 
-/// The session list, for the crew's members and the status line's count of
-/// live children.
-async fn fetch_session_list(
-    client: &reqwest::Client,
-    cp_url: &str,
-) -> anyhow::Result<Vec<SessionView>> {
-    // A half-open connection would otherwise hold the whole TUI: the poll
-    // runs inside the event select, so the request side gets the same timeout
-    // as the other client calls, and a miss just keeps the last list until
-    // the next tick.
-    let send = tokio::time::timeout(
-        REQUEST_TIMEOUT,
-        client.get(format!("{cp_url}/sessions")).send(),
-    )
-    .await;
-    let response = match send {
-        Ok(response) => response.context("failed to reach the control plane")?,
-        Err(_) => anyhow::bail!("sessions request timed out"),
-    };
-    let response = response
-        .error_for_status()
-        .context("the control plane returned an error")?;
-    response
-        .json()
-        .await
-        .context("failed to parse session list")
-}
-
-/// Takes the session list's view of the tree: the crew's members, and the
-/// count of the opened session's direct children that are not stopped.
-/// Returns true when either changed, so the caller redraws.
-fn apply_session_list(app: &mut App, sessions: &[SessionView]) -> bool {
-    let default_persona = app
-        .personas
-        .iter()
-        .find(|persona| persona.default)
-        .map(|persona| persona.name.as_str());
-    let looks: Vec<PersonaLook> = app
-        .personas
-        .iter()
-        .map(|persona| PersonaLook {
-            name: persona.name.clone(),
-            avatar_seed: persona.avatar_seed.clone(),
-            picture_at_secs: persona.picture_at_secs,
-        })
-        .collect();
-    let members_changed = app
-        .state
-        .crew
-        .set_sessions(sessions, default_persona, &looks);
-    let live_children = sessions
-        .iter()
-        .filter(|view| {
-            view.session.parent_id.as_deref() == Some(app.session.id.as_str())
-                && view.session.state != SessionState::Stopped
-        })
-        .count();
-    let changed = members_changed || live_children != app.live_children;
-    app.live_children = live_children;
-    changed
-}
-
 /// Renders the current frame.
 fn redraw(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -2458,6 +2307,11 @@ fn redraw(
 
 #[cfg(test)]
 mod tests {
+    use bosun_common::crew::Crew;
+    use bosun_common::crew::CrewQuestion;
+    use bosun_common::crew::Item;
+    use bosun_common::crew::ItemBody;
+    use bosun_common::crew::fixtures::view;
     use bosun_common::session::ChildEventKind;
     use bosun_common::session::Message;
     use bosun_common::session::SessionState;
@@ -2474,125 +2328,6 @@ mod tests {
             vec!["one", "abcde", "fghij", "two"]
         );
         assert_eq!(wrap_text("ab", 5), vec!["ab"]);
-    }
-
-    #[test]
-    fn state_label_renders_waiting_for_children_only_when_parked_with_live_children() {
-        assert_eq!(
-            state_label(SessionState::WaitingForInput, 0, None, 0),
-            "waiting_for_input"
-        );
-        assert_eq!(
-            state_label(SessionState::WaitingForInput, 2, None, 0),
-            "waiting for children (2)"
-        );
-        assert_eq!(state_label(SessionState::Stopped, 1, None, 0), "stopped");
-    }
-
-    #[test]
-    fn state_label_names_the_running_phase_with_the_elapsed() {
-        let request = ActivityPhase::RequestSent {
-            model: "alpha".into(),
-            provider: "x".into(),
-        };
-        assert_eq!(
-            state_label(SessionState::Running, 0, Some(&request), 4),
-            "awaiting model · 4s"
-        );
-
-        let tool = ActivityPhase::ToolStarted {
-            name: "file_read".into(),
-            target: None,
-        };
-        assert_eq!(
-            state_label(SessionState::Running, 0, Some(&tool), 7),
-            "running tool file_read · 7s"
-        );
-
-        let retry = ActivityPhase::EmptyRetry {
-            attempt: 2,
-            limit: 3,
-            reason: "stop_response".into(),
-        };
-        assert_eq!(
-            state_label(SessionState::Running, 0, Some(&retry), 1),
-            "retrying empty reply (2/3) · 1s"
-        );
-    }
-
-    #[test]
-    fn state_label_maps_every_phased_activity() {
-        let cases = [
-            (ActivityPhase::WakeStarted, "working"),
-            (
-                ActivityPhase::FirstToken { latency_ms: 5 },
-                "receiving reply",
-            ),
-            (
-                ActivityPhase::ResponseComplete {
-                    stop_reason: "stop_response".into(),
-                },
-                "processing reply",
-            ),
-            (
-                ActivityPhase::ToolFinished {
-                    name: "shell".into(),
-                    ok: true,
-                    elapsed_ms: 1,
-                },
-                "ran tool shell",
-            ),
-            (
-                ActivityPhase::CompactionStarted { input_tokens: 1 },
-                "compacting",
-            ),
-            (
-                ActivityPhase::CompactionFinished {
-                    retired_messages: 2,
-                },
-                "finishing compaction",
-            ),
-        ];
-        for (phase, expected) in cases {
-            assert_eq!(
-                state_label(SessionState::Running, 0, Some(&phase), 9),
-                format!("{expected} · 9s")
-            );
-        }
-    }
-
-    #[test]
-    fn state_label_falls_back_to_running_without_a_phase() {
-        assert_eq!(state_label(SessionState::Running, 0, None, 0), "running");
-        let dropped = ActivityPhase::WakeDropped {
-            reason: "redundant".into(),
-        };
-        assert_eq!(
-            state_label(SessionState::Running, 0, Some(&dropped), 3),
-            "running"
-        );
-    }
-
-    #[test]
-    fn elapsed_counts_from_local_receipt_not_the_wire_timestamp() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::Running);
-        state.push_activity(ActivityRecord {
-            at_ms: 1_700_000_000_000,
-            phase: ActivityPhase::RequestSent {
-                model: "alpha".into(),
-                provider: "x".into(),
-            },
-            received: Instant::now() - Duration::from_secs(4),
-        });
-        let (phase, elapsed) = state.newest_activity(Instant::now()).expect("an activity");
-        assert_eq!(
-            *phase,
-            ActivityPhase::RequestSent {
-                model: "alpha".into(),
-                provider: "x".into(),
-            }
-        );
-        assert_eq!(elapsed, 4, "the elapsed counts from local receipt");
     }
 
     #[test]
@@ -2647,7 +2382,7 @@ mod tests {
 
     #[test]
     fn transcript_rows_align_each_kind_and_include_the_delta() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::User,
             text: "hello".into(),
@@ -2665,7 +2400,7 @@ mod tests {
         });
         state.pending_delta = Some("streaming".into());
 
-        let rows = transcript_rows(&mut state, "", 40);
+        let rows = rows_of(&state, 40);
         assert_eq!(
             row_texts(&rows),
             vec![
@@ -2689,7 +2424,7 @@ mod tests {
 
     #[test]
     fn transcript_rows_wrap_long_rows() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::Assistant,
             text: "one two three four".into(),
@@ -2697,7 +2432,7 @@ mod tests {
         });
         // The gutter takes nine of the nineteen columns, so the text wraps at
         // ten.
-        let rows = transcript_rows(&mut state, "", 19);
+        let rows = rows_of(&state, 19);
         assert_eq!(
             row_texts(&rows),
             vec!["         one two", "         three four"]
@@ -2706,13 +2441,13 @@ mod tests {
 
     #[test]
     fn assistant_rows_render_markdown() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::Assistant,
             text: "## Done\n\nIt **works** now.".into(),
             at_ms: None,
         });
-        let rows = transcript_rows(&mut state, "", 40);
+        let rows = rows_of(&state, 40);
         assert_eq!(
             row_texts(&rows),
             vec!["         Done", "         ", "         It works now."]
@@ -2727,13 +2462,13 @@ mod tests {
 
     #[test]
     fn assistant_mermaid_fences_render_as_diagrams_in_the_transcript() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::Assistant,
             text: "```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```".into(),
             at_ms: None,
         });
-        let rows = row_texts(&transcript_rows(&mut state, "", 40));
+        let rows = row_texts(&rows_of(&state, 40));
         assert!(rows.iter().any(|row| row.contains('┌')), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("Start")), "{rows:?}");
         assert!(
@@ -2744,13 +2479,13 @@ mod tests {
 
     #[test]
     fn a_diagram_times_only_its_first_row() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::Assistant,
             text: "```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```".into(),
             at_ms: Some(1_700_000_000_000),
         });
-        let rows = row_texts(&transcript_rows(&mut state, "", 40));
+        let rows = row_texts(&rows_of(&state, 40));
         assert!(rows.len() > 1);
         assert!(rows.iter().any(|row| row.contains('┌')), "{rows:?}");
         assert!(leads_with_a_clock(&rows[0]), "first row: {:?}", rows[0]);
@@ -2760,13 +2495,13 @@ mod tests {
 
     #[test]
     fn a_table_times_only_its_first_row() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::Assistant,
             text: "| a | b |\n|---|---|\n| c | d |".into(),
             at_ms: Some(1_700_000_000_000),
         });
-        let rows = row_texts(&transcript_rows(&mut state, "", 40));
+        let rows = row_texts(&rows_of(&state, 40));
         assert_eq!(rows.len(), 3);
         assert!(leads_with_a_clock(&rows[0]), "first row: {:?}", rows[0]);
         // The table's later rows carry blanks, like any wrapped row.
@@ -2832,7 +2567,7 @@ mod tests {
 
     #[test]
     fn a_stamped_line_renders_a_clock_gutter_through_the_public_path() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::User,
             text: "hello world".into(),
@@ -2840,7 +2575,7 @@ mod tests {
         });
         state.pending_delta = Some("streaming".into());
 
-        let rows = row_texts(&transcript_rows(&mut state, "", 19));
+        let rows = row_texts(&rows_of(&state, 19));
         assert_eq!(rows.len(), 3);
         assert!(leads_with_a_clock(&rows[0]), "first row: {:?}", rows[0]);
         assert!(!leads_with_a_clock(&rows[1]), "wrapped row: {:?}", rows[1]);
@@ -2849,16 +2584,13 @@ mod tests {
 
     #[test]
     fn an_unstamped_line_renders_nine_blanks_in_the_gutter() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.push_line(Line {
             kind: LineKind::User,
             text: "hello".into(),
             at_ms: None,
         });
-        assert_eq!(
-            row_texts(&transcript_rows(&mut state, "", 40)),
-            vec!["         you: hello"]
-        );
+        assert_eq!(row_texts(&rows_of(&state, 40)), vec!["         you: hello"]);
     }
 
     #[test]
@@ -2875,39 +2607,25 @@ mod tests {
 
     #[test]
     fn input_is_capped_at_max_input_chars() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = ClientState::new(CrewState::default());
         state.input = "x".repeat(MAX_INPUT_CHARS);
         push_input(&mut state, "y");
         assert_eq!(state.input.chars().count(), MAX_INPUT_CHARS);
-        assert_eq!(
-            state.lines.last(),
-            Some(&Line {
-                kind: LineKind::Status,
-                text: "input limit reached".into(),
-                at_ms: None,
-            })
-        );
+        assert_eq!(note_texts(&state), ["input limit reached"]);
     }
 
     #[test]
     fn paste_is_trimmed_to_fit_the_input_cap() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = ClientState::new(CrewState::default());
         state.input = "x".repeat(MAX_INPUT_CHARS - 3);
         push_input(&mut state, "abcdef");
         assert_eq!(state.input, "x".repeat(MAX_INPUT_CHARS - 3) + "abc");
-        assert_eq!(
-            state.lines.last(),
-            Some(&Line {
-                kind: LineKind::Status,
-                text: "input limit reached".into(),
-                at_ms: None,
-            })
-        );
+        assert_eq!(note_texts(&state), ["input limit reached"]);
     }
 
     #[test]
     fn durable_text_supersedes_the_pending_delta() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         state.apply_delta("building");
         state.apply_delta(" the crate");
         assert_eq!(state.pending_delta.as_deref(), Some("building the crate"));
@@ -2935,7 +2653,7 @@ mod tests {
 
     #[test]
     fn state_events_clear_the_pending_delta_at_turn_boundaries() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
 
         // An interrupted turn never commits text, so its delta must not
         // linger on screen.
@@ -2964,16 +2682,16 @@ mod tests {
     }
 
     #[test]
-    fn apply_sse_parses_live_and_durable_frames() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
-        apply_sse(
+    fn the_log_reads_live_and_durable_frames() {
+        let mut state = SessionLog::new("s1");
+        apply_log_sse(
             &mut state,
             &SseEvent {
                 event: None,
                 data: r#"{"delta":"hel"}"#.into(),
             },
         );
-        apply_sse(
+        apply_log_sse(
             &mut state,
             &SseEvent {
                 event: None,
@@ -2982,7 +2700,7 @@ mod tests {
         );
         assert_eq!(state.pending_delta.as_deref(), Some("hello"));
 
-        apply_sse(
+        apply_log_sse(
             &mut state,
             &SseEvent {
                 event: None,
@@ -3003,9 +2721,9 @@ mod tests {
     }
 
     #[test]
-    fn apply_sse_accepts_an_activity_frame_without_a_transcript_line() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::Running);
-        apply_sse(
+    fn the_log_takes_an_activity_frame_without_a_transcript_line() {
+        let mut state = SessionLog::new("s1");
+        apply_log_sse(
             &mut state,
             &SseEvent {
                 event: None,
@@ -3417,7 +3135,7 @@ mod tests {
 
     #[test]
     fn apply_event_records_an_activity_and_adds_no_transcript_line() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::Running);
+        let mut state = SessionLog::new("s1");
         let activity = Event::Activity {
             at_ms: 1_700_000_000_000,
             phase: ActivityPhase::RequestSent {
@@ -3440,7 +3158,7 @@ mod tests {
 
     #[test]
     fn activity_buffer_drops_the_oldest_when_full() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::Running);
+        let mut state = SessionLog::new("s1");
         for index in 0..MAX_ACTIVITIES + 1 {
             let event = Event::Activity {
                 at_ms: index as u64,
@@ -3461,11 +3179,7 @@ mod tests {
     }
 
     fn activity(at_ms: u64, phase: ActivityPhase) -> ActivityRecord {
-        ActivityRecord {
-            at_ms,
-            phase,
-            received: Instant::now(),
-        }
+        ActivityRecord { at_ms, phase }
     }
 
     #[test]
@@ -3622,7 +3336,7 @@ mod tests {
 
     #[test]
     fn apply_event_skips_replayed_seq() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+        let mut state = SessionLog::new("s1");
         let event = Event::State {
             at_ms: None,
             state: SessionState::Running,
@@ -3652,10 +3366,9 @@ mod tests {
     }
 
     #[test]
-    fn live_ask_tracks_the_last_unanswered_question_and_clears_on_resolution() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+    fn a_resolved_ask_does_not_repeat_its_line() {
+        let mut state = SessionLog::new("s1");
 
-        // A surfaced ask becomes the live question.
         let ask = Block::Ask {
             message: "may I push?".into(),
             options: vec!["yes".into(), "no".into()],
@@ -3664,19 +3377,10 @@ mod tests {
             origin: None,
         };
         assert!(state.apply_event(1, &ask_event(ask.clone(), Some(1_700_000_000_000))));
-        assert_eq!(
-            state.live_ask,
-            Some(LiveAsk {
-                message: "may I push?".into(),
-                options: vec!["yes".into(), "no".into()],
-                child_id: Some("child-1".into()),
-            })
-        );
 
-        // Its answered form (appended durably by a routed answer) clears the
-        // live question and, because the replay repeats the surface, is not
-        // duplicated as a second transcript line — even though the replay is
-        // a later append and carries its own time.
+        // Its answered form, appended durably by a routed answer, repeats the
+        // surface, so it is not drawn as a second transcript line, even
+        // though the replay is a later append and carries its own time.
         let answered = Block::Ask {
             message: "may I push?".into(),
             options: vec!["yes".into(), "no".into()],
@@ -3685,7 +3389,6 @@ mod tests {
             origin: None,
         };
         assert!(state.apply_event(2, &ask_event(answered, Some(1_700_000_005_000))));
-        assert_eq!(state.live_ask, None, "a resolved ask is not live");
         assert_eq!(state.lines.len(), 1, "the resolved ask does not duplicate");
         assert_eq!(state.lines[0].kind, LineKind::Ask);
         // The surface keeps its own time; the replay's time is dropped with it.
@@ -3693,8 +3396,8 @@ mod tests {
     }
 
     #[test]
-    fn an_answered_own_ask_and_other_messages_clear_the_live_question() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
+    fn the_rejection_note_draws_as_a_user_action() {
+        let mut state = SessionLog::new("s1");
         let ask = Block::Ask {
             message: "which approach?".into(),
             options: vec!["a".into(), "b".into()],
@@ -3703,10 +3406,7 @@ mod tests {
             origin: None,
         };
         assert!(state.apply_event(1, &ask_event(ask, None)));
-        assert!(state.live_ask.is_some());
 
-        // The user's answer to an own question is an ordinary text message;
-        // the durable note of a rejection is one too. Both clear the live ask.
         let user_text = Event::Message {
             at_ms: None,
             message: Message {
@@ -3717,7 +3417,6 @@ mod tests {
             },
         };
         assert!(state.apply_event(2, &user_text));
-        assert_eq!(state.live_ask, None);
         assert_eq!(
             state.lines.last(),
             Some(&Line {
@@ -3764,17 +3463,6 @@ mod tests {
                 at_ms: None,
             }]
         );
-    }
-
-    #[test]
-    fn permission_events_update_the_state() {
-        let mut state = ClientState::new(Permission::ReadWrite, SessionState::WaitingForInput);
-        let event = Event::Permission {
-            at_ms: None,
-            permission: Permission::ReadOnly,
-        };
-        assert!(state.apply_event(1, &event));
-        assert_eq!(state.permission, Permission::ReadOnly);
     }
 
     #[test]
@@ -3853,13 +3541,13 @@ mod tests {
 
     #[test]
     fn open_persona_picker_highlights_the_sessions_persona() {
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.personas = vec![
             summary("coder", "", false),
             summary("reviewer", "", true),
             summary("architect", "", false),
         ];
-        app.session.persona = Some("reviewer".into());
+        app.state.crew.members[0].persona = "reviewer".into();
 
         open_persona_picker(&mut app);
 
@@ -3869,9 +3557,9 @@ mod tests {
 
     #[test]
     fn open_persona_picker_falls_back_to_the_first_entry() {
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.personas = vec![summary("coder", "", true)];
-        app.session.persona = Some("ghost".into());
+        app.state.crew.members[0].persona = "ghost".into();
 
         open_persona_picker(&mut app);
 
@@ -3882,7 +3570,7 @@ mod tests {
     #[tokio::test]
     async fn persona_picker_switches_on_enter_and_closes_on_escape() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.personas = vec![summary("coder", "", true), summary("reviewer", "", false)];
         app.pick_persona = true;
         app.pick_index = 1;
@@ -3922,7 +3610,7 @@ mod tests {
     #[tokio::test]
     async fn persona_picker_arrows_move_the_highlight_within_bounds() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.personas = vec![summary("coder", "", true), summary("reviewer", "", false)];
         app.pick_persona = true;
         app.pick_index = 0;
@@ -3952,7 +3640,7 @@ mod tests {
     #[tokio::test]
     async fn ctrl_o_opens_the_persona_picker() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         let action = handle_key(
             &mut app,
             &client,
@@ -3969,7 +3657,7 @@ mod tests {
     #[tokio::test]
     async fn ctrl_d_toggles_the_activity_console() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         let key = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
 
         let action = handle_key(&mut app, &client, "http://x", "s1", key)
@@ -4008,7 +3696,7 @@ mod tests {
     #[tokio::test]
     async fn ctrl_o_and_bare_persona_do_not_reach_the_session() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         let action = handle_key(
             &mut app,
             &client,
@@ -4019,10 +3707,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(action, Action::Continue);
-        assert!(app.state.lines.is_empty(), "no request leaves the client");
+        assert!(app.state.notes.is_empty(), "no request leaves the client");
 
         // A bare /persona submit opens the picker instead of sending text.
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.state.input = "/persona".into();
         let action = submit_input(&mut app, &client, "http://x", "s1", false)
             .await
@@ -4030,7 +3718,7 @@ mod tests {
         assert_eq!(action, Action::Continue);
         assert!(app.pick_persona, "a bare /persona opens the picker");
         assert!(
-            app.state.lines.is_empty(),
+            app.state.notes.is_empty(),
             "a bare /persona sends nothing to the session"
         );
         assert!(
@@ -4047,11 +3735,12 @@ mod tests {
         // A live question with an empty input: ^R rejects it (the local
         // server errors, so the failure is recorded; the key still routes to
         // the reject endpoint rather than sending nothing).
-        let mut app = App::new(test_session());
-        app.state.live_ask = Some(LiveAsk {
-            message: "may I push?".into(),
-            options: vec!["yes".into(), "no".into()],
-            child_id: None,
+        let mut app = lone_app();
+        app.state.crew.question = Some(CrewQuestion {
+            item_id: "1".into(),
+            origin: "s1".into(),
+            path: vec!["s1".into()],
+            caption: "may I push?".into(),
         });
         let action = handle_key(&mut app, &client, "http://x", "s1", key(KeyCode::Char('r')))
             .await
@@ -4059,44 +3748,47 @@ mod tests {
         assert_eq!(action, Action::Continue);
         assert!(
             app.state
-                .lines
+                .notes
                 .iter()
                 .any(|line| line.text.starts_with("reject failed")
                     || line.text.starts_with("request timed out")),
             "empty ^R on a live question issues a reject: {:?}",
-            app.state.lines
+            app.state.notes
         );
 
         // With no live question an empty ^R is a plain redirect submit, which
         // sends nothing and records nothing.
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         let action = handle_key(&mut app, &client, "http://x", "s1", key(KeyCode::Char('r')))
             .await
             .unwrap();
         assert_eq!(action, Action::Continue);
-        assert!(app.state.lines.is_empty(), "no request leaves the client");
+        assert!(app.state.notes.is_empty(), "no request leaves the client");
     }
 
-    fn test_session() -> Session {
-        Session {
-            id: "s1".into(),
-            node: "n1".into(),
-            repo_url: None,
-            git_ref: None,
-            dir: "/tmp".into(),
-            model: "m".into(),
-            persona: None,
-            parent_id: None,
-            owner_id: "s1".into(),
-            permission: Permission::ReadWrite,
-            allowed_tools: "*".into(),
-            mcp_servers: "".into(),
-            state: SessionState::WaitingForInput,
-            interrupt_cause: None,
-            created_at_secs: 0,
-            prompt: None,
-            summary: None,
-        }
+    /// A lead `s1` with no crew, waiting for the reader.
+    fn lone_app() -> App {
+        let mut lead = view("s1", "s1", None, "lead");
+        lead.session.state = SessionState::WaitingForInput;
+        let mut crew = Crew::new("s1");
+        crew.set_sessions(&[lead], None, &[]);
+        App::new(crew.view(), "s1")
+    }
+
+    /// The Log of the root, followed as the Log view follows it.
+    fn root_log(app: &mut App) -> &mut SessionLog {
+        app.state.log.get_or_insert_with(|| SessionLog::new("s1"))
+    }
+
+    /// The rows of `log` as its Log view draws them.
+    fn rows_of(log: &SessionLog, width: usize) -> Vec<(LineKind, Vec<Span<'static>>)> {
+        let mut state = ClientState::new(CrewState::default());
+        state.log = Some(log.clone());
+        transcript_rows(&mut state, &log.id, width)
+    }
+
+    fn note_texts(state: &ClientState) -> Vec<&str> {
+        state.notes.iter().map(|note| note.text.as_str()).collect()
     }
 
     fn buffer_row_text(buffer: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
@@ -4112,11 +3804,11 @@ mod tests {
         use ratatui::backend::TestBackend;
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         // The transcript is the Log view; a root opens on the chat.
         app.view = View::Log;
         for i in 0..50 {
-            app.state.push_line(Line {
+            root_log(&mut app).push_line(Line {
                 kind: LineKind::Assistant,
                 text: format!("line {i}"),
                 at_ms: None,
@@ -4131,7 +3823,7 @@ mod tests {
         );
 
         for i in 50..60 {
-            app.state.push_line(Line {
+            root_log(&mut app).push_line(Line {
                 kind: LineKind::Assistant,
                 text: format!("line {i}"),
                 at_ms: None,
@@ -4149,13 +3841,14 @@ mod tests {
     fn draw_shows_a_diagram_and_follows_to_its_last_row() {
         use ratatui::backend::TestBackend;
 
-        // Layout: status row 0, output rows 1..=8 (inner 2..=7), input 9..=11.
+        // Layout: status row 0, crew line 1, output rows 2..=9 (inner 3..=8),
+        // input 10..=12.
         // The pane shows six transcript rows and the diagram is eleven, so
         // following has to land on its last row.
-        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
-        let mut app = App::new(test_session());
+        let mut terminal = Terminal::new(TestBackend::new(40, 13)).unwrap();
+        let mut app = lone_app();
         app.view = View::Log;
-        app.state.push_line(Line {
+        root_log(&mut app).push_line(Line {
             kind: LineKind::Assistant,
             text: "```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```".into(),
             at_ms: None,
@@ -4163,18 +3856,18 @@ mod tests {
         terminal.draw(|f| draw(f, &mut app)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..12).map(|y| buffer_row_text(buffer, y, 40)).collect();
+        let rows: Vec<String> = (0..13).map(|y| buffer_row_text(buffer, y, 40)).collect();
         let text = rows.join("\n");
         assert!(text.contains("│ End │"), "the box art must render: {text}");
         assert!(
-            rows[7].contains('└'),
+            rows[8].contains('└'),
             "following must end on the diagram's last row: {:?}",
-            rows[7]
+            rows[8]
         );
         // Every diagram row carries the transcript's blank gutter.
         let gutter = format!("│{BLANK_GUTTER}");
-        for (i, row) in rows[2..=7].iter().enumerate() {
-            assert!(row.starts_with(&gutter), "row {}: {row:?}", i + 2);
+        for (i, row) in rows[3..=8].iter().enumerate() {
+            assert!(row.starts_with(&gutter), "row {}: {row:?}", i + 3);
         }
     }
 
@@ -4183,8 +3876,8 @@ mod tests {
         use ratatui::backend::TestBackend;
 
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        let mut app = App::new(test_session());
-        app.state.activities.push(activity(
+        let mut app = lone_app();
+        root_log(&mut app).activities.push(activity(
             1_000,
             ActivityPhase::RequestSent {
                 model: "alpha".into(),
@@ -4250,14 +3943,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(action, Action::Continue);
-        assert!(app.state.lines.is_empty(), "Enter sends no message");
+        assert!(app.state.notes.is_empty(), "Enter sends no message");
 
         let action = handle_key(&mut app, &client, "http://x", "s1", key(KeyCode::Esc))
             .await
             .unwrap();
         assert_eq!(action, Action::Continue);
         assert_eq!(app.view, View::Crew, "Esc returns to Crew");
-        assert!(app.state.lines.is_empty(), "Esc did not interrupt the lead");
+        assert!(app.state.notes.is_empty(), "Esc did not interrupt the lead");
 
         app.open_member("c1");
         let control_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
@@ -4270,7 +3963,7 @@ mod tests {
     #[tokio::test]
     async fn paging_up_disables_follow_and_paging_to_the_bottom_resumes_it() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.follow = true;
         app.max_scroll = 100;
         app.viewport = 30;
@@ -4293,7 +3986,7 @@ mod tests {
 
     #[test]
     fn up_and_down_arrows_recall_submitted_inputs() {
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.history_submit("first message");
         app.history_submit("second message");
 
@@ -4315,7 +4008,7 @@ mod tests {
 
     #[test]
     fn history_keeps_the_last_entry_and_skips_duplicates() {
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         for i in 0..(MAX_HISTORY + 5) {
             app.history_submit(&format!("message {i}"));
         }
@@ -4338,7 +4031,7 @@ mod tests {
     #[tokio::test]
     async fn escape_interrupts_instead_of_exiting() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         let action = handle_key(
             &mut app,
             &client,
@@ -4351,7 +4044,7 @@ mod tests {
         assert_eq!(action, Action::Continue, "Esc must interrupt, not exit");
         assert!(
             app.state
-                .lines
+                .notes
                 .iter()
                 .any(|line| line.text.starts_with("interrupt failed")
                     || line.text.starts_with("request timed out")),
@@ -4362,7 +4055,7 @@ mod tests {
     #[tokio::test]
     async fn submitting_re_enables_follow() {
         let client = reqwest::Client::new();
-        let mut app = App::new(test_session());
+        let mut app = lone_app();
         app.follow = false;
 
         let action = submit_input(&mut app, &client, "http://x", "s1", false)
@@ -4375,33 +4068,36 @@ mod tests {
         );
     }
 
-    fn session_view(session: Session) -> SessionView {
-        SessionView {
-            session,
-            overview: Default::default(),
-        }
+    /// The crew of a root `s1` that waits on one builder child `c1`.
+    fn crew_view() -> CrewView {
+        let mut lead = view("s1", "s1", None, "lead");
+        lead.session.state = SessionState::WaitingForInput;
+        let mut child = view("c1", "s1", Some("s1"), "builder");
+        child.session.created_at_secs = 1;
+        let mut crew = Crew::new("s1");
+        crew.set_sessions(&[lead, child], None, &[]);
+        crew.view()
     }
 
-    /// An open root `s1` with one builder child `c1`, as the session list
-    /// serves them.
     fn crew_app() -> App {
-        let mut app = App::new(test_session());
-        let mut child = test_session();
-        child.id = "c1".into();
-        child.parent_id = Some("s1".into());
-        child.persona = Some("builder".into());
-        child.state = SessionState::Running;
-        let changed = apply_session_list(
-            &mut app,
-            &[session_view(test_session()), session_view(child)],
-        );
-        assert!(changed, "the first list fills the crew");
-        app
+        App::new(crew_view(), "s1")
+    }
+
+    fn text_item(id: &str, author: &str, at_ms: Option<u64>, text: &str) -> CrewFrame {
+        CrewFrame::Item(Item {
+            id: id.into(),
+            author: author.into(),
+            threads: vec![author.into()],
+            at_ms,
+            flow: None,
+            body: ItemBody::Text { text: text.into() },
+        })
     }
 
     #[test]
-    fn the_session_list_fills_the_crew_and_the_live_children() {
-        let mut app = crew_app();
+    fn a_root_opens_on_the_chat_and_a_child_on_its_thread_in_the_roots_tree() {
+        let app = crew_app();
+        assert_eq!((app.root_id(), app.view), ("s1", View::Chat));
         let names: Vec<&str> = app
             .state
             .crew
@@ -4409,87 +4105,173 @@ mod tests {
             .iter()
             .map(|member| member.name.as_str())
             .collect();
-        assert_eq!(names, vec!["Lead", "Builder"]);
-        assert_eq!(app.live_children, 1);
-        let mut child = test_session();
-        child.id = "c1".into();
-        child.parent_id = Some("s1".into());
-        child.persona = Some("builder".into());
-        child.state = SessionState::Running;
-        assert!(
-            !apply_session_list(
-                &mut app,
-                &[session_view(test_session()), session_view(child)]
-            ),
-            "the same list changes nothing"
-        );
+        assert_eq!(names, ["Lead", "Builder"]);
+
+        // `bosun open c1` reads the crew of c1's tree, whose root is s1.
+        let app = App::new(crew_view(), "c1");
+        assert_eq!(app.root_id(), "s1", "the reader talks to the root");
+        assert_eq!((app.view, app.picked.as_str()), (View::Thread, "c1"));
+        assert!(app.watching_child());
     }
 
     #[test]
-    fn tree_frames_feed_the_crew_and_each_members_log() {
+    fn the_log_reads_events_only_while_it_or_the_console_shows() {
         let mut app = crew_app();
-        let text = |role, text: &str| Event::Message {
-            at_ms: None,
-            message: Message {
-                role,
-                block: Block::Text { text: text.into() },
-            },
+        assert_eq!(app.log_target(), None, "the chat reads no events");
+        app.show_view(View::Log);
+        assert_eq!(app.log_target(), Some("s1"));
+        app.show_view(View::Crew);
+        app.move_pick(true);
+        assert_eq!(app.log_target(), None, "leaving the Log closes it");
+        app.show_view(View::Log);
+        assert_eq!(app.log_target(), Some("c1"), "the picked member's Log");
+        app.show_view(View::Tasks);
+        app.show_console = true;
+        assert_eq!(app.log_target(), Some("s1"), "the console reads the root's");
+        app.show_console = false;
+        assert_eq!(app.log_target(), None);
+    }
+
+    #[tokio::test]
+    async fn following_a_log_drops_it_when_the_reader_leaves() {
+        let client = reqwest::Client::new();
+        let mut app = crew_app();
+        let mut events = None;
+        app.show_view(View::Log);
+        // Nothing listens at the address, so the stream does not open, and
+        // the Log waits for the next try.
+        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events).await;
+        assert_eq!(
+            app.state.log.as_ref().map(|log| log.id.as_str()),
+            Some("s1")
+        );
+        assert!(events.is_none());
+
+        app.show_view(View::Chat);
+        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events).await;
+        assert_eq!(app.state.log, None, "the Log is closed and dropped");
+    }
+
+    #[test]
+    fn crew_frames_feed_the_crew_and_log_frames_the_log() {
+        let mut app = crew_app();
+        let crew = |name: &str, data: &str| SseEvent {
+            event: Some(name.into()),
+            data: data.into(),
         };
-        assert!(
-            app.state
-                .apply_frame(1, Some("c1"), &text(Role::Assistant, "built"))
-        );
-        assert!(
-            app.state
-                .apply_frame(2, Some("s1"), &text(Role::User, "go"))
-        );
-        assert!(
-            !app.state
-                .apply_frame(2, Some("c1"), &text(Role::Assistant, "again")),
-            "a replayed seq is skipped whichever session wrote it"
-        );
-        assert_eq!(app.state.crew.items.len(), 2);
+        let frame = crew_frame(&crew("delta", r#"{"member":"s1","text":"hel"}"#)).unwrap();
+        app.state.crew.apply(frame);
+        assert_eq!(app.state.crew.live["s1"], "hel");
+        assert_eq!(crew_frame(&crew("ended", "{}")), Some(CrewFrame::Ended));
         assert_eq!(
-            app.state.lines,
-            vec![Line {
-                kind: LineKind::User,
-                text: "go".into(),
-                at_ms: None,
-            }],
-            "the root's log holds the root's own rows"
+            crew_frame(&SseEvent {
+                event: None,
+                data: "{}".into()
+            }),
+            None,
+            "a crew frame is named"
         );
-        let child_log = row_texts(&transcript_rows(&mut app.state, "c1", 40));
-        assert_eq!(child_log.len(), 1, "the child's log holds its row");
-        assert!(child_log[0].contains("built"), "{child_log:?}");
-        assert_eq!(app.state.last_seq, 2);
+
+        let log = root_log(&mut app);
+        apply_log_sse(
+            log,
+            &SseEvent {
+                event: None,
+                data: r#"{"seq":3,"event":{"kind":"state","state":"waiting_for_input"}}"#.into(),
+            },
+        );
+        assert_eq!(log.last_seq, 3);
+        let rows = row_texts(&transcript_rows(&mut app.state, "s1", 60));
+        assert!(rows[0].contains("state: waiting_for_input"), "{rows:?}");
+        assert!(
+            transcript_rows(&mut app.state, "c1", 60).is_empty(),
+            "another member's Log is not open"
+        );
     }
 
     #[test]
-    fn the_roots_delta_streams_into_the_chat_and_the_roots_log() {
+    fn the_roots_log_draws_the_clients_notes_among_its_rows_by_time() {
         let mut app = crew_app();
-        apply_sse(
-            &mut app.state,
-            &SseEvent {
-                event: None,
-                data: r#"{"delta":"hel","session_id":"s1"}"#.into(),
-            },
-        );
-        assert_eq!(app.state.crew.chat_delta.as_deref(), Some("hel"));
-        assert_eq!(app.state.pending_delta.as_deref(), Some("hel"));
-        apply_sse(
-            &mut app.state,
-            &SseEvent {
-                event: None,
-                data: r#"{"seq":3,"session_id":"c1","event":{"kind":"state","state":"waiting_for_input"}}"#.into(),
-            },
-        );
-        assert_eq!(
-            app.state.crew.members[1].session_state,
-            SessionState::WaitingForInput
-        );
+        let line = |text: &str, at_ms| Line {
+            kind: LineKind::Assistant,
+            text: text.into(),
+            at_ms,
+        };
+        let log = root_log(&mut app);
+        log.push_line(line("first", Some(1_000)));
+        log.push_line(line("untimed", None));
+        log.push_line(line("third", Some(3_000)));
+        let note = |text: &str, at_ms| Line {
+            kind: LineKind::Status,
+            text: text.into(),
+            at_ms: Some(at_ms),
+        };
+        app.state.notes = vec![note("between", 2_000), note("last", 4_000)];
+
+        let rows = row_texts(&transcript_rows(&mut app.state, "s1", 60));
+        let order: Vec<&str> = ["first", "untimed", "between", "third", "last"]
+            .into_iter()
+            .filter(|text| rows.iter().any(|row| row.contains(text)))
+            .collect();
+        assert_eq!(order.len(), 5, "{rows:?}");
+        let position = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap();
         assert!(
-            app.state.lines.is_empty(),
-            "a child's state is not the log's"
+            position("first") < position("untimed")
+                && position("untimed") < position("between")
+                && position("between") < position("third")
+                && position("third") < position("last"),
+            "{rows:?}"
+        );
+        app.show_view(View::Crew);
+        app.move_pick(true);
+        assert!(
+            transcript_rows(&mut app.state, "c1", 60).is_empty(),
+            "a child's Log holds no notes"
+        );
+    }
+
+    #[test]
+    fn a_members_live_paragraph_draws_in_its_thread() {
+        let mut app = crew_app();
+        app.state
+            .crew
+            .apply(CrewFrame::Delta(crate::crew_state::Delta {
+                member: "c1".into(),
+                text: "parsing the".into(),
+            }));
+        app.open_member("c1");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rows = screen_text(&terminal, 60, 12);
+        assert!(
+            rows.iter().any(|row| row.contains("parsing the")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_line_draws_the_leads_status_and_its_elapsed() {
+        let mut app = crew_app();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 8)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let status = screen_text(&terminal, 140, 8)[0].clone();
+        assert!(
+            status.starts_with("session s1 · m · waiting on 1 · read_write · connecting"),
+            "{status}"
+        );
+
+        let root = &mut app.state.crew.members[0];
+        root.status.state = MemberState::Working;
+        root.status.since_ms = Some(10_000);
+        assert_eq!(elapsed_secs(root, 14_500), Some(4));
+        root.status.since_ms = None;
+        assert_eq!(elapsed_secs(root, 14_500), None, "no activity, no counter");
+        root.status.state = MemberState::Idle;
+        root.status.since_ms = Some(10_000);
+        assert_eq!(
+            elapsed_secs(root, 14_500),
+            None,
+            "only a working lead counts"
         );
     }
 
@@ -4578,7 +4360,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(app.view, View::Chat);
-        assert!(app.state.lines.is_empty(), "no key reached the session");
+        assert!(app.state.notes.is_empty(), "no key reached the session");
     }
 
     #[tokio::test]
@@ -4593,7 +4375,9 @@ mod tests {
             false,
             &json!({"files": [{"path": "a", "op": "edited"}, {"path": "b", "op": "created"}]}),
         );
-        app.state.crew.set_files(files);
+        for file in files {
+            app.state.crew.apply(CrewFrame::File(file));
+        }
         app.show_view(View::Files);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         for _ in 0..3 {
@@ -4611,7 +4395,7 @@ mod tests {
             .unwrap();
         assert!(!app.file_detail, "Esc closes the diff");
         assert!(
-            app.state.lines.is_empty(),
+            app.state.notes.is_empty(),
             "Esc did not interrupt the session"
         );
     }
@@ -4637,25 +4421,12 @@ mod tests {
             // Emoji and CJK take two cells each, so a row cut by its
             // character count is wider than the pane, and wraps when drawn.
             let text = format!("post {n} {}", "✅ 完了 ".repeat(40));
-            let event = Event::Message {
-                at_ms: Some(1_700_000_000_000 + n),
-                message: Message {
-                    role: Role::Assistant,
-                    block: Block::Text { text },
-                },
-            };
-            app.state.apply_frame(n as i64 + 1, Some("s1"), &event);
+            let id = (n + 1).to_string();
+            let frame = text_item(&id, "s1", Some(1_700_000_000_000 + n), &text);
+            app.state.crew.apply(frame);
         }
-        let event = Event::Message {
-            at_ms: Some(1_700_000_001_000),
-            message: Message {
-                role: Role::Assistant,
-                block: Block::Text {
-                    text: "the newest line".into(),
-                },
-            },
-        };
-        app.state.apply_frame(100, Some("s1"), &event);
+        let frame = text_item("100", "s1", Some(1_700_000_001_000), "the newest line");
+        app.state.crew.apply(frame);
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let rows = screen_text(&terminal, 60, 20);
