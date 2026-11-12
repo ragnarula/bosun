@@ -19,6 +19,8 @@ use bosun_agent::agent_loop::spawn_loop;
 use bosun_agent::provider::Provider;
 use bosun_common::config::PersonaConfig;
 use bosun_store::store::Store;
+use futures_util::Stream;
+use futures_util::stream;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -216,6 +218,20 @@ impl DeltaSink for LiveSink {
     }
 }
 
+/// The texts a loop broadcasts to `receiver`, until the loop ends. A lagged
+/// receiver skips what it missed.
+pub fn live_output(receiver: broadcast::Receiver<String>) -> impl Stream<Item = String> + Send {
+    stream::unfold(receiver, |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(text) => return Some((text, receiver)),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -267,6 +283,18 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn live_output_skips_what_a_lagged_receiver_missed_and_ends_with_the_loop() {
+        use futures_util::StreamExt;
+
+        let (sender, receiver) = broadcast::channel(2);
+        for text in ["a", "b", "c"] {
+            sender.send(text.to_string()).unwrap();
+        }
+        drop(sender);
+        let texts: Vec<String> = live_output(receiver).collect().await;
+        assert_eq!(texts, ["b", "c"]);
+    }
     #[tokio::test]
     async fn start_then_interrupt_and_stop() {
         let dir = tempdir().unwrap();

@@ -44,6 +44,7 @@ use crate::api::EVENTS_POLL_INTERVAL;
 use crate::api::HISTORY_PAGE_MAX;
 use crate::api::persona_summaries;
 use crate::api::session_view;
+use crate::loops::live_output;
 
 /// How often a crew stream reads the tree's events, and its session rows.
 #[derive(Debug, Clone, Copy)]
@@ -228,28 +229,21 @@ enum Live {
     },
 }
 
-/// The live output of `member`'s loop. A lagged receiver skips what it
-/// missed.
-fn live_output(member: String, receiver: broadcast::Receiver<String>) -> BoxStream<'static, Live> {
-    stream::unfold(Some((member, receiver)), |open| async move {
-        let (member, mut receiver) = open?;
-        loop {
-            match receiver.recv().await {
-                Ok(text) => {
-                    let delta = Live::Delta {
-                        member: member.clone(),
-                        text,
-                    };
-                    return Some((delta, Some((member, receiver))));
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Some((Live::Closed { member }, None));
-                }
-            }
-        }
-    })
-    .boxed()
+/// The live output of `member`'s loop, then `Closed` when the loop ends.
+fn member_output(
+    member: String,
+    receiver: broadcast::Receiver<String>,
+) -> BoxStream<'static, Live> {
+    let closed = Live::Closed {
+        member: member.clone(),
+    };
+    live_output(receiver)
+        .map(move |text| Live::Delta {
+            member: member.clone(),
+            text,
+        })
+        .chain(stream::once(async { closed }))
+        .boxed()
 }
 
 /// What woke the follower.
@@ -437,7 +431,7 @@ impl CrewFollower {
                 continue;
             }
             if let Some(receiver) = self.state.loops.subscribe(&id) {
-                self.live.push(live_output(id.clone(), receiver));
+                self.live.push(member_output(id.clone(), receiver));
                 self.live_members.insert(id);
             }
         }

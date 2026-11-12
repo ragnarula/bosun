@@ -91,6 +91,7 @@ use crate::avatars::AvatarError;
 use crate::avatars::normalize_picture;
 use crate::commands::CommandQueue;
 use crate::loops::AgentRegistry;
+use crate::loops::live_output;
 use crate::mcp_manager::McpManager;
 use crate::mcp_oauth::McpOAuthContext;
 use crate::mcp_oauth::McpOAuthError;
@@ -697,8 +698,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/persona", post(switch_persona))
         .route("/sessions/{id}/model-calls", get(session_model_calls))
         .route("/sessions/{id}/events", get(events))
-        .route("/sessions/{id}/tree-events", get(tree_events))
-        .route("/sessions/{id}/tree-history", get(tree_history))
         .route("/sessions/{id}/history", get(history))
         .route("/api/v1/sessions", get(client_sessions))
         .route("/api/v1/sessions/{id}/crew", get(crate::crew::crew))
@@ -2359,40 +2358,6 @@ async fn history(
     }))
 }
 
-/// The tree's events before `before`, a page of the crew's messages at a time,
-/// for a client that opened `tree-events` with `tail=` and is reading back.
-/// Each event names the session that wrote it.
-#[instrument(skip(state))]
-async fn tree_history(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<HistoryQuery>,
-) -> Result<Json<HistoryPage>, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
-        return Err(ApiError::SessionNotFound { id });
-    };
-    let messages = query
-        .messages
-        .unwrap_or(HISTORY_PAGE_DEFAULT)
-        .min(HISTORY_PAGE_MAX);
-    let page = state
-        .store
-        .scoped_events_page(
-            EventScope::Tree(session.owner_id),
-            Some(query.before),
-            messages,
-        )
-        .await?;
-    Ok(Json(HistoryPage {
-        events: page
-            .events
-            .into_iter()
-            .map(|event| json!({ "seq": event.seq, "session_id": event.session_id, "event": event.event }))
-            .collect(),
-        more: page.more,
-    }))
-}
-
 /// SSE stream for a session: durable store events replayed from `after`, then
 /// live text deltas from the loop's broadcast channel. While the stream is
 /// open the store is polled for new durable events, so a client that joined
@@ -2407,40 +2372,18 @@ async fn events(
     if state.store.get_session(&id).await?.is_none() {
         return Err(ApiError::SessionNotFound { id });
     }
-    scoped_stream(state, EventScope::Session(id.clone()), id, query, &headers).await
+    session_stream(state, id, query, &headers).await
 }
 
-/// SSE stream for the whole tree the session belongs to: the same replay,
-/// polling and resume as one session's stream, over every session the tree's
-/// root owns. Each durable frame names the session that wrote it, and the
-/// root's live text deltas arrive with the root's id. A crew is followed on
-/// one connection, whatever members join it while the stream is open.
-#[instrument(skip(state))]
-async fn tree_events(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<EventsQuery>,
-    headers: HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
-        return Err(ApiError::SessionNotFound { id });
-    };
-    let root = session.owner_id;
-    scoped_stream(state, EventScope::Tree(root.clone()), root, query, &headers).await
-}
-
-/// The stream `events` and `tree_events` serve: `scope`'s durable events,
-/// then live deltas from `live_id`'s loop.
-async fn scoped_stream(
+/// The stream `events` serves: session `id`'s durable events, then live
+/// deltas from its loop.
+async fn session_stream(
     state: Arc<AppState>,
-    scope: EventScope,
-    live_id: String,
+    id: String,
     query: EventsQuery,
     headers: &HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
-    // A tree's frames name their session; one session's frames stay as they
-    // were before trees were streamed.
-    let tagged = matches!(scope, EventScope::Tree(_));
+    let scope = EventScope::Session(id.clone());
     // The explicit `after=` cursor wins; otherwise resume from the
     // `Last-Event-ID` header, which EventSource sends automatically on
     // reconnect with the seq of the last durable frame it received.
@@ -2476,11 +2419,7 @@ async fn scoped_stream(
     };
     let last_seq = read_to.unwrap_or(cursor.unwrap_or(0));
     let replay = stream::iter(history.into_iter().map(Ok))
-        .chain(stream::iter(
-            replayed
-                .into_iter()
-                .map(move |event| durable_frame(event, tagged)),
-        ))
+        .chain(stream::iter(replayed.into_iter().map(durable_frame)))
         .boxed();
 
     // Polls the store for durable events past the last emitted seq. Events
@@ -2495,7 +2434,7 @@ async fn scoped_stream(
             if let Ok(read) = store.scoped_events_after(scope.clone(), last_seq).await {
                 for event in read.events {
                     if event.seq > last_seq {
-                        frames.push(durable_frame(event, tagged));
+                        frames.push(durable_frame(event));
                     }
                 }
                 last_seq = read.last_seq.unwrap_or(last_seq).max(last_seq);
@@ -2506,27 +2445,14 @@ async fn scoped_stream(
     .flatten()
     .boxed();
 
-    let live = match state.loops.subscribe(&live_id) {
-        Some(rx) => stream::unfold((rx, live_id), move |(mut rx, live_id)| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(text) => {
-                        let payload = if tagged {
-                            json!({ "delta": text, "session_id": live_id })
-                        } else {
-                            json!({ "delta": text })
-                        };
-                        let event = SseEvent::default()
-                            .json_data(&payload)
-                            .expect("serializing a json value cannot fail");
-                        return Some((Ok::<_, Infallible>(event), (rx, live_id)));
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-                }
-            }
-        })
-        .boxed(),
+    let live = match state.loops.subscribe(&id) {
+        Some(receiver) => live_output(receiver)
+            .map(|text| {
+                Ok(SseEvent::default()
+                    .json_data(json!({ "delta": text }))
+                    .expect("serializing a json value cannot fail"))
+            })
+            .boxed(),
         None => stream::empty().boxed(),
     };
 
@@ -2546,20 +2472,11 @@ fn history_frame(before: Option<i64>, more: bool) -> SseEvent {
 /// One durable frame: the seq in the SSE id and in the payload, so a client
 /// reconnecting with `after=` or `Last-Event-ID` resumes exactly where it
 /// left off.
-fn durable_frame(event: ScopedEvent, tagged: bool) -> Result<SseEvent, Infallible> {
-    let ScopedEvent {
-        seq,
-        session_id,
-        event,
-    } = event;
-    let payload = if tagged {
-        json!({ "seq": seq, "session_id": session_id, "event": event })
-    } else {
-        json!({ "seq": seq, "event": event })
-    };
+fn durable_frame(event: ScopedEvent) -> Result<SseEvent, Infallible> {
+    let ScopedEvent { seq, event, .. } = event;
     Ok(SseEvent::default()
         .id(seq.to_string())
-        .json_data(&payload)
+        .json_data(json!({ "seq": seq, "event": event }))
         .expect("serializing a json value cannot fail"))
 }
 
@@ -7015,101 +6932,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(old.iter().all(|view| view.get("status").is_none()));
-    }
-
-    #[tokio::test]
-    async fn tree_stream_replays_every_members_events_with_their_session() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root")).await.unwrap();
-        store
-            .create_session(&child_session("kid", "root"))
-            .await
-            .unwrap();
-        store.create_session(&session("other")).await.unwrap();
-        for (id, text) in [("root", "go"), ("other", "elsewhere"), ("kid", "done")] {
-            store
-                .append_message(id, Role::User, &Block::Text { text: text.into() })
-                .await
-                .unwrap();
-        }
-
-        // Asked for from the child, the stream still covers the whole tree.
-        let frames = read_sse_frames(
-            client
-                .get(format!("http://{addr}/sessions/kid/tree-events"))
-                .send()
-                .await
-                .unwrap(),
-            |frames| frames.len() >= 2,
-        )
-        .await;
-        let read: Vec<(i64, &str)> = frames
-            .iter()
-            .map(|frame| {
-                (
-                    frame.data["seq"].as_i64().unwrap(),
-                    frame.data["session_id"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(read, [(1, "root"), (3, "kid")]);
-        assert_eq!(frames[1].id.as_deref(), Some("3"), "the sse id is the seq");
-
-        // A member that writes after the stream opened reaches it by the poll.
-        let response = client
-            .get(format!("http://{addr}/sessions/root/tree-events?after=3"))
-            .send()
-            .await
-            .unwrap();
-        store
-            .append_message(
-                "kid",
-                Role::Assistant,
-                &Block::Text {
-                    text: "more".into(),
-                },
-            )
-            .await
-            .unwrap();
-        let frames = read_sse_frames(response, |frames| !frames.is_empty()).await;
-        assert_eq!(frames[0].data["session_id"], "kid");
-        assert_eq!(frames[0].data["event"]["message"]["block"]["text"], "more");
-    }
-
-    #[tokio::test]
-    async fn tree_history_pages_the_crews_messages_back() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
-        store
-            .create_session(&child_session("kid", "root"))
-            .await
-            .unwrap();
-        for id in ["root", "kid", "root"] {
-            store
-                .append_message(id, Role::User, &Block::Text { text: id.into() })
-                .await
-                .unwrap();
-        }
-
-        let page: serde_json::Value = reqwest::get(format!(
-            "http://{addr}/sessions/root/tree-history?before=3&messages=5"
-        ))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-        assert_eq!(page["more"], false);
-        assert_eq!(page["events"][0]["session_id"], "root");
-        assert_eq!(page["events"][1]["session_id"], "kid");
-        assert_eq!(page["events"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
