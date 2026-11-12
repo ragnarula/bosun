@@ -35,9 +35,12 @@ use bosun_agent::agent_loop::RESTART_REPORT_TEXT;
 use bosun_agent::agent_loop::author_child_event;
 use bosun_agent::provider::Provider;
 use bosun_common::config::PersonaConfig;
+use bosun_common::crew::RootQuestion;
 use bosun_common::crew::SessionWithStatus;
+use bosun_common::crew::TreeCard;
 use bosun_common::crew::USER_REJECTED_TEXT;
 use bosun_common::crew::sessions_with_status;
+use bosun_common::crew::tree_cards;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
@@ -700,6 +703,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/events", get(events))
         .route("/sessions/{id}/history", get(history))
         .route("/api/v1/sessions", get(client_sessions))
+        .route("/api/v1/trees", get(trees))
         .route("/api/v1/sessions/{id}/crew", get(crate::crew::crew))
         .route(
             "/api/v1/sessions/{id}/crew/stream",
@@ -983,23 +987,45 @@ async fn client_sessions(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SessionWithStatus>>, ApiError> {
     let views = session_views(&state).await?;
-    let mut origins = HashMap::new();
-    for view in &views {
+    let questions = root_questions(&state, &views).await?;
+    Ok(Json(sessions_with_status(
+        views,
+        state.default_persona.as_deref(),
+        &questions,
+    )))
+}
+
+/// One card per session tree, newest first, as Home draws them.
+#[instrument(skip(state))]
+async fn trees(State(state): State<Arc<AppState>>) -> Result<Json<Vec<TreeCard>>, ApiError> {
+    let views = session_views(&state).await?;
+    let questions = root_questions(&state, &views).await?;
+    let personas = crate::crew::persona_looks(&state).await?;
+    Ok(Json(tree_cards(
+        &views,
+        state.default_persona.as_deref(),
+        &personas,
+        &questions,
+    )))
+}
+
+/// The open question of each root in `views` that asks the reader, by root
+/// id.
+async fn root_questions(
+    state: &AppState,
+    views: &[SessionView],
+) -> Result<HashMap<String, RootQuestion>, ApiError> {
+    let mut questions = HashMap::new();
+    for view in views {
         let root = &view.session.id;
         if view.session.parent_id.is_some() || !view.overview.asking {
             continue;
         }
-        if let Some(newest) = state.store.newest_message_event(root).await?
-            && let Some(origin) = crate::crew::open_question_origin(&newest.event, root)
-        {
-            origins.insert(root.clone(), origin);
+        if let Some(question) = crate::push::question(&state.store, root).await? {
+            questions.insert(root.clone(), question);
         }
     }
-    Ok(Json(sessions_with_status(
-        views,
-        state.default_persona.as_deref(),
-        &origins,
-    )))
+    Ok(questions)
 }
 
 /// Every repository the sessions work in.
@@ -6932,6 +6958,61 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(old.iter().all(|view| view.get("status").is_none()));
+    }
+
+    #[tokio::test]
+    async fn the_trees_route_gives_each_tree_a_card_with_the_question_its_root_stored() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let mut root = session("root");
+        root.state = SessionState::WaitingForInput;
+        store.create_session(&root).await.unwrap();
+        let mut kid = child_session("kid", "root");
+        kid.state = SessionState::WaitingForInput;
+        kid.created_at_secs += 1;
+        store.create_session(&kid).await.unwrap();
+        let mut busy = session("busy");
+        busy.created_at_secs += 10;
+        store.create_session(&busy).await.unwrap();
+        store
+            .append_message(
+                "root",
+                Role::Assistant,
+                &Block::Ask {
+                    message: "Which one?\nThe first or the second.".into(),
+                    options: vec![],
+                    child_id: Some("kid".into()),
+                    answer: None,
+                    origin: Some("kid".into()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let cards: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/api/v1/trees"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let groups: Vec<(&str, &str)> = cards
+            .iter()
+            .map(|card| {
+                (
+                    card["root"]["id"].as_str().unwrap(),
+                    card["group"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(groups, vec![("busy", "working"), ("root", "needs_you")]);
+        assert_eq!(
+            cards[1]["question"],
+            json!({ "origin": "kid", "caption": "Which one?" })
+        );
+        assert_eq!(cards[1]["members"][1]["status"]["word"], "asks you");
+        assert_eq!(cards[0]["question"], serde_json::Value::Null);
     }
 
     #[tokio::test]

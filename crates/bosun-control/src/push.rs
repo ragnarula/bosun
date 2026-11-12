@@ -11,8 +11,9 @@ use anyhow::Context;
 use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bosun_common::crew::RootQuestion;
+use bosun_common::crew::open_question;
 use bosun_common::error::ErrorExt;
-use bosun_common::session::Block;
 use bosun_common::session::Session;
 use bosun_common::session::SessionOverview;
 use bosun_common::session::SessionState;
@@ -474,19 +475,13 @@ async fn live_members(store: &Store) -> Result<Vec<(Session, SessionOverview)>, 
     Ok(members)
 }
 
-/// The root's unanswered question, when its newest message is one.
-async fn question(store: &Store, root: &str) -> Option<String> {
-    match store.last_message(root).await {
-        Ok(Some(message)) => match message.block {
-            Block::Ask {
-                message,
-                answer: None,
-                ..
-            } => Some(message),
-            _ => None,
-        },
-        _ => None,
-    }
+/// The question the root `root` puts to the reader, when its newest message
+/// is an unanswered ask.
+pub async fn question(store: &Store, root: &str) -> Result<Option<RootQuestion>, StoreError> {
+    Ok(store
+        .newest_message_event(root)
+        .await?
+        .and_then(|newest| open_question(&newest.event, root)))
 }
 
 /// Reads the trees every `POLL_INTERVAL` while any browser is subscribed, and
@@ -530,7 +525,11 @@ pub async fn run(store: Store) {
                     continue;
                 };
                 let asked = match trigger {
-                    Trigger::Question => question(&store, &tree).await,
+                    Trigger::Question => question(&store, &tree)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|question| question.message),
                     Trigger::TasksComplete => None,
                 };
                 let notice = notice(root, trigger, asked.as_deref());

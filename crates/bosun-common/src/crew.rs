@@ -23,6 +23,7 @@ use crate::session::Session;
 use crate::session::SessionOverview;
 use crate::session::SessionState;
 use crate::session::SessionView;
+use crate::session::TaskCounts;
 
 /// The durable line a rejected question leaves in the transcript. Styled as a
 /// user action note by both clients (mirror the literal in
@@ -510,49 +511,198 @@ fn question_route(members: &[Member], root_id: &str, origin: &str) -> Option<Que
     })
 }
 
-/// Each session with its status. `origins` maps a root that asks the reader
-/// to the member whose question it is.
+/// The question a root's newest message puts to the reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootQuestion {
+    /// The member whose own question it is.
+    pub origin: String,
+    pub message: String,
+}
+
+/// The question the root `root` puts to the reader, when its newest message
+/// `event` is an ask with no answer.
+pub fn open_question(event: &Event, root: &str) -> Option<RootQuestion> {
+    let Event::Message { message, .. } = event else {
+        return None;
+    };
+    let Block::Ask {
+        message,
+        answer: None,
+        origin,
+        child_id,
+        ..
+    } = &message.block
+    else {
+        return None;
+    };
+    Some(RootQuestion {
+        origin: ask_origin(origin.as_deref(), child_id.as_deref(), root).to_string(),
+        message: message.clone(),
+    })
+}
+
+/// The first line of a question, for a one-line notice.
+fn question_caption(message: &str) -> String {
+    clip(
+        message.lines().next().unwrap_or_default(),
+        QUESTION_CAPTION_CHARS,
+    )
+}
+
+fn member_names(members: &[Member]) -> Vec<MemberName> {
+    members
+        .iter()
+        .map(|member| MemberName {
+            id: member.id.clone(),
+            name: member.name.clone(),
+        })
+        .collect()
+}
+
+/// The members of tree `root_id`, as `crew_members` gives them, with the
+/// status that `question`, the root's open question, gives each.
+fn tree_members(
+    root_id: &str,
+    views: &[SessionView],
+    default_persona: Option<&str>,
+    personas: &[PersonaLook],
+    question: Option<&RootQuestion>,
+) -> Vec<Member> {
+    let mut members = crew_members(root_id, views, default_persona, personas);
+    let Some(route) =
+        question.and_then(|question| question_route(&members, root_id, &question.origin))
+    else {
+        return members;
+    };
+    let names = member_names(&members);
+    for member in &mut members {
+        let Some(view) = views.iter().find(|view| view.session.id == member.id) else {
+            continue;
+        };
+        member.status = member_status(
+            &view.session,
+            &view.overview,
+            Some(&route),
+            live_children(views, &member.id),
+            &names,
+        );
+    }
+    members
+}
+
+/// Each session with its status. `questions` holds, by root id, each root's
+/// open question.
 pub fn sessions_with_status(
     views: Vec<SessionView>,
     default_persona: Option<&str>,
-    origins: &HashMap<String, String>,
+    questions: &HashMap<String, RootQuestion>,
 ) -> Vec<SessionWithStatus> {
-    let mut trees: HashMap<&str, (Vec<MemberName>, Option<QuestionRoute>)> = HashMap::new();
+    let mut trees: HashMap<&str, Vec<Member>> = HashMap::new();
     for view in &views {
         let root = view.session.owner_id.as_str();
-        if trees.contains_key(root) {
-            continue;
+        if !trees.contains_key(root) {
+            let members = tree_members(root, &views, default_persona, &[], questions.get(root));
+            trees.insert(root, members);
         }
-        let members = crew_members(root, &views, default_persona, &[]);
-        let names = members
-            .iter()
-            .map(|member| MemberName {
-                id: member.id.clone(),
-                name: member.name.clone(),
-            })
-            .collect();
-        let route = origins
-            .get(root)
-            .and_then(|origin| question_route(&members, root, origin));
-        trees.insert(root, (names, route));
     }
     let statuses: Vec<MemberStatus> = views
         .iter()
         .map(|view| {
-            let (names, route) = &trees[view.session.owner_id.as_str()];
-            member_status(
-                &view.session,
-                &view.overview,
-                route.as_ref(),
-                live_children(&views, &view.session.id),
-                names,
-            )
+            trees[view.session.owner_id.as_str()]
+                .iter()
+                .find(|member| member.id == view.session.id)
+                .expect("a tree's members hold every session it owns")
+                .status
+                .clone()
         })
         .collect();
     views
         .into_iter()
         .zip(statuses)
         .map(|(view, status)| SessionWithStatus { view, status })
+        .collect()
+}
+
+/// Which group Home shows a tree in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeGroup {
+    /// The root asks the reader. A child's question reaches the reader
+    /// through the root.
+    NeedsYou,
+    /// A member is running or being created.
+    Working,
+    Idle,
+}
+
+/// The reader's open question in a tree, as a Home card names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeQuestion {
+    /// The member whose own question it is.
+    pub origin: String,
+    /// The question's first line.
+    pub caption: String,
+}
+
+/// One session tree as Home shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TreeCard {
+    pub root: Member,
+    /// The root first, then the others in the order they were created.
+    pub members: Vec<Member>,
+    pub group: TreeGroup,
+    pub question: Option<TreeQuestion>,
+    /// The root's task list, counted.
+    pub tasks: TaskCounts,
+    /// The summed cost of every member.
+    pub cost: f64,
+}
+
+/// One card per tree whose root `views` holds, newest first. `questions`
+/// holds, by root id, each root's open question.
+pub fn tree_cards(
+    views: &[SessionView],
+    default_persona: Option<&str>,
+    personas: &[PersonaLook],
+    questions: &HashMap<String, RootQuestion>,
+) -> Vec<TreeCard> {
+    let mut roots: Vec<&SessionView> = views
+        .iter()
+        .filter(|view| view.session.parent_id.is_none())
+        .collect();
+    roots.sort_by(|a, b| {
+        (b.session.created_at_secs, &b.session.id).cmp(&(a.session.created_at_secs, &a.session.id))
+    });
+    roots
+        .into_iter()
+        .map(|root| {
+            let id = root.session.id.as_str();
+            let question = questions.get(id);
+            let members = tree_members(id, views, default_persona, personas, question);
+            let group = if root.overview.asking {
+                TreeGroup::NeedsYou
+            } else if members.iter().any(|member| {
+                matches!(
+                    member.session_state,
+                    SessionState::Running | SessionState::Creating
+                )
+            }) {
+                TreeGroup::Working
+            } else {
+                TreeGroup::Idle
+            };
+            TreeCard {
+                root: members[0].clone(),
+                cost: members.iter().map(|member| member.cost).sum(),
+                group,
+                question: question.map(|question| TreeQuestion {
+                    origin: question.origin.clone(),
+                    caption: question_caption(&question.message),
+                }),
+                tasks: root.overview.tasks,
+                members,
+            }
+        })
         .collect()
 }
 
@@ -1067,13 +1217,7 @@ impl Crew {
         }
         self.sessions = tree;
         let changed = members != self.members;
-        self.names = members
-            .iter()
-            .map(|member| MemberName {
-                id: member.id.clone(),
-                name: member.name.clone(),
-            })
-            .collect();
+        self.names = member_names(&members);
         self.members = members;
         self.refresh_members() || changed
     }
@@ -1107,10 +1251,7 @@ impl Crew {
             item_id: question.item_id.clone(),
             origin: question.origin.clone(),
             path: path_to_root(&self.members, &question.origin),
-            caption: clip(
-                message.lines().next().unwrap_or_default(),
-                QUESTION_CAPTION_CHARS,
-            ),
+            caption: question_caption(message),
         })
     }
 
@@ -3074,7 +3215,11 @@ mod tests {
         leaf.session.state = SessionState::WaitingForInput;
         leaf.session.created_at_secs = 2;
         let other = view("other", "other", None, "lead");
-        let origins = HashMap::from([("root".to_string(), "leaf".to_string())]);
+        let question = |origin: &str| RootQuestion {
+            origin: origin.into(),
+            message: "Which one?".into(),
+        };
+        let origins = HashMap::from([("root".to_string(), question("leaf"))]);
         let listed = sessions_with_status(vec![other, leaf, root, mid], None, &origins);
         let words: Vec<(&str, StateWord, &str)> = listed
             .iter()
@@ -3100,13 +3245,147 @@ mod tests {
             ],
             "each session keeps its place, and the names number within a tree"
         );
-        let own = HashMap::from([("root".to_string(), "root".to_string())]);
+        let own = HashMap::from([("root".to_string(), question("root"))]);
         let mut asking = view("root", "root", None, "lead");
         asking.overview.asking = true;
         let listed = sessions_with_status(vec![asking], None, &own);
         assert_eq!(
             listed[0].status.caption, "asks you",
             "the root's own question"
+        );
+    }
+
+    fn waiting(id: &str, owner: &str, parent: Option<&str>, created_at_secs: i64) -> SessionView {
+        let mut view = view(id, owner, parent, "builder");
+        view.session.state = SessionState::WaitingForInput;
+        view.session.created_at_secs = created_at_secs;
+        view
+    }
+
+    fn groups(cards: &[TreeCard]) -> Vec<(&str, TreeGroup)> {
+        cards
+            .iter()
+            .map(|card| (card.root.id.as_str(), card.group))
+            .collect()
+    }
+
+    #[test]
+    fn home_has_one_card_per_tree_in_the_group_of_what_it_needs() {
+        let mut asks = waiting("asks", "asks", None, 10);
+        asks.overview.asking = true;
+        let asks_leaf = waiting("asks-leaf", "asks", Some("asks"), 11);
+        let busy = waiting("busy", "busy", None, 20);
+        let mut busy_child = waiting("busy-child", "busy", Some("busy"), 21);
+        busy_child.session.state = SessionState::Running;
+        let quiet = waiting("quiet", "quiet", None, 5);
+        let questions = HashMap::from([(
+            "asks".to_string(),
+            RootQuestion {
+                origin: "asks-leaf".into(),
+                message: format!("Which one?\n{}", "more ".repeat(10)),
+            },
+        )]);
+        let cards = tree_cards(
+            &[asks_leaf, busy_child, quiet, asks, busy],
+            None,
+            &[],
+            &questions,
+        );
+        assert_eq!(
+            groups(&cards),
+            vec![
+                ("busy", TreeGroup::Working),
+                ("asks", TreeGroup::NeedsYou),
+                ("quiet", TreeGroup::Idle),
+            ],
+            "newest first, a child has no card of its own"
+        );
+        let asking = &cards[1];
+        assert_eq!(
+            asking.question,
+            Some(TreeQuestion {
+                origin: "asks-leaf".into(),
+                caption: "Which one?".into(),
+            })
+        );
+        let ids: Vec<&str> = asking.members.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["asks", "asks-leaf"]);
+        assert_eq!(asking.members[1].status.word, StateWord::AsksYou);
+        assert_eq!(
+            asking.root.status.caption, "passed a question from Builder 2 to you",
+            "the members carry the status the question gives them"
+        );
+        assert_eq!(cards[0].question, None);
+    }
+
+    #[test]
+    fn a_tree_still_being_created_is_working() {
+        let mut root = waiting("root", "root", None, 0);
+        root.session.state = SessionState::Creating;
+        let cards = tree_cards(&[root], None, &[], &HashMap::new());
+        assert_eq!(groups(&cards), vec![("root", TreeGroup::Working)]);
+    }
+
+    #[test]
+    fn a_trees_cost_sums_its_members_and_its_tasks_are_the_roots() {
+        let mut root = waiting("root", "root", None, 0);
+        root.overview.cost = 1.25;
+        root.overview.tasks = TaskCounts {
+            total: 4,
+            done: 1,
+            in_progress: 2,
+        };
+        let mut child = waiting("child", "root", Some("root"), 1);
+        child.overview.cost = 0.5;
+        child.overview.tasks = TaskCounts {
+            total: 9,
+            done: 9,
+            in_progress: 0,
+        };
+        let cards = tree_cards(&[root, child], None, &[], &HashMap::new());
+        assert_eq!(cards[0].cost, 1.75);
+        assert_eq!(
+            cards[0].tasks,
+            TaskCounts {
+                total: 4,
+                done: 1,
+                in_progress: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_roots_newest_unanswered_ask_is_its_open_question() {
+        let ask = |origin: Option<&str>, child: Option<&str>, answer: Option<&str>| {
+            message(
+                Role::Assistant,
+                Block::Ask {
+                    message: "Merge?".into(),
+                    options: vec![],
+                    child_id: child.map(str::to_string),
+                    answer: answer.map(str::to_string),
+                    origin: origin.map(str::to_string),
+                },
+            )
+        };
+        let open = |event: &Event| open_question(event, "root").map(|q| q.origin);
+        assert_eq!(
+            open(&ask(Some("leaf"), Some("kid"), None)),
+            Some("leaf".into())
+        );
+        assert_eq!(
+            open(&ask(None, Some("kid"), None)),
+            Some("kid".into()),
+            "an ask with no origin comes from the child it names"
+        );
+        assert_eq!(open(&ask(None, None, None)), Some("root".into()));
+        assert_eq!(open(&ask(None, None, Some("yes"))), None);
+        assert_eq!(open(&text(Role::Assistant, "hello")), None);
+        assert_eq!(
+            open_question(&ask(None, None, None), "root")
+                .unwrap()
+                .message,
+            "Merge?"
         );
     }
 

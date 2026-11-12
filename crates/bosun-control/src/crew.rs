@@ -18,7 +18,7 @@ use bosun_common::crew::CrewView;
 use bosun_common::crew::ItemBody;
 use bosun_common::crew::Member;
 use bosun_common::crew::PersonaLook;
-use bosun_common::crew::ask_origin;
+use bosun_common::crew::open_question;
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Block;
 use bosun_common::session::Event;
@@ -115,7 +115,7 @@ async fn tree_views(state: &AppState, root: &str) -> Result<Vec<SessionView>, Ap
     Ok(views)
 }
 
-async fn persona_looks(state: &AppState) -> Result<Vec<PersonaLook>, ApiError> {
+pub(crate) async fn persona_looks(state: &AppState) -> Result<Vec<PersonaLook>, ApiError> {
     Ok(persona_summaries(state)
         .await?
         .into_iter()
@@ -156,7 +156,7 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
     // The root's open question is its newest message, and the rest of the
     // tree can write a whole page after it.
     if let Some(newest) = state.store.newest_message_event(root).await?
-        && open_question_origin(&newest.event, root).is_some()
+        && open_question(&newest.event, root).is_some()
         && page
             .events
             .first()
@@ -170,24 +170,6 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
     crew.set_tasks(&state.store.todos(root).await?);
     crew.set_files(state.store.tree_files(root).await?);
     Ok((crew, page.last_seq.unwrap_or(0)))
-}
-
-/// The member whose question the root `root` puts to the reader, when its
-/// newest message `event` is an open question.
-pub(crate) fn open_question_origin(event: &Event, root: &str) -> Option<String> {
-    let Event::Message { message, .. } = event else {
-        return None;
-    };
-    let Block::Ask {
-        answer: None,
-        origin,
-        child_id,
-        ..
-    } = &message.block
-    else {
-        return None;
-    };
-    Some(ask_origin(origin.as_deref(), child_id.as_deref(), root).to_string())
 }
 
 /// One SSE frame: its type in the `event:` field, and its body as JSON.
