@@ -102,12 +102,19 @@ impl CrewState {
         match frame {
             CrewFrame::Snapshot(view) => *self = view.into(),
             CrewFrame::Members(members) => {
-                self.members = members;
-                let members = &self.members;
-                self.live.retain(|id, _| {
+                let earlier = std::mem::replace(&mut self.members, members);
+                let working = |members: &[Member], id: &str| {
                     members.iter().any(|member| {
-                        &member.id == id && member.status.state == MemberState::Working
+                        member.id == id && member.status.state == MemberState::Working
                     })
+                };
+                let members = &self.members;
+                // A delta can arrive before the frame that shows its member
+                // working, so only a member that stops working, or leaves,
+                // loses its paragraph.
+                self.live.retain(|id, _| {
+                    members.iter().any(|member| &member.id == id)
+                        && (working(members, id) || !working(&earlier, id))
                 });
             }
             CrewFrame::Item(item) => {
@@ -327,6 +334,26 @@ mod tests {
         let without_root: Vec<Member> = members.into_iter().filter(|m| m.id != "root").collect();
         state.apply(CrewFrame::Members(without_root));
         assert!(state.live.is_empty(), "a member that left loses it too");
+    }
+
+    #[test]
+    fn a_delta_before_the_member_shows_working_keeps_its_paragraph() {
+        let mut state = state();
+        let idle = |state: &CrewState| -> Vec<Member> {
+            let mut members = state.members.clone();
+            for member in &mut members {
+                member.status.state = MemberState::Idle;
+            }
+            members
+        };
+        let members = idle(&state);
+        state.apply(CrewFrame::Members(members.clone()));
+        state.apply(delta("child", "early"));
+        state.apply(CrewFrame::Members(members));
+        assert_eq!(
+            state.live["child"], "early",
+            "the frame that shows it working has not come yet"
+        );
     }
 
     #[test]

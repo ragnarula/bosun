@@ -285,10 +285,14 @@ const FRAMES = {
     scheduleAskSync();
   },
   members(s, crew, members) {
+    const earlier = crew.members;
     crew.members = members;
+    // A delta can arrive before the frame that shows its member working, so
+    // only a member that stops working, or leaves, loses its paragraph.
+    const working = (list, id) => list.some((m) => m.id === id && m.status.state === 'working');
     for (const id of [...crew.live.keys()]) {
       const member = memberOf(crew, id);
-      if (member && member.status.state === 'working') continue;
+      if (member && (working(members, id) || !working(earlier, id))) continue;
       crew.live.delete(id);
       for (const thread of threadsOf(crew)) if (thread.memberId === id) removeLive(thread);
     }

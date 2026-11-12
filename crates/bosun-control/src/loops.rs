@@ -295,6 +295,7 @@ mod tests {
         let texts: Vec<String> = live_output(receiver).collect().await;
         assert_eq!(texts, ["b", "c"]);
     }
+
     #[tokio::test]
     async fn start_then_interrupt_and_stop() {
         let dir = tempdir().unwrap();

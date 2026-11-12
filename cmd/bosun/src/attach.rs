@@ -43,7 +43,9 @@ use crossterm::execute;
 use crossterm::terminal;
 use crossterm::terminal::EnterAlternateScreen;
 use crossterm::terminal::LeaveAlternateScreen;
+use futures_util::FutureExt;
 use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -1309,10 +1311,22 @@ fn format_duration(ms: u64) -> String {
     }
 }
 
-/// The console's phase name. The status hides `wake_dropped`, but the console
-/// lists every recorded phase, so a dropped wake still gets a name.
+/// The console's name for a loop phase.
 fn console_label(phase: &ActivityPhase) -> String {
-    phase_label(phase).unwrap_or_else(|| "wake dropped".to_string())
+    match phase {
+        ActivityPhase::WakeStarted => "working".to_string(),
+        ActivityPhase::RequestSent { .. } => "awaiting model".to_string(),
+        ActivityPhase::FirstToken { .. } => "receiving reply".to_string(),
+        ActivityPhase::ResponseComplete { .. } => "processing reply".to_string(),
+        ActivityPhase::ToolStarted { name, .. } => format!("running tool {name}"),
+        ActivityPhase::ToolFinished { name, .. } => format!("ran tool {name}"),
+        ActivityPhase::EmptyRetry { attempt, limit, .. } => {
+            format!("retrying empty reply ({attempt}/{limit})")
+        }
+        ActivityPhase::CompactionStarted { .. } => "compacting".to_string(),
+        ActivityPhase::CompactionFinished { .. } => "finishing compaction".to_string(),
+        ActivityPhase::WakeDropped { .. } => "wake dropped".to_string(),
+    }
 }
 
 /// One console row per activity: the phase label, its detail, and the time
@@ -1389,25 +1403,6 @@ fn render_activity_console(frame: &mut ratatui::Frame, area: ratatui::layout::Re
         popup,
         &mut state,
     );
-}
-
-/// The visible label for a loop phase. `WakeDropped` has no phase to show, so
-/// the caller falls back to the state name.
-fn phase_label(phase: &ActivityPhase) -> Option<String> {
-    Some(match phase {
-        ActivityPhase::WakeStarted => "working".to_string(),
-        ActivityPhase::RequestSent { .. } => "awaiting model".to_string(),
-        ActivityPhase::FirstToken { .. } => "receiving reply".to_string(),
-        ActivityPhase::ResponseComplete { .. } => "processing reply".to_string(),
-        ActivityPhase::ToolStarted { name, .. } => format!("running tool {name}"),
-        ActivityPhase::ToolFinished { name, .. } => format!("ran tool {name}"),
-        ActivityPhase::EmptyRetry { attempt, limit, .. } => {
-            format!("retrying empty reply ({attempt}/{limit})")
-        }
-        ActivityPhase::CompactionStarted { .. } => "compacting".to_string(),
-        ActivityPhase::CompactionFinished { .. } => "finishing compaction".to_string(),
-        ActivityPhase::WakeDropped { .. } => return None,
-    })
 }
 
 fn status_line(app: &App) -> TuiLine<'static> {
@@ -1657,14 +1652,18 @@ async fn run_attach(
 ) -> anyhow::Result<StreamOutcome> {
     redraw(terminal, app)?;
     let mut noticed = false;
-    let mut log_events = None;
+    let mut log_events = LogEvents::default();
     let crew_url = format!("{cp_url}/api/v1/sessions/{session_id}/crew/stream");
     loop {
         let opened = tokio::select! {
             result = open_sse(client, &crew_url) => result,
             _ = &mut stop_rx => return Ok(StreamOutcome::Exited),
         };
-        if let Ok(stream) = opened {
+        if let Ok(Opened::NotFound) = opened {
+            // The root was removed while the client was away.
+            return Ok(StreamOutcome::Ended);
+        }
+        if let Ok(Opened::Stream(stream)) = opened {
             // The outage is over, so the next drop reports again. The
             // stream's snapshot replaces the crew.
             noticed = false;
@@ -1701,43 +1700,82 @@ async fn run_attach(
 
 type SseStream = BoxStream<'static, Result<SseEvent, SseError>>;
 
-async fn open_sse(client: &reqwest::Client, url: &str) -> anyhow::Result<SseStream> {
+/// What opening a stream gave.
+enum Opened {
+    Stream(SseStream),
+    /// The control plane has no such session.
+    NotFound,
+}
+
+async fn open_sse(client: &reqwest::Client, url: &str) -> anyhow::Result<Opened> {
     let send = tokio::time::timeout(REQUEST_TIMEOUT, client.get(url).send()).await;
     let response = match send {
         Ok(response) => response.context("failed to reach the control plane")?,
         Err(_) => anyhow::bail!("the stream request timed out"),
     };
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Opened::NotFound);
+    }
     let response = response
         .error_for_status()
         .context("the control plane returned an error")?;
-    Ok(sse_stream(response.bytes_stream()).boxed())
+    Ok(Opened::Stream(sse_stream(response.bytes_stream()).boxed()))
+}
+
+/// The events of the session the Log or the console shows: the open stream,
+/// or the request that opens it. The request runs beside the other work of
+/// the stream loop, so the screen never waits for it.
+#[derive(Default)]
+struct LogEvents {
+    stream: Option<SseStream>,
+    opening: Option<BoxFuture<'static, anyhow::Result<Opened>>>,
+    /// A note already says this Log cannot open.
+    noted: bool,
 }
 
 /// Opens the events of the session the Log or the console shows, and closes
 /// them when neither does. A Log the client stops following is dropped, and
 /// a stream that failed opens again from the Log's last seq.
-async fn follow_log(
-    app: &mut App,
-    client: &reqwest::Client,
-    cp_url: &str,
-    events: &mut Option<SseStream>,
-) {
+fn follow_log(app: &mut App, client: &reqwest::Client, cp_url: &str, events: &mut LogEvents) {
     let target = app.log_target().map(str::to_string);
     if app.state.log.as_ref().map(|log| &log.id) != target.as_ref() {
-        *events = None;
+        *events = LogEvents::default();
         app.state.log = target.as_deref().map(SessionLog::new);
     }
-    let Some(log) = &mut app.state.log else {
+    let Some(log) = &app.state.log else {
         return;
     };
-    if events.is_some() {
+    if events.stream.is_some() || events.opening.is_some() {
         return;
     }
     let url = format!("{cp_url}/sessions/{}/events?after={}", log.id, log.last_seq);
-    if let Ok(stream) = open_sse(client, &url).await {
-        // Live deltas do not survive a reconnect.
-        log.pending_delta = None;
-        *events = Some(stream);
+    let client = client.clone();
+    events.opening = Some(async move { open_sse(&client, &url).await }.boxed());
+}
+
+/// Takes the result of opening the Log's events. A Log that cannot open
+/// gets one note, and the next tick tries again.
+fn log_opened(app: &mut App, events: &mut LogEvents, opened: anyhow::Result<Opened>) {
+    events.opening = None;
+    let Some(log) = &mut app.state.log else {
+        return;
+    };
+    let error = match opened {
+        Ok(Opened::Stream(stream)) => {
+            // Live deltas do not survive a reconnect.
+            log.pending_delta = None;
+            events.stream = Some(stream);
+            events.noted = false;
+            return;
+        }
+        Ok(Opened::NotFound) => "the session was not found".to_string(),
+        Err(error) => error.to_string(),
+    };
+    if !events.noted {
+        events.noted = true;
+        let id = log.id.clone();
+        app.state
+            .note(format!("the Log of {id} cannot open: {error}"));
     }
 }
 
@@ -1745,6 +1783,17 @@ async fn follow_log(
 async fn next_log_frame(events: &mut Option<SseStream>) -> Option<Result<SseEvent, SseError>> {
     match events {
         Some(stream) => stream.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The result of the request opening the Log's events, or never while none
+/// runs.
+async fn log_opening(
+    opening: &mut Option<BoxFuture<'static, anyhow::Result<Opened>>>,
+) -> anyhow::Result<Opened> {
+    match opening {
+        Some(opening) => opening.await,
         None => std::future::pending().await,
     }
 }
@@ -1766,12 +1815,12 @@ async fn stream_events(
     cp_url: &str,
     session_id: &str,
     mut stream: SseStream,
-    log_events: &mut Option<SseStream>,
+    log_events: &mut LogEvents,
     stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> anyhow::Result<StreamOutcome> {
     let mut tick = tokio::time::interval(TICK_INTERVAL);
     tick.tick().await;
-    follow_log(app, client, cp_url, log_events).await;
+    follow_log(app, client, cp_url, log_events);
     loop {
         tokio::select! {
             event = input_rx.recv() => {
@@ -1782,7 +1831,7 @@ async fn stream_events(
                 if action == Action::Exit {
                     return Ok(StreamOutcome::Exited);
                 }
-                follow_log(app, client, cp_url, log_events).await;
+                follow_log(app, client, cp_url, log_events);
                 redraw(terminal, app)?;
             }
             item = stream.next() => match item {
@@ -1796,15 +1845,19 @@ async fn stream_events(
                 },
                 Some(Err(_)) | None => return Ok(StreamOutcome::Reconnect),
             },
-            item = next_log_frame(log_events) => {
+            item = next_log_frame(&mut log_events.stream) => {
                 match (item, &mut app.state.log) {
                     (Some(Ok(sse)), Some(log)) => apply_log_sse(log, &sse),
-                    _ => *log_events = None,
+                    _ => log_events.stream = None,
                 }
                 redraw(terminal, app)?;
             }
+            opened = log_opening(&mut log_events.opening) => {
+                log_opened(app, log_events, opened);
+                redraw(terminal, app)?;
+            }
             _ = tick.tick() => {
-                follow_log(app, client, cp_url, log_events).await;
+                follow_log(app, client, cp_url, log_events);
                 if app.state.crew.root().is_some_and(|root| elapsed_secs(root, now_ms()).is_some()) {
                     redraw(terminal, app)?;
                 }
@@ -4136,20 +4189,47 @@ mod tests {
     async fn following_a_log_drops_it_when_the_reader_leaves() {
         let client = reqwest::Client::new();
         let mut app = crew_app();
-        let mut events = None;
+        let mut events = LogEvents::default();
         app.show_view(View::Log);
-        // Nothing listens at the address, so the stream does not open, and
-        // the Log waits for the next try.
-        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events).await;
+        // Nothing listens at the address. Following starts the request and
+        // returns at once; the request fails when it is polled.
+        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events);
         assert_eq!(
             app.state.log.as_ref().map(|log| log.id.as_str()),
             Some("s1")
         );
-        assert!(events.is_none());
+        let opened = log_opening(&mut events.opening).await;
+        log_opened(&mut app, &mut events, opened);
+        assert!(events.stream.is_none() && events.opening.is_none());
+        assert_eq!(app.state.notes.len(), 1, "{:?}", app.state.notes);
 
+        // The next try fails too, and adds no second note.
+        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events);
+        let opened = log_opening(&mut events.opening).await;
+        log_opened(&mut app, &mut events, opened);
+        assert_eq!(app.state.notes.len(), 1, "one note for the outage");
+
+        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events);
         app.show_view(View::Chat);
-        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events).await;
+        follow_log(&mut app, &client, "http://127.0.0.1:9", &mut events);
         assert_eq!(app.state.log, None, "the Log is closed and dropped");
+        assert!(events.opening.is_none(), "its request is dropped with it");
+    }
+
+    #[tokio::test]
+    async fn a_stream_of_a_session_the_control_plane_lacks_is_not_found() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new()).await.unwrap();
+        });
+        let opened = open_sse(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/api/v1/sessions/gone/crew/stream"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(opened, Opened::NotFound));
     }
 
     #[test]
