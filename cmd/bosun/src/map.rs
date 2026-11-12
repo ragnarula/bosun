@@ -22,6 +22,7 @@ use bosun_common::project::FeedKind;
 use bosun_common::project::Lane;
 use bosun_common::project::PrSource;
 use bosun_common::project::PrState;
+use bosun_common::project::ProjectFrame;
 use bosun_common::project::ProjectSummary;
 use bosun_common::project::ProjectView;
 use bosun_common::project::PullRequest;
@@ -734,14 +735,15 @@ async fn follow(
         loop {
             tokio::select! {
                 item = stream.next() => match item {
-                    Some(Ok(sse)) if sse.event.as_deref() == Some("gone") => return Ok(None),
-                    Some(Ok(sse)) => {
-                        if let Ok(view) = serde_json::from_str::<ProjectView>(&sse.data) {
-                            state.project = Some(view);
+                    Some(Ok(sse)) => match ProjectFrame::parse(sse.event.as_deref().unwrap_or_default(), &sse.data) {
+                        Some(ProjectFrame::Gone(_)) => return Ok(None),
+                        Some(ProjectFrame::Project(view)) => {
+                            state.project = Some(*view);
                             clamp(state);
                             draw(terminal, state)?;
                         }
-                    }
+                        None => {}
+                    },
                     Some(Err(_)) | None => {
                         state.live = false;
                         break;

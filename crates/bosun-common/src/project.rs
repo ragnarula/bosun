@@ -6,6 +6,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::crew::frame_body;
+
 /// The newest commits of the main branch a node reads, first parent only.
 pub const MAX_MAIN_COMMITS: usize = 12;
 /// The newest commits since the fork point a node reads for one branch.
@@ -282,6 +284,16 @@ impl ProjectFrame {
             ProjectFrame::Gone(_) => "gone",
         }
     }
+
+    /// The frame named `event` with the JSON body `data`. None for a name
+    /// this crate does not know, or a body that does not parse.
+    pub fn parse(event: &str, data: &str) -> Option<ProjectFrame> {
+        Some(match event {
+            "project" => ProjectFrame::Project(frame_body(data)?),
+            "gone" => ProjectFrame::Gone(frame_body(data)?),
+            _ => return None,
+        })
+    }
 }
 
 /// One project in the list.
@@ -294,4 +306,21 @@ pub struct ProjectSummary {
     pub overlaps: u32,
     /// The root sessions working in the project, so a session can link to it.
     pub sessions: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_frame_reads_back_from_its_name_and_its_body() {
+        let frame = ProjectFrame::Gone(ProjectGone { id: "p1".into() });
+        let value = serde_json::to_value(&frame).unwrap();
+        assert_eq!(value["event"], "gone");
+        assert_eq!(
+            ProjectFrame::parse(frame.name(), &value["data"].to_string()),
+            Some(frame)
+        );
+        assert_eq!(ProjectFrame::parse("later", "{}"), None);
+    }
 }

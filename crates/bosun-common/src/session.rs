@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::crew::frame_body;
 use crate::tool::ALL_TOOLS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -353,6 +354,17 @@ impl SessionEventsFrame {
             SessionEventsFrame::History(_) => "history",
         }
     }
+
+    /// The frame named `event` with the JSON body `data`. None for a name
+    /// this crate does not know, or a body that does not parse.
+    pub fn parse(event: &str, data: &str) -> Option<SessionEventsFrame> {
+        Some(match event {
+            "event" => SessionEventsFrame::Event(frame_body(data)?),
+            "delta" => SessionEventsFrame::Delta(frame_body(data)?),
+            "history" => SessionEventsFrame::History(frame_body(data)?),
+            _ => return None,
+        })
+    }
 }
 
 /// Durable events replayed over SSE. `Delta` is not part of this enum; text
@@ -517,7 +529,15 @@ mod tests {
         for frame in frames {
             let value = serde_json::to_value(&frame).unwrap();
             assert_eq!(value["event"], frame.name());
+            let parsed = SessionEventsFrame::parse(frame.name(), &value["data"].to_string());
+            assert_eq!(
+                serde_json::to_value(parsed.unwrap()).unwrap(),
+                value,
+                "{} reads back",
+                frame.name()
+            );
         }
+        assert!(SessionEventsFrame::parse("later", "{}").is_none());
     }
 
     #[test]

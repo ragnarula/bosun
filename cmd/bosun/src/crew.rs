@@ -1232,6 +1232,8 @@ mod tests {
 
     #[test]
     fn the_files_view_draws_the_file_frames_newest_first() {
+        use std::borrow::Cow;
+
         use bosun_common::crew::CrewFrame;
         use bosun_common::crew::FileChange;
         use bosun_common::crew::FileOp;
@@ -1248,19 +1250,24 @@ mod tests {
             at_ms: Some(1_000),
             diff: Default::default(),
         };
-        state.apply(CrewFrame::File(file(
+        state.apply(CrewFrame::File(Cow::Owned(file(
             "a.rs",
             FileOp::Edited,
             Some((1, 1)),
             "child",
-        )));
-        state.apply(CrewFrame::File(file("b.rs", FileOp::Created, None, "root")));
-        state.apply(CrewFrame::File(file(
+        ))));
+        state.apply(CrewFrame::File(Cow::Owned(file(
+            "b.rs",
+            FileOp::Created,
+            None,
+            "root",
+        ))));
+        state.apply(CrewFrame::File(Cow::Owned(file(
             "a.rs",
             FileOp::Edited,
             Some((4, 2)),
             "child",
-        )));
+        ))));
 
         let lines = texts(&files_lines(&state, None, false, 80, 61_000));
         let rows: Vec<&String> = lines.iter().filter(|line| line.contains(".rs")).collect();

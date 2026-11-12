@@ -2,6 +2,7 @@
 //! connection builds its own crew from the store, so no state is shared
 //! between connections.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -89,7 +90,7 @@ async fn follow_crew(
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
     let root = tree_root(&state, id).await?;
     let (crew, last_seq) = build_crew(&state, id, &root).await?;
-    let snapshot = frame(CrewFrame::Snapshot(crew.view()));
+    let snapshot = frame(CrewFrame::Snapshot(Cow::Owned(crew.view())));
     let follower = CrewFollower::new(state, crew, last_seq, polls);
     let changes = stream::unfold(follower, |mut follower| async move {
         let frames = follower.next_frames().await?;
@@ -340,13 +341,13 @@ impl CrewFollower {
                 {
                     writers.push(child.clone());
                 }
-                frames.push(frame(CrewFrame::Item(item.clone())));
+                frames.push(frame(CrewFrame::Item(Cow::Borrowed(item))));
             }
             if change.tasks {
-                frames.push(frame(CrewFrame::Tasks(self.crew.tasks.clone())));
+                frames.push(frame(CrewFrame::Tasks(Cow::Borrowed(&self.crew.tasks))));
             }
             if change.now {
-                frames.push(frame(CrewFrame::Now(self.crew.now.clone())));
+                frames.push(frame(CrewFrame::Now(Cow::Borrowed(&self.crew.now))));
             }
             if change.question {
                 frames.push(frame(CrewFrame::Question(self.crew.open_question())));
@@ -375,7 +376,7 @@ impl CrewFollower {
             .iter()
             .rev()
             .filter(|file| !self.crew.files.contains(file))
-            .map(|file| frame(CrewFrame::File(file.clone())))
+            .map(|file| frame(CrewFrame::File(Cow::Borrowed(file))))
             .collect();
         self.crew.set_files(files);
         frames
@@ -404,7 +405,7 @@ impl CrewFollower {
             return None;
         }
         self.sent_members = self.crew.members.clone();
-        Some(frame(CrewFrame::Members(self.sent_members.clone())))
+        Some(frame(CrewFrame::Members(Cow::Borrowed(&self.sent_members))))
     }
 
     /// Subscribes to the live output of every member, and of each session in

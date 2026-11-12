@@ -82,7 +82,7 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<PushPublicKey>();
     generator.subschema_for::<ErrorBody>();
 
-    generator.subschema_for::<CrewFrame>();
+    generator.subschema_for::<CrewFrame<'static>>();
     generator.subschema_for::<SessionEventsFrame>();
     generator.subschema_for::<ProjectFrame>();
 

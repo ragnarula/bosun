@@ -1203,19 +1203,19 @@ pub struct CrewEnded {}
 /// and `data` its JSON body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
-pub enum CrewFrame {
+pub enum CrewFrame<'a> {
     /// The whole crew, first on every connection.
-    Snapshot(CrewView),
+    Snapshot(Cow<'a, CrewView>),
     /// Every member of the tree.
-    Members(Vec<Member>),
+    Members(Cow<'a, [Member]>),
     /// An item added, or an item an event changed.
-    Item(Item),
+    Item(Cow<'a, Item>),
     /// The root's task list.
-    Tasks(Vec<TodoItem>),
+    Tasks(Cow<'a, [TodoItem]>),
     /// The entry of one path a tool result changed.
-    File(FileChange),
+    File(Cow<'a, FileChange>),
     /// The leading edit.
-    Now(Option<NowEdit>),
+    Now(Cow<'a, Option<NowEdit>>),
     /// The reader's open question.
     Question(Option<CrewQuestion>),
     Delta(CrewDelta),
@@ -1223,7 +1223,7 @@ pub enum CrewFrame {
     Ended(CrewEnded),
 }
 
-impl CrewFrame {
+impl CrewFrame<'_> {
     /// The frame's SSE `event:` field.
     pub fn name(&self) -> &'static str {
         match self {
@@ -1238,26 +1238,30 @@ impl CrewFrame {
             CrewFrame::Ended(_) => "ended",
         }
     }
+}
 
+impl CrewFrame<'static> {
     /// The frame named `event` with the JSON body `data`. None for a name
     /// this crate does not know, or a body that does not parse.
-    pub fn parse(event: &str, data: &str) -> Option<CrewFrame> {
-        fn body<T: for<'de> Deserialize<'de>>(data: &str) -> Option<T> {
-            serde_json::from_str(data).ok()
-        }
+    pub fn parse(event: &str, data: &str) -> Option<CrewFrame<'static>> {
         Some(match event {
-            "snapshot" => CrewFrame::Snapshot(body(data)?),
-            "members" => CrewFrame::Members(body(data)?),
-            "item" => CrewFrame::Item(body(data)?),
-            "tasks" => CrewFrame::Tasks(body(data)?),
-            "file" => CrewFrame::File(body(data)?),
-            "now" => CrewFrame::Now(body(data)?),
-            "question" => CrewFrame::Question(body(data)?),
-            "delta" => CrewFrame::Delta(body(data)?),
-            "ended" => CrewFrame::Ended(body(data)?),
+            "snapshot" => CrewFrame::Snapshot(Cow::Owned(frame_body(data)?)),
+            "members" => CrewFrame::Members(Cow::Owned(frame_body(data)?)),
+            "item" => CrewFrame::Item(Cow::Owned(frame_body(data)?)),
+            "tasks" => CrewFrame::Tasks(Cow::Owned(frame_body(data)?)),
+            "file" => CrewFrame::File(Cow::Owned(frame_body(data)?)),
+            "now" => CrewFrame::Now(Cow::Owned(frame_body(data)?)),
+            "question" => CrewFrame::Question(frame_body(data)?),
+            "delta" => CrewFrame::Delta(frame_body(data)?),
+            "ended" => CrewFrame::Ended(frame_body(data)?),
             _ => return None,
         })
     }
+}
+
+/// A frame's JSON body, or None when it does not parse.
+pub(crate) fn frame_body<T: for<'de> Deserialize<'de>>(data: &str) -> Option<T> {
+    serde_json::from_str(data).ok()
 }
 
 /// The longest caption a question gives.
@@ -2374,7 +2378,7 @@ mod tests {
     use super::*;
 
     /// One frame of each kind.
-    pub(crate) fn one_of_each_crew_frame() -> Vec<CrewFrame> {
+    pub(crate) fn one_of_each_crew_frame() -> Vec<CrewFrame<'static>> {
         let item = Item {
             id: "1".into(),
             author: "root".into(),
@@ -2392,12 +2396,12 @@ mod tests {
             diff: Diff::default(),
         };
         vec![
-            CrewFrame::Snapshot(Crew::new("root").view()),
-            CrewFrame::Members(Vec::new()),
-            CrewFrame::Item(item),
-            CrewFrame::Tasks(Vec::new()),
-            CrewFrame::File(file),
-            CrewFrame::Now(None),
+            CrewFrame::Snapshot(Cow::Owned(Crew::new("root").view())),
+            CrewFrame::Members(Cow::Owned(Vec::new())),
+            CrewFrame::Item(Cow::Owned(item)),
+            CrewFrame::Tasks(Cow::Owned(Vec::new())),
+            CrewFrame::File(Cow::Owned(file)),
+            CrewFrame::Now(Cow::Owned(None)),
             CrewFrame::Question(None),
             CrewFrame::Delta(CrewDelta {
                 member: "root".into(),

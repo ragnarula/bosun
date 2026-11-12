@@ -55,11 +55,11 @@ impl From<CrewView> for CrewState {
 impl CrewState {
     /// Applies one frame. `Ended` changes nothing: the caller leaves the
     /// crew.
-    pub fn apply(&mut self, frame: CrewFrame) {
+    pub fn apply(&mut self, frame: CrewFrame<'_>) {
         match frame {
-            CrewFrame::Snapshot(view) => *self = view.into(),
+            CrewFrame::Snapshot(view) => *self = view.into_owned().into(),
             CrewFrame::Members(members) => {
-                let earlier = std::mem::replace(&mut self.members, members);
+                let earlier = std::mem::replace(&mut self.members, members.into_owned());
                 let working = |members: &[Member], id: &str| {
                     members.iter().any(|member| {
                         member.id == id && member.status.state == MemberState::Working
@@ -75,6 +75,7 @@ impl CrewState {
                 });
             }
             CrewFrame::Item(item) => {
+                let item = item.into_owned();
                 if matches!(item.body, ItemBody::Text { .. }) {
                     self.live.remove(&item.author);
                 }
@@ -88,13 +89,14 @@ impl CrewState {
                     }
                 }
             }
-            CrewFrame::Tasks(tasks) => self.tasks = tasks,
+            CrewFrame::Tasks(tasks) => self.tasks = tasks.into_owned(),
             CrewFrame::File(file) => {
+                let file = file.into_owned();
                 self.files.retain(|held| held.path != file.path);
                 self.files.insert(0, file);
                 self.files.truncate(MAX_FILES);
             }
-            CrewFrame::Now(now) => self.now = now,
+            CrewFrame::Now(now) => self.now = now.into_owned(),
             CrewFrame::Question(question) => self.question = question,
             CrewFrame::Delta(CrewDelta { member, text }) => {
                 self.live.entry(member).or_default().push_str(&text);
@@ -119,6 +121,8 @@ impl CrewState {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use bosun_common::crew::CrewEnded;
     use bosun_common::crew::FileOp;
     use bosun_common::crew::fixtures::*;
@@ -158,7 +162,7 @@ mod tests {
         }
     }
 
-    fn delta(member: &str, text: &str) -> CrewFrame {
+    fn delta(member: &str, text: &str) -> CrewFrame<'static> {
         CrewFrame::Delta(CrewDelta {
             member: member.into(),
             text: text.into(),
@@ -176,7 +180,7 @@ mod tests {
         let members = serde_json::to_string(&state.members).unwrap();
         assert_eq!(
             CrewFrame::parse("members", &members),
-            Some(CrewFrame::Members(state.members.clone()))
+            Some(CrewFrame::Members(Cow::Owned(state.members.clone())))
         );
         assert_eq!(
             CrewFrame::parse("delta", r#"{"member":"child","text":"he"}"#),
@@ -202,11 +206,11 @@ mod tests {
     fn a_snapshot_replaces_everything_and_drops_the_live_paragraphs() {
         let mut state = state();
         state.apply(delta("child", "half a thought"));
-        state.apply(CrewFrame::File(file("a.rs", "child")));
+        state.apply(CrewFrame::File(Cow::Owned(file("a.rs", "child"))));
 
         let mut fresh = crew();
         fresh.apply(7, "root", &text(Role::User, "start again"));
-        state.apply(CrewFrame::Snapshot(fresh.view()));
+        state.apply(CrewFrame::Snapshot(Cow::Owned(fresh.view())));
 
         assert_eq!(state, CrewState::from(fresh.view()));
         assert!(state.live.is_empty());
@@ -220,7 +224,11 @@ mod tests {
         };
         assert_eq!(ids(&state), ["1", "2"]);
 
-        state.apply(CrewFrame::Item(item("3", "root", ItemBody::Rejected)));
+        state.apply(CrewFrame::Item(Cow::Owned(item(
+            "3",
+            "root",
+            ItemBody::Rejected,
+        ))));
         assert_eq!(ids(&state), ["1", "2", "3"]);
 
         let changed = item(
@@ -230,7 +238,7 @@ mod tests {
                 text: "build it twice".into(),
             },
         );
-        state.apply(CrewFrame::Item(changed.clone()));
+        state.apply(CrewFrame::Item(Cow::Owned(changed.clone())));
         assert_eq!(
             ids(&state),
             ["1", "2", "3"],
@@ -243,11 +251,11 @@ mod tests {
     fn the_items_keep_the_newest_when_full() {
         let mut state = CrewState::default();
         for n in 0..=MAX_CHAT_ENTRIES {
-            state.apply(CrewFrame::Item(item(
+            state.apply(CrewFrame::Item(Cow::Owned(item(
                 &n.to_string(),
                 "root",
                 ItemBody::Rejected,
-            )));
+            ))));
         }
         assert_eq!(state.items.len(), MAX_CHAT_ENTRIES);
         assert_eq!(state.items[0].id, "1", "the oldest is dropped");
@@ -261,7 +269,11 @@ mod tests {
         state.apply(delta("root", "thinking"));
         assert_eq!(state.live["child"], "building");
 
-        state.apply(CrewFrame::Item(item("3", "child", ItemBody::Rejected)));
+        state.apply(CrewFrame::Item(Cow::Owned(item(
+            "3",
+            "child",
+            ItemBody::Rejected,
+        ))));
         assert_eq!(
             state.live["child"], "building",
             "only a text item clears it"
@@ -270,7 +282,7 @@ mod tests {
         let built = ItemBody::Text {
             text: "building".into(),
         };
-        state.apply(CrewFrame::Item(item("4", "child", built)));
+        state.apply(CrewFrame::Item(Cow::Owned(item("4", "child", built))));
         assert!(!state.live.contains_key("child"));
         assert_eq!(state.live["root"], "thinking", "another member's stays");
     }
@@ -286,14 +298,14 @@ mod tests {
             .find(|member| member.id == "child")
             .unwrap();
         child.status.state = MemberState::Idle;
-        state.apply(CrewFrame::Members(members.clone()));
+        state.apply(CrewFrame::Members(Cow::Owned(members.clone())));
 
         assert_eq!(state.members, members);
         assert!(!state.live.contains_key("child"));
         assert_eq!(state.live["root"], "still going");
 
         let without_root: Vec<Member> = members.into_iter().filter(|m| m.id != "root").collect();
-        state.apply(CrewFrame::Members(without_root));
+        state.apply(CrewFrame::Members(Cow::Owned(without_root)));
         assert!(state.live.is_empty(), "a member that left loses it too");
     }
 
@@ -308,9 +320,9 @@ mod tests {
             members
         };
         let members = idle(&state);
-        state.apply(CrewFrame::Members(members.clone()));
+        state.apply(CrewFrame::Members(Cow::Owned(members.clone())));
         state.apply(delta("child", "early"));
-        state.apply(CrewFrame::Members(members));
+        state.apply(CrewFrame::Members(Cow::Owned(members)));
         assert_eq!(
             state.live["child"], "early",
             "the frame that shows it working has not come yet"
@@ -320,9 +332,9 @@ mod tests {
     #[test]
     fn a_file_is_added_or_replaced_by_its_path_newest_first() {
         let mut state = state();
-        state.apply(CrewFrame::File(file("a.rs", "child")));
-        state.apply(CrewFrame::File(file("b.rs", "child")));
-        state.apply(CrewFrame::File(file("a.rs", "root")));
+        state.apply(CrewFrame::File(Cow::Owned(file("a.rs", "child"))));
+        state.apply(CrewFrame::File(Cow::Owned(file("b.rs", "child"))));
+        state.apply(CrewFrame::File(Cow::Owned(file("a.rs", "root"))));
         let files: Vec<(&str, &str)> = state
             .files
             .iter()
@@ -331,7 +343,10 @@ mod tests {
         assert_eq!(files, [("a.rs", "root"), ("b.rs", "child")]);
 
         for n in 0..MAX_FILES {
-            state.apply(CrewFrame::File(file(&format!("{n}.rs"), "child")));
+            state.apply(CrewFrame::File(Cow::Owned(file(
+                &format!("{n}.rs"),
+                "child",
+            ))));
         }
         assert_eq!(state.files.len(), MAX_FILES);
         assert_eq!(state.files[0].path, format!("{}.rs", MAX_FILES - 1));
@@ -342,16 +357,16 @@ mod tests {
         let mut state = state();
         let tasks: Vec<TodoItem> =
             serde_json::from_value(json!([{"content": "test it", "status": "todo"}])).unwrap();
-        state.apply(CrewFrame::Tasks(tasks.clone()));
+        state.apply(CrewFrame::Tasks(Cow::Owned(tasks.clone())));
         assert_eq!(state.tasks, tasks);
 
         let now: NowEdit = serde_json::from_value(
             json!({"by": "child", "path": "a.rs", "tail": ["fn main() {}"], "finished": false}),
         )
         .unwrap();
-        state.apply(CrewFrame::Now(Some(now.clone())));
+        state.apply(CrewFrame::Now(Cow::Owned(Some(now.clone()))));
         assert_eq!(state.now, Some(now));
-        state.apply(CrewFrame::Now(None));
+        state.apply(CrewFrame::Now(Cow::Owned(None)));
         assert_eq!(state.now, None);
 
         let question = CrewQuestion {

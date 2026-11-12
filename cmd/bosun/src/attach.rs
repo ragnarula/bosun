@@ -28,6 +28,7 @@ use bosun_common::session::EventFrame;
 use bosun_common::session::LiveDelta;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
+use bosun_common::session::SessionEventsFrame;
 use bosun_control::api::PersonaSummary;
 use chrono::FixedOffset;
 use chrono::Local;
@@ -1492,23 +1493,20 @@ fn input_row(input: &str, inner_width: usize) -> (TuiLine<'static>, usize) {
 /// Applies one SSE frame of a session's events to its Log. A frame this
 /// client does not know, or one that does not parse, is skipped.
 fn apply_log_sse(log: &mut SessionLog, sse: &SseEvent) {
-    match sse.event.as_deref() {
-        Some("event") => {
-            if let Ok(frame) = serde_json::from_str::<EventFrame>(&sse.data) {
-                log.apply_event(frame.seq, &frame.event);
-            }
+    let Some(event) = sse.event.as_deref() else {
+        return;
+    };
+    match SessionEventsFrame::parse(event, &sse.data) {
+        Some(SessionEventsFrame::Event(EventFrame { seq, event })) => {
+            log.apply_event(seq, &event);
         }
-        Some("delta") => {
-            if let Ok(frame) = serde_json::from_str::<LiveDelta>(&sse.data) {
-                log.apply_delta(&frame.text);
-            }
-        }
-        _ => {}
+        Some(SessionEventsFrame::Delta(LiveDelta { text })) => log.apply_delta(&text),
+        Some(SessionEventsFrame::History(_)) | None => {}
     }
 }
 
 /// The crew frame an SSE event of the crew stream carries.
-fn crew_frame(sse: &SseEvent) -> Option<CrewFrame> {
+fn crew_frame(sse: &SseEvent) -> Option<CrewFrame<'static>> {
     CrewFrame::parse(sse.event.as_deref()?, &sse.data)
 }
 
@@ -4147,15 +4145,15 @@ mod tests {
         App::new(crew_view(), "s1")
     }
 
-    fn text_item(id: &str, author: &str, at_ms: Option<u64>, text: &str) -> CrewFrame {
-        CrewFrame::Item(Item {
+    fn text_item(id: &str, author: &str, at_ms: Option<u64>, text: &str) -> CrewFrame<'static> {
+        CrewFrame::Item(Cow::Owned(Item {
             id: id.into(),
             author: author.into(),
             threads: vec![author.into()],
             at_ms,
             flow: None,
             body: ItemBody::Text { text: text.into() },
-        })
+        }))
     }
 
     #[test]
@@ -4470,7 +4468,7 @@ mod tests {
             &json!({"files": [{"path": "a", "op": "edited"}, {"path": "b", "op": "created"}]}),
         );
         for file in files {
-            app.state.crew.apply(CrewFrame::File(file));
+            app.state.crew.apply(CrewFrame::File(Cow::Owned(file)));
         }
         app.show_view(View::Files);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
