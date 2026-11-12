@@ -8,10 +8,10 @@ use std::time::SystemTime;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::extract::OriginalUri;
 use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::rejection::PathRejection;
 use axum::extract::rejection::QueryRejection;
@@ -103,6 +103,7 @@ use crate::avatars::AVATAR_UPLOAD_MAX_BYTES;
 use crate::avatars::AvatarError;
 use crate::avatars::normalize_picture;
 use crate::commands::CommandQueue;
+use crate::extract::ApiBytes;
 use crate::extract::ApiJson;
 use crate::extract::ApiPath;
 use crate::extract::ApiQuery;
@@ -229,6 +230,8 @@ pub enum ApiError {
     SkillRepoFetch(#[from] SkillsFetchError),
     #[error(transparent)]
     PushSubscriptionInvalid(#[from] crate::push::SubscriptionError),
+    #[error("the request body could not be read: {0}")]
+    InvalidBody(#[from] BytesRejection),
     #[error("the request body is not valid: {0}")]
     InvalidJson(#[from] JsonRejection),
     #[error("the request path is not valid: {0}")]
@@ -324,6 +327,7 @@ impl ApiError {
                 }
                 SkillsFetchError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             },
+            ApiError::InvalidBody(rejection) => rejection.status(),
             ApiError::InvalidJson(rejection) => rejection.status(),
             ApiError::InvalidPath(rejection) => rejection.status(),
             ApiError::InvalidQuery(rejection) => rejection.status(),
@@ -369,6 +373,7 @@ impl ApiError {
             ApiError::SkillRepoFetch(SkillsFetchError::Internal(_)) => "internal",
             ApiError::SkillRepoFetch(_) => "skill_repo_fetch",
             ApiError::PushSubscriptionInvalid(_) => "push_subscription_invalid",
+            ApiError::InvalidBody(_) => "invalid_body",
             ApiError::InvalidJson(_) => "invalid_json",
             ApiError::InvalidPath(_) => "invalid_path",
             ApiError::InvalidQuery(_) => "invalid_query",
@@ -1028,7 +1033,7 @@ async fn avatar_picture(
 async fn upload_avatar(
     State(state): State<Arc<AppState>>,
     ApiPath(name): ApiPath<String>,
-    body: Bytes,
+    ApiBytes(body): ApiBytes,
 ) -> Result<StatusCode, ApiError> {
     configured_persona(&state, &name)?;
     let png = tokio::task::spawn_blocking(move || normalize_picture(&body))
@@ -12248,6 +12253,14 @@ pub(crate) mod tests {
             .await
             .err()
             .unwrap();
+        let body = Bytes::from_request(
+            HttpRequest::new(Body::from("toolong"))
+                .map(|body| axum::body::Body::new(http_body_util::Limited::new(body, 1))),
+            &(),
+        )
+        .await
+        .err()
+        .unwrap();
         let (mut parts, ()) = HttpRequest::new(()).into_parts();
         let path = axum::extract::Path::<String>::from_request_parts(&mut parts, &())
             .await
@@ -12306,6 +12319,7 @@ pub(crate) mod tests {
             },
             ApiError::SkillRepoFetch(SkillsFetchError::MalformedRepo { repo: id() }),
             ApiError::PushSubscriptionInvalid(crate::push::SubscriptionError::Endpoint),
+            ApiError::InvalidBody(body),
             ApiError::InvalidJson(json),
             ApiError::InvalidPath(path),
             ApiError::InvalidQuery(query),
@@ -12353,6 +12367,7 @@ pub(crate) mod tests {
             | ApiError::PackageRepoMismatch { .. }
             | ApiError::SkillRepoFetch(_)
             | ApiError::PushSubscriptionInvalid(_)
+            | ApiError::InvalidBody(_)
             | ApiError::InvalidJson(_)
             | ApiError::InvalidPath(_)
             | ApiError::InvalidQuery(_)
@@ -12512,5 +12527,19 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let schema: Value = response.json().await.unwrap();
         assert!(schema["$defs"]["CrewFrame"].is_object());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_avatar_upload_answers_in_the_error_format() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let response = reqwest::Client::new()
+            .put(format!("http://{addr}/api/v1/personas/coder/avatar"))
+            .body(vec![0u8; AVATAR_UPLOAD_MAX_BYTES + 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error_code(response).await, "invalid_body");
     }
 }
