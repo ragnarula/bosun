@@ -144,7 +144,7 @@ Each item has `id`, `author` (the session whose words or calls it holds), `threa
 
 ### A session's events are its Log
 
-- **`GET /api/v1/sessions/{id}/events`** and **`/events/history`** are today's `/events` and `/history`, unchanged in content: every durable event with its `seq`, and the session's live output. The Log view, the activity console and debugging read them, and only while one of them is open.
+- **`GET /api/v1/sessions/{id}/events`** and **`/events/history`** are today's `/events` and `/history`, with the same events and live output: every durable event with its `seq`, and the session's live output. The Log view, the activity console and debugging read them, and only while one of them is open.
 - Every frame of `/events` is named in the SSE `event:` field, as the crew stream's are. A durable event is `event` with `{seq, event}` and its `seq` as the SSE id, so the stream still resumes from `Last-Event-ID`. Live output is `delta` with `{text}`. The read-back marker is `history` with `{before, more}`. Neither carries an SSE id.
 
 ### Sessions for Projects and `bosun list`

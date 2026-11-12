@@ -670,7 +670,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/skills/repos", get(skill_repos).post(add_skill_repo))
         .route(
             "/skills/repos/{repo}",
-            patch(update_skill_repo_fields).delete(remove_skill_repo),
+            patch(patch_skill_repo).delete(remove_skill_repo),
         )
         .route("/skills/repos/{repo}/update", post(update_skill_repo))
         .route("/mcp/servers", get(mcp_servers).post(add_mcp_server))
@@ -1591,6 +1591,7 @@ async fn stop_session(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
 // Skill-repo management: the store is the source of truth for the repo list,
 // and the GitHub client fetches and indexes a repo when it is added or
 // updated. A fetch failure becomes an ApiError through From<SkillsFetchError>
@@ -1598,12 +1599,11 @@ async fn stop_session(
 // The repo path param carries `owner/name` percent-encoded (`%2F`) and is
 // decoded by the Path extractor.
 #[instrument(skip(state))]
-
 async fn skill_repos(State(state): State<Arc<AppState>>) -> Result<Json<Vec<SkillRepo>>, ApiError> {
     Ok(Json(state.store.list_skill_repos().await?))
 }
-#[derive(Debug, Deserialize)]
 
+#[derive(Debug, Deserialize)]
 struct AddSkillRepoRequest {
     repo: String,
 
@@ -1612,8 +1612,8 @@ struct AddSkillRepoRequest {
     #[serde(default)]
     r#ref: Option<String>,
 }
-#[instrument(skip(state))]
 
+#[instrument(skip(state))]
 async fn add_skill_repo(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddSkillRepoRequest>,
@@ -1625,8 +1625,8 @@ async fn add_skill_repo(
     let _ = fetch_and_index(&state.github, &state.store, &req.repo, req.r#ref.as_deref()).await?;
     Ok(Json(skill_repo_row(&state, &req.repo).await?))
 }
-#[instrument(skip(state))]
 
+#[instrument(skip(state))]
 async fn update_skill_repo(
     State(state): State<Arc<AppState>>,
     AxumPath(repo): AxumPath<String>,
@@ -1635,25 +1635,29 @@ async fn update_skill_repo(
     let _ = fetch_and_index(&state.github, &state.store, &repo, row.r#ref.as_deref()).await?;
     Ok(Json(skill_repo_row(&state, &repo).await?))
 }
+
+/// The fields `PATCH /api/v1/skills/repos/{repo}` changes. A field left out
+/// keeps its stored value.
 #[derive(Debug, Deserialize)]
-struct UpdateSkillRepoRequest {
-    enabled: bool,
+struct PatchSkillRepoRequest {
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 #[instrument(skip(state))]
-async fn update_skill_repo_fields(
+async fn patch_skill_repo(
     State(state): State<Arc<AppState>>,
     AxumPath(repo): AxumPath<String>,
-    Json(req): Json<UpdateSkillRepoRequest>,
+    Json(req): Json<PatchSkillRepoRequest>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .store
-        .set_skill_repo_enabled(&repo, req.enabled)
-        .await?;
+    skill_repo_row(&state, &repo).await?;
+    if let Some(enabled) = req.enabled {
+        state.store.set_skill_repo_enabled(&repo, enabled).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
-#[instrument(skip(state))]
 
+#[instrument(skip(state))]
 async fn remove_skill_repo(
     State(state): State<Arc<AppState>>,
     AxumPath(repo): AxumPath<String>,
@@ -1675,6 +1679,7 @@ async fn skill_repo_row(state: &AppState, repo: &str) -> Result<SkillRepo, ApiEr
         })?;
     Ok(row)
 }
+
 // MCP server registry management: the store is the source of truth for the
 // server list, and the web pane is the only management surface. Routes mirror
 // the skill-repo ones. A row change also drives the connection manager: a
@@ -1684,7 +1689,6 @@ async fn skill_repo_row(state: &AppState, repo: &str) -> Result<SkillRepo, ApiEr
 // The name path param is a plain server name percent-encoded by the client,
 // decoded by the Path extractor exactly like the skill repo routes.
 #[instrument(skip(state))]
-
 async fn mcp_servers(State(state): State<Arc<AppState>>) -> Result<Json<Vec<McpServer>>, ApiError> {
     let listed = state.store.list_mcp_servers().await?;
     // A step-up URL lives in the manager, not the store. Asking for it can
@@ -1701,8 +1705,8 @@ async fn mcp_servers(State(state): State<Arc<AppState>>) -> Result<Json<Vec<McpS
     }
     Ok(Json(servers))
 }
-#[derive(Debug, Deserialize)]
 
+#[derive(Debug, Deserialize)]
 struct AddMcpServerRequest {
     name: String,
     url: String,
@@ -1714,8 +1718,8 @@ struct AddMcpServerRequest {
     #[serde(default)]
     oauth_client_secret: Option<String>,
 }
-#[instrument(skip_all)]
 
+#[instrument(skip_all)]
 async fn add_mcp_server(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddMcpServerRequest>,
@@ -1753,6 +1757,7 @@ async fn add_mcp_server(
     state.mcp.connect(name).await;
     Ok(Json(mcp_server_row(&state, name).await?))
 }
+
 /// The fields `PATCH /api/v1/mcp/servers/{name}` changes. A field left out
 /// keeps its stored value.
 #[derive(Debug, Deserialize)]
@@ -1798,7 +1803,9 @@ async fn update_mcp_server(
         validate_mcp_url(url)?;
     }
     let enabled = req.enabled.unwrap_or(existing.enabled);
-    if req.changes_connection() {
+    let fields_changed = req.changes_connection();
+    let connection_changed = fields_changed || req.enabled.is_some();
+    if fields_changed {
         let url = req.url.unwrap_or(existing.url);
         let auth = req.auth.unwrap_or(existing.auth);
         let bearer_token = req.bearer_token.or(existing.bearer_token);
@@ -1819,20 +1826,21 @@ async fn update_mcp_server(
     if let Some(enabled) = req.enabled {
         state.store.set_mcp_server_enabled(&name, enabled).await?;
     }
-    if enabled {
-        // The URL or the credential may have changed, so the live connection
-        // no longer describes this server.
-        state.mcp.connect(&name).await;
-    } else {
-        // A disabled server is served to no session, so its task ends and
-        // its connection goes with it.
-        state.mcp.stop(&name);
+    if connection_changed {
+        if enabled {
+            // The URL or the credential may have changed, so the live
+            // connection no longer describes this server.
+            state.mcp.connect(&name).await;
+        } else {
+            // A disabled server is served to no session, so its task ends and
+            // its connection goes with it.
+            state.mcp.stop(&name);
+        }
     }
     Ok(Json(mcp_server_row(&state, &name).await?))
 }
 
 #[instrument(skip(state))]
-
 async fn remove_mcp_server(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
@@ -1842,8 +1850,8 @@ async fn remove_mcp_server(
     state.mcp.stop(&name);
     Ok(StatusCode::NO_CONTENT)
 }
-#[instrument(skip(state))]
 
+#[instrument(skip(state))]
 async fn retry_mcp_server(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
@@ -10636,6 +10644,114 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(listed[0]["enabled"], true);
+    }
+
+    async fn add_bearer_mcp_server(client: &reqwest::Client, addr: SocketAddr) {
+        let response = client
+            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .json(&json!({
+                "name": "srv",
+                "url": "https://srv.example",
+                "auth": "bearer",
+                "bearer_token": "secret",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_mcp_patch_naming_only_the_url_keeps_the_auth_and_enabled() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let addr = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        add_bearer_mcp_server(&client, addr).await;
+        let row: Value = client
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .json(&json!({ "url": "https://other.example" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(row["url"], "https://other.example");
+        assert_eq!(row["auth"], "bearer");
+        assert_eq!(row["enabled"], true);
+        let stored = state.store.load_mcp_server("srv").await.unwrap().unwrap();
+        assert_eq!(stored.bearer_token.as_deref(), Some("secret"));
+        assert!(state.mcp.is_running("srv"));
+    }
+
+    #[tokio::test]
+    async fn an_mcp_patch_naming_the_url_and_disabled_stops_the_server() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let addr = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        add_bearer_mcp_server(&client, addr).await;
+        assert!(state.mcp.is_running("srv"));
+        let row: Value = client
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .json(&json!({ "url": "https://other.example", "enabled": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(row["url"], "https://other.example");
+        assert_eq!(row["enabled"], false);
+        assert!(!state.mcp.is_running("srv"));
+    }
+
+    #[tokio::test]
+    async fn an_mcp_patch_naming_no_fields_leaves_the_connection_alone() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let addr = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        add_bearer_mcp_server(&client, addr).await;
+        state.mcp.stop("srv");
+        let response = client
+            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !state.mcp.is_running("srv"),
+            "an empty patch does not connect the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_skill_repo_patch_naming_no_fields_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        state
+            .store
+            .insert_skill_repo("owner/acme", "github.com", None)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let response = reqwest::Client::new()
+            .patch(format!("http://{addr}/api/v1/skills/repos/owner%2Facme"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let row = state
+            .store
+            .get_skill_repo("owner/acme")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.enabled);
     }
 
     #[tokio::test]

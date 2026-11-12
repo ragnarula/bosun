@@ -227,6 +227,11 @@ impl McpManager {
         self.slots.read().unwrap().get(name).cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_running(&self, name: &str) -> bool {
+        self.slot(name).is_some()
+    }
+
     /// The server's slot, creating it and starting its task on first use.
     /// The flag is true when this call created the slot: its task connects on
     /// its own, so waking it would only make it reconnect.
