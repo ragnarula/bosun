@@ -61,26 +61,44 @@ if let Err(e) = inner() {
 }
 ```
 
-For REST endpoints the handling site is `IntoResponse`. Log the full chain there, and keep `Internal` details out of the response body:
+For REST endpoints the handling site is `IntoResponse`. Log the full chain there. The body is JSON, `{"error": {"code", "message"}}` (`ErrorBody` in `bosun_common::types`): `code` is the variant's name in snake case, for a client to branch on, and every internal failure has code `internal`. An internal message names only the step that failed, its outermost context, and keeps the rest of the chain out of the body:
 
 ```rust
 impl IntoResponse for MyError {
     fn into_response(self) -> Response {
-        let (status, text) = match &self {
-            MyError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
-            MyError::NotFound => (StatusCode::NOT_FOUND, Some(self.to_string())),
-            e => (StatusCode::BAD_REQUEST, Some(e.to_string())),
+        let (status, code) = match &self {
+            MyError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            MyError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            MyError::Network(_) => (StatusCode::BAD_GATEWAY, "network"),
+            MyError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        };
+        let message = match &self {
+            MyError::Internal(error) => format!("internal error: {error}"),
+            error => error.to_string(),
         };
 
-        tracing::error!("error: {}", self.display_chain());
-
-        match text {
-            Some(text) => (status, text).into_response(),
-            None => status.into_response(),
+        let error = self.display_chain();
+        if status.is_server_error() {
+            tracing::error!(code, %error, "request failed");
+        } else {
+            tracing::warn!(code, %error, "request refused");
         }
+
+        let body = ErrorBody {
+            error: ErrorDetail { code: code.to_string(), message },
+        };
+        (status, Json(body)).into_response()
     }
 }
 ```
+
+A not-found error answers:
+
+```json
+{"error": {"code": "session_not_found", "message": "session 3ea3f0c2 was not found"}}
+```
+
+Take request bodies, paths and queries with the extractors in `crates/bosun-control/src/extract.rs`, so a rejection answers in the same format.
 
 ## Spawned Tasks
 

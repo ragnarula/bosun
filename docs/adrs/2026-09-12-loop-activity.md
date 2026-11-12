@@ -3,6 +3,8 @@
 **Date:** 2026-09-12
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: clients draw each member's `status`, which the control plane computes from the newest activity, instead of deriving a waiting indicator themselves. The phases, their storage and the debug consoles stand.
+
 ## Context
 
 Sessions run a per-session agent loop on the control plane. The web pane and the terminal client watch a session over one SSE stream that replays the store's durable events, polls for new ones, and streams live text deltas. The durable events give the clients five coarse session states; the `running` state covers every busy phase of a wake: waiting for the provider's first token, streaming, running a tool on the node, the backoff after an empty reply, and compaction. A stalled run therefore reads exactly like a busy one — the transcript shows only durable outcomes and streamed text, and nothing says whether the loop is waiting on the model or has already come back and hung. The loop itself is the only place that knows which phase it is in.

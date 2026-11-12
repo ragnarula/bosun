@@ -3,6 +3,8 @@
 **Date:** 2026-10-08
 **Author:** Pete
 
+> Superseded in part by `2026-11-12-client-api.md`: `tree-events` and `tree-history` are gone. The tree's stream is `GET /api/v1/sessions/{id}/crew/stream`, which sends the crew the control plane builds instead of raw events, starts with a snapshot on every connection instead of resuming from `Last-Event-ID` or `tail=`, and carries every member's live output. `EventScope::Tree` and the store reads stand.
+
 ## Context
 
 A session tree is a root session and the children it spawned, all carrying the root's id in `sessions.owner_id`. Each session has its own durable event stream: `GET /sessions/{id}/events` replays the session's rows of the `events` table from a cursor, polls the store every 500 ms for newer rows, and adds the session loop's live text deltas. A client that wants to show what a whole crew is doing — a group chat of the lead and its children, a task list, the files they changed — would need one connection per member, opened and closed as children come and go.

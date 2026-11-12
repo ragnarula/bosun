@@ -3,6 +3,8 @@
 **Date:** 2026-10-08
 **Author:** Pete
 
+> Superseded in part by `2026-11-12-client-api.md`: the push routes are `GET /api/v1/push/key` and `POST` and `DELETE /api/v1/push/subscriptions`. `push::question` reads the root's question with `bosun_common::crew::open_question`, as the crew and the Home cards do. The pane sets the badge from the cards of `GET /api/v1/trees`.
+
 ## Context
 
 The reader learns that a session tree needs them only by opening the pane. Home groups trees by what needs the reader, from each session's overview: `asking` says the session's newest message is an unanswered question, and `tasks` counts its task list by status. A child's question reaches the reader through the root, so the root's `asking` is the tree's.

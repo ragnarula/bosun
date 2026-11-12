@@ -71,17 +71,17 @@ widening the tool set. The old `subagents`/`default_model` surface and
 ### Switching a session's persona live
 
 A session's persona can be switched mid-session with
-`POST /sessions/{id}/persona` and a body of `{ "persona": "<name>" }`, from
+`PATCH /api/v1/sessions/{id}` and a body of `{ "persona": "<name>" }`, from
 the terminal client with `/persona <name>` in `bosun open`, or from the web
 pane's session view. The switch replaces the stored session's persona, model,
 permission, and allowed-tool spec in one transaction and records a `persona`
 event (plus a `permission` event when the permission differs) on the session's
 event stream. It applies from the next turn — an in-flight turn finishes under
 the persona it started with. When the new persona's permission differs, the
-executor's permission toggles live through the same `/permission` mechanism a
-manual permission change uses; the executor toggle is best-effort, and the
-stored session permission is authoritative. An unknown persona is refused with
-`persona <name> is not configured` and nothing changes. This is the root
+executor's permission toggles live through the same mechanism as a `permission`
+change on `PATCH /api/v1/sessions/{id}`; the executor toggle is best-effort, and the
+stored session permission is authoritative. An unknown persona is refused with code
+`persona_not_found` and nothing changes. This is the root
 persona; the tree-wide child rules arrive with the tree itself.
 
 See `crates/bosun-common/src/config.rs` for the current fields and defaults.
@@ -128,8 +128,8 @@ the challenge's scope; the row's OAuth status becomes re-authorization
 required, and the Re-authorize control opens that authorization URL.
 
 A session gets the servers chosen when it was created: `bosun clone` and
-`bosun dev` take a repeatable `--mcp <name>`, `POST /sessions`, `/clone`, and
-`/dev` accept the list, and the web pane's new-session form has a multi-select
+`bosun dev` take a repeatable `--mcp <name>`, `POST /api/v1/sessions` accepts
+the list as `mcp_servers`, and the web pane's new-session form has a multi-select
 over the enabled servers. The default is none, and an unknown or disabled name
 fails creation. The selection is the whole MCP grant: a persona's
 `allowed_tools` governs the canonical tools only, and MCP tools are not bound

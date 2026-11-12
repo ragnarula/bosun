@@ -3,6 +3,8 @@
 **Date:** 2026-09-28
 **Author:** Raghav
 
+> Superseded in part by `2026-11-12-client-api.md`: the routes are `GET /api/v1/sessions/{id}/events` and `/api/v1/sessions/{id}/events/history`, and the history marker is a frame named `history` in the SSE `event:` field with `{before, more}`. The crew stream has no `tail=`, no `history` frame and no read-back: it starts with a snapshot of the newest 500 messages. The session's `/events` keeps the tail and the read-back.
+
 ## Context
 
 `GET /sessions/{id}/events` in `crates/bosun-control/src/api.rs` is an SSE stream. It replays the session's durable events from the `events` table after a cursor (`after=` or `Last-Event-ID`, otherwise from the start), then polls the store for new events and forwards live text deltas. The web pane (`crates/bosun-control/src/ui/index.html`) draws every replayed event into the transcript as it arrives. The terminal client uses the same stream.

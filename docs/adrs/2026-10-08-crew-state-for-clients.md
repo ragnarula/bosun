@@ -3,6 +3,8 @@
 **Date:** 2026-10-08
 **Author:** Pete
 
+> Superseded in part by `2026-11-12-client-api.md`: the driver "a client draws a crew from the stream and the list it already reads" becomes "a client draws the crew it receives", because the control plane builds the crew from these facts. The driver "old stored events and old clients keep working" is dropped: stored data is not migrated. The session list is `GET /api/v1/sessions`, and each entry also carries the member's `status`. The facts recorded here stand, as the reducer's inputs.
+
 ## Context
 
 The web pane and the terminal client show a session tree as a crew: who is working, on what, which files changed, how far the task list has got, and which sessions need the user. Before this decision the facts behind those views were missing or scattered:
