@@ -205,11 +205,13 @@ All client routes move under `/api/v1/`, and the node routes under `/node/v1/`. 
 
 - Every error body is JSON: `{"error": {"code": "session_not_found", "message": "session 3ea3… was not found"}}`. `code` is the `ApiError` variant in snake case. A client branches on `code`, not on `message`.
 - `ApiError::Conflict` splits into one variant per conflict, so each has its own code. An internal error, including the `McpOAuth` internal errors that return no body today, has code `internal` and a message that names what failed.
-- axum's extractor rejections return `invalid_json`, `invalid_path` or `invalid_query`, and the router's fallback returns `not_found`. No error returns an empty body.
+- axum's extractor rejections return `invalid_json`, `invalid_path` or `invalid_query`, with the status the rejection had. The router's fallback returns `not_found` for a path under `/api/` or `/node/`, and a method that a path does not take returns `method_not_allowed`. No error from these paths returns an empty body. A pane path that no route serves keeps its bare `404`.
 
 ### A JSON Schema of the client API
 
-- `schemars` joins the workspace dependencies. Every request, response, item and frame type derives `schemars::JsonSchema`. **`GET /api/v1/schema.json`** serves one JSON Schema document that holds them all, with each type under its name.
+- `schemars` joins the workspace dependencies. Every request, response, item and frame type derives `schemars::JsonSchema`. **`GET /api/v1/schema.json`** serves one JSON Schema document that holds them all, with each type under its name in `$defs`.
+- Each stream has one frame type: `CrewFrame` for the crew stream, `SessionEventsFrame` for a session's `/events`, and `ProjectFrame` for a project's `/events`. In the schema a frame is `{event, data}`: `event` is the SSE `event:` field and `data` the frame's JSON body. The server builds its frames from these types, and the terminal client parses them.
+- The replies that were built with `json!` get a type each: `PushPublicKey`, `ShuffledAvatar` and `McpAuthorization`. The project map's `FileOp` is named `ProjectFileOp` in the schema, apart from the crew's `FileOp`.
 - An OpenAPI description, which would also list the routes, is out of scope: it needs `aide` or `utoipa` to wrap the router, and the route table above is short enough to read.
 
 ## CLI surface

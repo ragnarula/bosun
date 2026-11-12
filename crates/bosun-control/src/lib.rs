@@ -10,6 +10,7 @@ pub mod mcp_oauth;
 pub mod projects;
 pub mod push;
 pub mod registry;
+mod schema;
 pub mod skills_repos;
 pub mod spawn;
 pub mod tools;

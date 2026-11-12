@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -63,7 +64,7 @@ pub fn display_name(persona: &str) -> String {
 }
 
 /// What the crew needs of a persona to draw a member's face.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PersonaLook {
     pub name: String,
     pub avatar_seed: String,
@@ -71,7 +72,7 @@ pub struct PersonaLook {
     pub picture_at_secs: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Avatar {
     /// What the robot is drawn from: the root's persona seed, or a child's
     /// session id, so two members of one persona look different.
@@ -121,7 +122,7 @@ fn encode_uri_component(text: &str) -> String {
 }
 
 /// Which ring and colour a member shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberState {
     NeedsYou,
@@ -133,7 +134,7 @@ pub enum MemberState {
 }
 
 /// The word of a member's state pill. On the wire it is the word itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum StateWord {
     /// The root asks the reader.
     #[serde(rename = "needs you")]
@@ -170,7 +171,7 @@ impl StateWord {
 }
 
 /// A member's status, ready to draw.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberStatus {
     pub state: MemberState,
     pub word: StateWord,
@@ -346,7 +347,7 @@ pub fn short_id(id: &str) -> String {
 }
 
 /// One session of a tree as the crew shows it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Member {
     pub id: String,
     pub parent_id: Option<String>,
@@ -375,7 +376,7 @@ pub struct Member {
 
 /// One order, report or question between two parties, as a member's newest
 /// line shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Exchange {
     pub kind: FlowKind,
     /// The first line of its text, cut to `QUESTION_CAPTION_CHARS`.
@@ -505,7 +506,7 @@ pub fn crew_members(
 
 /// A session with its overview and its status, as the client session list
 /// serves it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionWithStatus {
     #[serde(flatten)]
     pub view: SessionView,
@@ -638,7 +639,7 @@ pub fn sessions_with_status(
 }
 
 /// Which group Home shows a tree in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TreeGroup {
     /// The root asks the reader. A child's question reaches the reader
@@ -650,7 +651,7 @@ pub enum TreeGroup {
 }
 
 /// The reader's open question in a tree, as a Home card names it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TreeQuestion {
     /// The member whose own question it is.
     pub origin: String,
@@ -659,7 +660,7 @@ pub struct TreeQuestion {
 }
 
 /// One session tree as Home shows it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TreeCard {
     pub root: Member,
     /// The root first, then the others in the order they were created.
@@ -721,7 +722,7 @@ pub fn tree_cards(
 }
 
 /// One side of an exchange between the reader and the agents of a tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Party {
     You,
@@ -742,7 +743,7 @@ impl Party {
 }
 
 /// Who an item passes between. The Flow view lists the items that have one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Flow {
     pub from: Party,
     pub to: Party,
@@ -767,27 +768,27 @@ pub enum FoldItem {
 }
 
 /// One call a folded line lists: the tool and what it works on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FoldCall {
     pub name: String,
     pub target: Option<String>,
 }
 
 /// The lines an edit changed, up to a cap, and how many more it changed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Diff {
     pub lines: Vec<DiffLine>,
     pub more: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffLine {
     pub added: bool,
     pub text: String,
 }
 
 /// How an order ended, read from the child's next event after it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderOutcome {
     Done,
@@ -808,7 +809,7 @@ impl From<ChildEventKind> for OrderOutcome {
 /// A `spawn` or `message_child` call: an order from a session to its child.
 /// Its item's flow goes to the persona a spawn starts until the result names
 /// the child.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Order {
     /// The child; None until the spawn's result names it.
     pub child: Option<String>,
@@ -823,7 +824,7 @@ pub struct Order {
 }
 
 /// What one thread item holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemBody {
     /// A user-role text: the reader's message in the root's thread, an order
@@ -888,7 +889,7 @@ pub enum ItemBody {
 }
 
 /// One item of the crew's threads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Item {
     /// The `seq` of the event that created the item.
     pub id: String,
@@ -913,7 +914,7 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Todo,
@@ -921,7 +922,7 @@ pub enum TodoStatus {
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TodoItem {
     pub content: String,
     pub status: TodoStatus,
@@ -963,7 +964,7 @@ pub fn task_groups(items: &[TodoItem]) -> Vec<(&'static str, Vec<&TodoItem>)> {
     .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FileOp {
     Created,
@@ -982,7 +983,7 @@ impl FileOp {
 }
 
 /// One path the crew changed, with every change to it summed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FileChange {
     pub path: String,
     pub op: FileOp,
@@ -1083,7 +1084,7 @@ pub fn record_file(earlier: FileChange, mut change: FileChange) -> FileChange {
 
 /// The edit or write the Files view leads with: the newest one, running or
 /// finished.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct NowEdit {
     pub by: String,
     pub path: String,
@@ -1160,7 +1161,7 @@ pub struct Crew {
 }
 
 /// The reader's open question, as a client draws it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CrewQuestion {
     /// The question item in the root's thread.
     pub item_id: String,
@@ -1173,7 +1174,7 @@ pub struct CrewQuestion {
 }
 
 /// A crew as the client API serves it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CrewView {
     pub root_id: String,
     pub members: Vec<Member>,
@@ -1184,6 +1185,79 @@ pub struct CrewView {
     pub files: Vec<FileChange>,
     pub now: Option<NowEdit>,
     pub question: Option<CrewQuestion>,
+}
+
+/// Live output a member's loop broadcast, which a client adds to the
+/// member's live paragraph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrewDelta {
+    pub member: String,
+    pub text: String,
+}
+
+/// The body of the `ended` frame, which is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrewEnded {}
+
+/// One frame of a crew stream. `event` is the frame's SSE `event:` field,
+/// and `data` its JSON body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum CrewFrame {
+    /// The whole crew, first on every connection.
+    Snapshot(CrewView),
+    /// Every member of the tree.
+    Members(Vec<Member>),
+    /// An item added, or an item an event changed.
+    Item(Item),
+    /// The root's task list.
+    Tasks(Vec<TodoItem>),
+    /// The entry of one path a tool result changed.
+    File(FileChange),
+    /// The leading edit.
+    Now(Option<NowEdit>),
+    /// The reader's open question.
+    Question(Option<CrewQuestion>),
+    Delta(CrewDelta),
+    /// The root's session is gone, and the server closes the stream.
+    Ended(CrewEnded),
+}
+
+impl CrewFrame {
+    /// The frame's SSE `event:` field.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CrewFrame::Snapshot(_) => "snapshot",
+            CrewFrame::Members(_) => "members",
+            CrewFrame::Item(_) => "item",
+            CrewFrame::Tasks(_) => "tasks",
+            CrewFrame::File(_) => "file",
+            CrewFrame::Now(_) => "now",
+            CrewFrame::Question(_) => "question",
+            CrewFrame::Delta(_) => "delta",
+            CrewFrame::Ended(_) => "ended",
+        }
+    }
+
+    /// The frame named `event` with the JSON body `data`. None for a name
+    /// this crate does not know, or a body that does not parse.
+    pub fn parse(event: &str, data: &str) -> Option<CrewFrame> {
+        fn body<T: for<'de> Deserialize<'de>>(data: &str) -> Option<T> {
+            serde_json::from_str(data).ok()
+        }
+        Some(match event {
+            "snapshot" => CrewFrame::Snapshot(body(data)?),
+            "members" => CrewFrame::Members(body(data)?),
+            "item" => CrewFrame::Item(body(data)?),
+            "tasks" => CrewFrame::Tasks(body(data)?),
+            "file" => CrewFrame::File(body(data)?),
+            "now" => CrewFrame::Now(body(data)?),
+            "question" => CrewFrame::Question(body(data)?),
+            "delta" => CrewFrame::Delta(body(data)?),
+            "ended" => CrewFrame::Ended(body(data)?),
+            _ => return None,
+        })
+    }
 }
 
 /// The longest caption a question gives.
@@ -1946,7 +2020,7 @@ fn question_path(crew: &Crew) -> Vec<String> {
 }
 
 /// What an order row shows after the child's tag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderState {
     /// A spawn whose result has not named its child yet.
@@ -1985,7 +2059,7 @@ pub fn order_state(members: &[Member], order: &Order) -> OrderState {
 }
 
 /// What passes between two parties of a tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowKind {
     Order,
@@ -2298,6 +2372,55 @@ mod tests {
 
     use super::fixtures::*;
     use super::*;
+
+    /// One frame of each kind.
+    pub(crate) fn one_of_each_crew_frame() -> Vec<CrewFrame> {
+        let item = Item {
+            id: "1".into(),
+            author: "root".into(),
+            threads: vec!["root".into()],
+            at_ms: Some(1),
+            flow: None,
+            body: ItemBody::Text { text: "hi".into() },
+        };
+        let file = FileChange {
+            path: "a.rs".into(),
+            op: FileOp::Edited,
+            lines: Some((1, 2)),
+            by: "root".into(),
+            at_ms: Some(1),
+            diff: Diff::default(),
+        };
+        vec![
+            CrewFrame::Snapshot(Crew::new("root").view()),
+            CrewFrame::Members(Vec::new()),
+            CrewFrame::Item(item),
+            CrewFrame::Tasks(Vec::new()),
+            CrewFrame::File(file),
+            CrewFrame::Now(None),
+            CrewFrame::Question(None),
+            CrewFrame::Delta(CrewDelta {
+                member: "root".into(),
+                text: "he".into(),
+            }),
+            CrewFrame::Ended(CrewEnded {}),
+        ]
+    }
+
+    #[test]
+    fn a_crew_frame_is_its_name_and_its_body() {
+        for frame in one_of_each_crew_frame() {
+            let value = serde_json::to_value(&frame).unwrap();
+            assert_eq!(value["event"], frame.name());
+            let data = value["data"].to_string();
+            assert_eq!(CrewFrame::parse(frame.name(), &data), Some(frame));
+        }
+        assert_eq!(
+            CrewFrame::parse("ended", "{}"),
+            Some(CrewFrame::Ended(CrewEnded {}))
+        );
+        assert_eq!(CrewFrame::parse("unknown", "{}"), None);
+    }
 
     fn bodies<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<&'a ItemBody> {
         items.map(|item| &item.body).collect()

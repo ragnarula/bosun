@@ -1232,10 +1232,9 @@ mod tests {
 
     #[test]
     fn the_files_view_draws_the_file_frames_newest_first() {
+        use bosun_common::crew::CrewFrame;
         use bosun_common::crew::FileChange;
         use bosun_common::crew::FileOp;
-
-        use crate::crew_state::CrewFrame;
 
         let mut state = state(&crew());
         assert!(

@@ -4,10 +4,11 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use bosun_common::types::UpdateStatus;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NodeHealth {
     pub name: String,
     #[serde(default)]

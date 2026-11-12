@@ -48,14 +48,20 @@ use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
 use bosun_common::mcp::McpServerSecret;
+use bosun_common::project::ProjectFrame;
+use bosun_common::project::ProjectGone;
 use bosun_common::project::ProjectSummary;
 use bosun_common::project::ProjectView;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
+use bosun_common::session::EventFrame;
+use bosun_common::session::HistoryMarker;
 use bosun_common::session::InterruptCause;
+use bosun_common::session::LiveDelta;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_common::session::Session;
+use bosun_common::session::SessionEventsFrame;
 use bosun_common::session::SessionOverview;
 use bosun_common::session::SessionState;
 use bosun_common::session::SessionView;
@@ -83,9 +89,9 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::json;
 use thiserror::Error;
 use tokio::sync::broadcast;
 use tokio::sync::oneshot;
@@ -770,6 +776,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/mcp/servers/{name}/authorize", post(authorize_mcp_server))
         .route("/mcp/servers/{name}/retry", post(retry_mcp_server))
+        .route("/schema.json", get(schema))
         .method_not_allowed_fallback(method_not_allowed);
     let node = Router::new()
         .route("/poll", post(poll))
@@ -840,11 +847,23 @@ async fn method_not_allowed(method: Method, OriginalUri(uri): OriginalUri) -> Ap
     }
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct PushPublicKey {
+    public_key: String,
+}
+
+/// The JSON Schema of every type the client routes take or send.
+async fn schema() -> Json<serde_json::Value> {
+    Json(crate::schema::client_api_schema())
+}
+
 /// The public key a browser subscribes to push notifications with.
 #[instrument(skip(state))]
-async fn push_key(State(state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn push_key(State(state): State<Arc<AppState>>) -> Result<Json<PushPublicKey>, ApiError> {
     let key = crate::push::PushKey::load(&state.store).await?;
-    Ok(Json(json!({ "public_key": key.public_key() })))
+    Ok(Json(PushPublicKey {
+        public_key: key.public_key(),
+    }))
 }
 
 /// Keeps a browser's push subscription, so it gets the trees' notifications.
@@ -866,8 +885,8 @@ async fn add_push_subscription(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize)]
-struct PushEndpoint {
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct PushEndpoint {
     endpoint: String,
 }
 
@@ -914,7 +933,7 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Json<Vec<NodeHealth>> {
 /// value, the description to show beside it, whether it is the default, and
 /// its avatar: the seed its robot is drawn from, and when a picture replaced
 /// the robot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PersonaSummary {
     pub name: String,
     pub description: String,
@@ -1031,17 +1050,22 @@ async fn remove_avatar(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct ShuffledAvatar {
+    avatar_seed: String,
+}
+
 /// Draws the persona a new robot: a fresh random seed, answered so the
 /// client can draw it at once.
 #[instrument(skip(state))]
 async fn shuffle_avatar(
     State(state): State<Arc<AppState>>,
     ApiPath(name): ApiPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<ShuffledAvatar>, ApiError> {
     configured_persona(&state, &name)?;
     let seed = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
     state.store.set_avatar_seed(&name, &seed).await?;
-    Ok(Json(json!({ "avatar_seed": seed })))
+    Ok(Json(ShuffledAvatar { avatar_seed: seed }))
 }
 
 async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
@@ -1132,10 +1156,13 @@ async fn project_events(
         .view(&id)
         .ok_or_else(|| ApiError::ProjectNotFound { id: id.clone() })?;
     let hub = state.projects.clone();
-    let frame = |view: &ProjectView| {
-        SseEvent::default()
-            .event("project")
-            .data(serde_json::to_string(view).expect("a project view serializes"))
+    let frame = |frame: ProjectFrame| {
+        let event = SseEvent::default().event(frame.name());
+        match &frame {
+            ProjectFrame::Project(body) => event.json_data(body),
+            ProjectFrame::Gone(body) => event.json_data(body),
+        }
+        .expect("a project frame serializes")
     };
     let stream = stream::unfold(
         (Some(first), updates, hub, id, false),
@@ -1144,7 +1171,10 @@ async fn project_events(
                 return None;
             }
             if let Some(view) = first {
-                return Some((Ok(frame(&view)), (None, updates, hub, id, false)));
+                return Some((
+                    Ok(frame(ProjectFrame::Project(Box::new(view)))),
+                    (None, updates, hub, id, false),
+                ));
             }
             loop {
                 match updates.recv().await {
@@ -1153,11 +1183,12 @@ async fn project_events(
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
                 return Some(match hub.view(&id) {
-                    Some(view) => (Ok(frame(&view)), (None, updates, hub, id, false)),
+                    Some(view) => (
+                        Ok(frame(ProjectFrame::Project(Box::new(view)))),
+                        (None, updates, hub, id, false),
+                    ),
                     None => (
-                        Ok(SseEvent::default()
-                            .event("gone")
-                            .data(json!({ "id": id }).to_string())),
+                        Ok(frame(ProjectFrame::Gone(ProjectGone { id: id.clone() }))),
                         (None, updates, hub, id, true),
                     ),
                 });
@@ -1196,7 +1227,7 @@ async fn session_detail(
 
 /// One session's recorded model calls, oldest first, with their aggregates.
 /// Token and cost fields are summed with None counted as zero.
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub struct ModelCallSummary {
     pub calls: Vec<ModelCall>,
     pub total_input_tokens: u64,
@@ -1523,8 +1554,8 @@ async fn clear(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
-struct DirsQuery {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DirsQuery {
     path: Option<PathBuf>,
 }
 
@@ -1712,8 +1743,8 @@ async fn skill_repos(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Skil
     Ok(Json(state.store.list_skill_repos().await?))
 }
 
-#[derive(Debug, Deserialize)]
-struct AddSkillRepoRequest {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct AddSkillRepoRequest {
     repo: String,
 
     /// The branch, tag, or sha to track; the host's default branch when
@@ -1747,8 +1778,8 @@ async fn update_skill_repo(
 
 /// The fields `PATCH /api/v1/skills/repos/{repo}` changes. A field left out
 /// keeps its stored value.
-#[derive(Debug, Deserialize)]
-struct PatchSkillRepoRequest {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct PatchSkillRepoRequest {
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -1815,8 +1846,8 @@ async fn mcp_servers(State(state): State<Arc<AppState>>) -> Result<Json<Vec<McpS
     Ok(Json(servers))
 }
 
-#[derive(Debug, Deserialize)]
-struct AddMcpServerRequest {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct AddMcpServerRequest {
     name: String,
     url: String,
     auth: McpAuth,
@@ -1869,8 +1900,8 @@ async fn add_mcp_server(
 
 /// The fields `PATCH /api/v1/mcp/servers/{name}` changes. A field left out
 /// keeps its stored value.
-#[derive(Debug, Deserialize)]
-struct UpdateMcpServerRequest {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateMcpServerRequest {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -1977,13 +2008,19 @@ async fn retry_mcp_server(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct McpAuthorization {
+    /// The URL the browser must navigate to.
+    authorize_url: String,
+}
+
 /// Starts the OAuth auth-code flow for an OAuth server and returns the URL
 /// the browser must navigate to.
 #[instrument(skip(state))]
 async fn authorize_mcp_server(
     State(state): State<Arc<AppState>>,
     ApiPath(name): ApiPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<McpAuthorization>, ApiError> {
     let server = state
         .store
         .load_mcp_server(&name)
@@ -1993,7 +2030,7 @@ async fn authorize_mcp_server(
         return Err(ApiError::McpServerNotOAuth { name });
     }
     let authorize_url = state.mcp_oauth.start_authorization(&server).await?;
-    Ok(Json(json!({ "authorize_url": authorize_url })))
+    Ok(Json(McpAuthorization { authorize_url }))
 }
 
 /// The OAuth callback: the authorization server redirects the operator's
@@ -2044,8 +2081,8 @@ fn validate_mcp_url(url: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct AddMessageRequest {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct AddMessageRequest {
     content: String,
     /// A new instruction rather than an answer: while a surfaced child ask
     /// is pending, an answer routes mechanically to the origin leaf, and a
@@ -2206,8 +2243,8 @@ async fn interrupt_tree(state: &AppState, owner: &str) -> Result<(), ApiError> {
 }
 
 /// The fields `PATCH /api/v1/sessions/{id}` changes.
-#[derive(Debug, Deserialize)]
-struct UpdateSessionRequest {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateSessionRequest {
     #[serde(default)]
     persona: Option<String>,
     #[serde(default)]
@@ -2301,8 +2338,8 @@ async fn switch_persona(
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct EventsQuery {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct EventsQuery {
     after: Option<i64>,
     /// Replay only the newest this-many messages, with the events between
     /// them, when the request carries no cursor. The stream then opens with a
@@ -2318,16 +2355,16 @@ pub(crate) const HISTORY_PAGE_MAX: usize = 500;
 /// How many messages a history page carries when the request names none.
 const HISTORY_PAGE_DEFAULT: usize = 50;
 
-#[derive(Debug, Deserialize)]
-struct HistoryQuery {
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct HistoryQuery {
     before: i64,
     messages: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
-struct HistoryPage {
-    /// The page's events, oldest first, in the stream's `{seq, event}` shape.
-    events: Vec<serde_json::Value>,
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct HistoryPage {
+    /// The page's events, oldest first.
+    events: Vec<EventFrame>,
     /// Whether the session has events older than the page.
     more: bool,
 }
@@ -2355,7 +2392,7 @@ async fn history(
         events: page
             .events
             .into_iter()
-            .map(|(seq, event)| json!({ "seq": seq, "event": event }))
+            .map(|(seq, event)| EventFrame { seq, event })
             .collect(),
         more: page.more,
     }))
@@ -2450,12 +2487,7 @@ async fn session_stream(
 
     let live = match state.loops.subscribe(&id) {
         Some(receiver) => live_output(receiver)
-            .map(|text| {
-                Ok(SseEvent::default()
-                    .event("delta")
-                    .json_data(json!({ "text": text }))
-                    .expect("serializing a json value cannot fail"))
-            })
+            .map(|text| Ok(events_frame(SessionEventsFrame::Delta(LiveDelta { text }))))
             .boxed(),
         None => stream::empty().boxed(),
     };
@@ -2468,10 +2500,7 @@ async fn session_stream(
 /// `more` says whether the session has older events to ask for. The frame has
 /// no SSE id, so a reconnect's `Last-Event-ID` never points at it.
 fn history_frame(before: Option<i64>, more: bool) -> SseEvent {
-    SseEvent::default()
-        .event("history")
-        .json_data(json!({ "before": before, "more": more }))
-        .expect("serializing a json value cannot fail")
+    events_frame(SessionEventsFrame::History(HistoryMarker { before, more }))
 }
 
 /// One durable frame: the seq in the SSE id and in the payload, so a client
@@ -2479,11 +2508,17 @@ fn history_frame(before: Option<i64>, more: bool) -> SseEvent {
 /// left off.
 fn durable_frame(event: ScopedEvent) -> Result<SseEvent, Infallible> {
     let ScopedEvent { seq, event, .. } = event;
-    Ok(SseEvent::default()
-        .event("event")
-        .id(seq.to_string())
-        .json_data(json!({ "seq": seq, "event": event }))
-        .expect("serializing a json value cannot fail"))
+    Ok(events_frame(SessionEventsFrame::Event(EventFrame { seq, event })).id(seq.to_string()))
+}
+
+fn events_frame(frame: SessionEventsFrame) -> SseEvent {
+    let event = SseEvent::default().event(frame.name());
+    match &frame {
+        SessionEventsFrame::Event(body) => event.json_data(body),
+        SessionEventsFrame::Delta(body) => event.json_data(body),
+        SessionEventsFrame::History(body) => event.json_data(body),
+    }
+    .expect("a session events frame serializes")
 }
 
 /// Enqueues a command for the node and waits for its result, delivered in the
@@ -2676,6 +2711,7 @@ pub(crate) mod tests {
     use hyper::client::conn::http1;
     use hyper_util::rt::TokioIo;
     use serde_json::Value;
+    use serde_json::json;
     use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio::net::TcpStream;
@@ -12464,5 +12500,17 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(response.bytes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_schema_route_serves_the_client_api_schema() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let response = reqwest::get(format!("http://{addr}/api/v1/schema.json"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let schema: Value = response.json().await.unwrap();
+        assert!(schema["$defs"]["CrewFrame"].is_object());
     }
 }

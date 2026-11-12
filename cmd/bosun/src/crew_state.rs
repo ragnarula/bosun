@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 
+use bosun_common::crew::CrewDelta;
+use bosun_common::crew::CrewFrame;
 use bosun_common::crew::CrewQuestion;
 use bosun_common::crew::CrewView;
 use bosun_common::crew::FileChange;
@@ -18,51 +20,6 @@ use bosun_common::crew::NowEdit;
 use bosun_common::crew::Party;
 use bosun_common::crew::TodoItem;
 use bosun_common::crew::upward;
-use serde::Deserialize;
-
-/// One frame of the crew stream, named by its SSE `event:` field.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CrewFrame {
-    Snapshot(CrewView),
-    Members(Vec<Member>),
-    Item(Item),
-    Tasks(Vec<TodoItem>),
-    File(FileChange),
-    Now(Option<NowEdit>),
-    Question(Option<CrewQuestion>),
-    Delta(Delta),
-    /// The root's session is gone, and the server closes the stream.
-    Ended,
-}
-
-/// Live output a member's loop broadcast.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Delta {
-    pub member: String,
-    pub text: String,
-}
-
-impl CrewFrame {
-    /// The frame named `event` with the JSON body `data`. None for a name
-    /// this client does not know, or a body that does not parse.
-    pub fn parse(event: &str, data: &str) -> Option<CrewFrame> {
-        fn body<T: for<'de> Deserialize<'de>>(data: &str) -> Option<T> {
-            serde_json::from_str(data).ok()
-        }
-        Some(match event {
-            "snapshot" => CrewFrame::Snapshot(body(data)?),
-            "members" => CrewFrame::Members(body(data)?),
-            "item" => CrewFrame::Item(body(data)?),
-            "tasks" => CrewFrame::Tasks(body(data)?),
-            "file" => CrewFrame::File(body(data)?),
-            "now" => CrewFrame::Now(body(data)?),
-            "question" => CrewFrame::Question(body(data)?),
-            "delta" => CrewFrame::Delta(body(data)?),
-            "ended" => CrewFrame::Ended,
-            _ => return None,
-        })
-    }
-}
 
 /// A crew as the stream has given it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -139,10 +96,10 @@ impl CrewState {
             }
             CrewFrame::Now(now) => self.now = now,
             CrewFrame::Question(question) => self.question = question,
-            CrewFrame::Delta(Delta { member, text }) => {
+            CrewFrame::Delta(CrewDelta { member, text }) => {
                 self.live.entry(member).or_default().push_str(&text);
             }
-            CrewFrame::Ended => {}
+            CrewFrame::Ended(_) => {}
         }
     }
 
@@ -162,6 +119,7 @@ impl CrewState {
 
 #[cfg(test)]
 mod tests {
+    use bosun_common::crew::CrewEnded;
     use bosun_common::crew::FileOp;
     use bosun_common::crew::fixtures::*;
     use bosun_common::session::Role;
@@ -201,7 +159,7 @@ mod tests {
     }
 
     fn delta(member: &str, text: &str) -> CrewFrame {
-        CrewFrame::Delta(Delta {
+        CrewFrame::Delta(CrewDelta {
             member: member.into(),
             text: text.into(),
         })
@@ -228,7 +186,10 @@ mod tests {
             CrewFrame::parse("question", "null"),
             Some(CrewFrame::Question(None))
         );
-        assert_eq!(CrewFrame::parse("ended", "{}"), Some(CrewFrame::Ended));
+        assert_eq!(
+            CrewFrame::parse("ended", "{}"),
+            Some(CrewFrame::Ended(CrewEnded {}))
+        );
         assert_eq!(CrewFrame::parse("later", "{}"), None, "an unknown frame");
         assert_eq!(
             CrewFrame::parse("item", "{}"),

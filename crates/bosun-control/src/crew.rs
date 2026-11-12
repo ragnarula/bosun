@@ -13,6 +13,9 @@ use axum::response::sse::Event as SseEvent;
 use axum::response::sse::KeepAlive;
 use axum::response::sse::Sse;
 use bosun_common::crew::Crew;
+use bosun_common::crew::CrewDelta;
+use bosun_common::crew::CrewEnded;
+use bosun_common::crew::CrewFrame;
 use bosun_common::crew::CrewView;
 use bosun_common::crew::ItemBody;
 use bosun_common::crew::Member;
@@ -28,8 +31,6 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use futures_util::stream::BoxStream;
 use futures_util::stream::SelectAll;
-use serde::Serialize;
-use serde_json::json;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio::time::Interval;
@@ -88,7 +89,7 @@ async fn follow_crew(
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
     let root = tree_root(&state, id).await?;
     let (crew, last_seq) = build_crew(&state, id, &root).await?;
-    let snapshot = frame("snapshot", &crew.view());
+    let snapshot = frame(CrewFrame::Snapshot(crew.view()));
     let follower = CrewFollower::new(state, crew, last_seq, polls);
     let changes = stream::unfold(follower, |mut follower| async move {
         let frames = follower.next_frames().await?;
@@ -173,11 +174,20 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
 }
 
 /// One SSE frame: its type in the `event:` field, and its body as JSON.
-fn frame(kind: &'static str, body: &impl Serialize) -> SseEvent {
-    SseEvent::default()
-        .event(kind)
-        .json_data(body)
-        .expect("a crew frame serializes")
+fn frame(frame: CrewFrame) -> SseEvent {
+    let event = SseEvent::default().event(frame.name());
+    match &frame {
+        CrewFrame::Snapshot(body) => event.json_data(body),
+        CrewFrame::Members(body) => event.json_data(body),
+        CrewFrame::Item(body) => event.json_data(body),
+        CrewFrame::Tasks(body) => event.json_data(body),
+        CrewFrame::File(body) => event.json_data(body),
+        CrewFrame::Now(body) => event.json_data(body),
+        CrewFrame::Question(body) => event.json_data(body),
+        CrewFrame::Delta(body) => event.json_data(body),
+        CrewFrame::Ended(body) => event.json_data(body),
+    }
+    .expect("a crew frame serializes")
 }
 
 fn ticks(period: Duration) -> Interval {
@@ -283,7 +293,7 @@ impl CrewFollower {
             Wake::Events => self.poll_events().await,
             Wake::Sessions => self.poll_sessions().await,
             Wake::Live(Live::Delta { member, text }) => {
-                vec![frame("delta", &json!({ "member": member, "text": text }))]
+                vec![frame(CrewFrame::Delta(CrewDelta { member, text }))]
             }
             Wake::Live(Live::Closed { member }) => {
                 self.live_members.remove(&member);
@@ -330,16 +340,16 @@ impl CrewFollower {
                 {
                     writers.push(child.clone());
                 }
-                frames.push(frame("item", item));
+                frames.push(frame(CrewFrame::Item(item.clone())));
             }
             if change.tasks {
-                frames.push(frame("tasks", &self.crew.tasks));
+                frames.push(frame(CrewFrame::Tasks(self.crew.tasks.clone())));
             }
             if change.now {
-                frames.push(frame("now", &self.crew.now));
+                frames.push(frame(CrewFrame::Now(self.crew.now.clone())));
             }
             if change.question {
-                frames.push(frame("question", &self.crew.open_question()));
+                frames.push(frame(CrewFrame::Question(self.crew.open_question())));
             }
             writers.push(event.session_id);
         }
@@ -365,7 +375,7 @@ impl CrewFollower {
             .iter()
             .rev()
             .filter(|file| !self.crew.files.contains(file))
-            .map(|file| frame("file", file))
+            .map(|file| frame(CrewFrame::File(file.clone())))
             .collect();
         self.crew.set_files(files);
         frames
@@ -377,7 +387,7 @@ impl CrewFollower {
             Ok(true) => {}
             Ok(false) => {
                 self.ended = true;
-                return vec![frame("ended", &json!({}))];
+                return vec![frame(CrewFrame::Ended(CrewEnded {}))];
             }
             Err(error) => {
                 warn!(root_id = %root, error = %error.display_chain(), "failed to read the crew's sessions");
@@ -394,7 +404,7 @@ impl CrewFollower {
             return None;
         }
         self.sent_members = self.crew.members.clone();
-        Some(frame("members", &self.sent_members))
+        Some(frame(CrewFrame::Members(self.sent_members.clone())))
     }
 
     /// Subscribes to the live output of every member, and of each session in
@@ -437,6 +447,7 @@ mod tests {
     use bytes::Bytes;
     use reqwest::StatusCode;
     use serde_json::Value;
+    use serde_json::json;
     use tempfile::TempDir;
     use tempfile::tempdir;
 

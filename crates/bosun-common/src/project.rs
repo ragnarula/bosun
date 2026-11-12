@@ -2,6 +2,7 @@
 //! from one session's working copy, and the project view the control plane
 //! builds from every working copy of the same repository.
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -19,7 +20,7 @@ pub const MAX_REMOTE_BRANCHES: usize = 200;
 pub const MAX_FEED_ENTRIES: usize = 50;
 
 /// One commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CommitInfo {
     pub sha: String,
     pub subject: String,
@@ -31,8 +32,10 @@ pub struct CommitInfo {
     pub pushed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Named `ProjectFileOp` in the schema, apart from the crew's `FileOp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ProjectFileOp")]
 pub enum FileOp {
     Created,
     Edited,
@@ -41,7 +44,7 @@ pub enum FileOp {
 
 /// A file with changes that are not committed, and its line counts against
 /// `HEAD`. An untracked file counts every line as added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DirtyFile {
     pub path: String,
     pub op: FileOp,
@@ -52,7 +55,7 @@ pub struct DirtyFile {
 /// What a node reads from one session's working copy. The executor's
 /// `git_state` call answers it; a directory that is not a git working copy
 /// answers `null`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitState {
     /// The top of the working copy, which may be above the session's directory.
     pub root: String,
@@ -84,7 +87,7 @@ pub struct GitState {
 }
 
 /// How the folder a lane lives in came to exist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyKind {
     /// A clone Bosun made for a session.
@@ -95,7 +98,7 @@ pub enum CopyKind {
     Worktree,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrState {
     Draft,
@@ -104,7 +107,7 @@ pub enum PrState {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChecksState {
     Running,
@@ -112,7 +115,7 @@ pub enum ChecksState {
     Failed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewState {
     Approved,
@@ -120,7 +123,7 @@ pub enum ReviewState {
 }
 
 /// A branch's newest pull request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
@@ -134,7 +137,7 @@ pub struct PullRequest {
 }
 
 /// Whether the project's pull requests can be read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrSource {
     /// Read from GitHub.
@@ -148,7 +151,7 @@ pub enum PrSource {
 }
 
 /// One session working copy, as a lane of the map.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Lane {
     /// `node:root`, stable while the folder exists.
     pub key: String,
@@ -172,7 +175,7 @@ pub struct Lane {
 }
 
 /// A branch that was merged into the main branch recently.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MergedLane {
     pub branch: String,
     pub pr: Option<u64>,
@@ -182,14 +185,14 @@ pub struct MergedLane {
 }
 
 /// A file that two lanes both change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Overlap {
     pub path: String,
     /// The two lanes' keys.
     pub lanes: [String; 2],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedKind {
     Created,
@@ -206,7 +209,7 @@ pub enum FeedKind {
 }
 
 /// One thing that happened in a project. Clients write the words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FeedEntry {
     pub at_secs: i64,
     pub kind: FeedKind,
@@ -233,7 +236,7 @@ pub struct FeedEntry {
 }
 
 /// Everything the map draws for one repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectView {
     pub id: String,
     pub name: String,
@@ -254,8 +257,35 @@ pub struct ProjectView {
     pub feed: Vec<FeedEntry>,
 }
 
+/// The body of a `gone` frame: the map no longer holds the project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectGone {
+    pub id: String,
+}
+
+/// One frame of a project's events. `event` is the frame's SSE `event:`
+/// field, and `data` its JSON body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum ProjectFrame {
+    /// The project as it is now.
+    Project(Box<ProjectView>),
+    /// The project left the map, and the server closes the stream.
+    Gone(ProjectGone),
+}
+
+impl ProjectFrame {
+    /// The frame's SSE `event:` field.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ProjectFrame::Project(_) => "project",
+            ProjectFrame::Gone(_) => "gone",
+        }
+    }
+}
+
 /// One project in the list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectSummary {
     pub id: String,
     pub name: String,

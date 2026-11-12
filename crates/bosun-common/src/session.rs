@@ -1,17 +1,18 @@
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::tool::ALL_TOOLS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
     ReadOnly,
     ReadWrite,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
     Creating,
@@ -23,7 +24,7 @@ pub enum SessionState {
 
 /// Why a session was interrupted, recorded on the session so stop semantics
 /// can tell a user-requested halt from a crash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptCause {
     /// The user interrupted the session.
@@ -33,7 +34,7 @@ pub enum InterruptCause {
     Crash,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Session {
     pub id: String,
     pub node: String,
@@ -84,7 +85,7 @@ pub struct Session {
 
 /// What a session is doing, served beside it in the session list so a client
 /// can draw the session without opening its stream.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionOverview {
     /// The summed cost of the session's metered model calls.
     #[serde(default)]
@@ -101,7 +102,7 @@ pub struct SessionOverview {
 }
 
 /// One loop activity and when the loop recorded it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActivityAt {
     pub at_ms: u64,
     #[serde(flatten)]
@@ -109,7 +110,7 @@ pub struct ActivityAt {
 }
 
 /// A task list counted by status.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskCounts {
     pub total: usize,
     pub done: usize,
@@ -117,7 +118,7 @@ pub struct TaskCounts {
 }
 
 /// A session as the session list serves it: the row, then its overview.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionView {
     #[serde(flatten)]
     pub session: Session,
@@ -129,7 +130,7 @@ fn default_allowed_tools() -> String {
     ALL_TOOLS.into()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     User,
@@ -162,7 +163,7 @@ impl Role {
 
 /// One piece of a turn's transcript. A message carries exactly one block, so
 /// tool calls, results, questions and text all append as separate messages.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Block {
     Text {
@@ -280,7 +281,7 @@ pub enum Block {
 /// question the parent answers, denies, or passes up (ask gating, S6), or a
 /// failure notice (crash reporting, S8). The event channel carries all three
 /// from the start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildEventKind {
     /// The child ended its turn without an ask: its final words, reporting
@@ -304,10 +305,54 @@ impl ChildEventKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
     pub role: Role,
     pub block: Block,
+}
+
+/// A durable event with its `seq`: the body of an `event` frame of a
+/// session's events, and one event of a history page.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EventFrame {
+    pub seq: i64,
+    pub event: Event,
+}
+
+/// Live output the session's loop broadcast, which the store does not keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveDelta {
+    pub text: String,
+}
+
+/// Where a tail replay starts: `before` is the `seq` of its first event, and
+/// `more` says whether the session has older events to ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryMarker {
+    pub before: Option<i64>,
+    pub more: bool,
+}
+
+/// One frame of a session's events. `event` is the frame's SSE `event:`
+/// field, and `data` its JSON body.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum SessionEventsFrame {
+    /// A durable event. Its `seq` is also the frame's SSE id.
+    Event(EventFrame),
+    Delta(LiveDelta),
+    History(HistoryMarker),
+}
+
+impl SessionEventsFrame {
+    /// The frame's SSE `event:` field.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SessionEventsFrame::Event(_) => "event",
+            SessionEventsFrame::Delta(_) => "delta",
+            SessionEventsFrame::History(_) => "history",
+        }
+    }
 }
 
 /// Durable events replayed over SSE. `Delta` is not part of this enum; text
@@ -317,7 +362,7 @@ pub struct Message {
 /// store appended the event, or, for `Activity`, the phase transition the
 /// loop recorded. It is optional because events stored before the stamp
 /// existed carry no such field; serde reads a missing stamp as `None`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
     Message {
@@ -403,7 +448,7 @@ impl Event {
 
 /// The phase of the agent loop an `Event::Activity` records. Each variant
 /// carries the phase's detail.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum ActivityPhase {
     WakeStarted,
@@ -451,6 +496,29 @@ pub enum ActivityPhase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_events_frame_is_its_name_and_its_body() {
+        let frames = [
+            SessionEventsFrame::Event(EventFrame {
+                seq: 3,
+                event: Event::State {
+                    at_ms: None,
+                    state: SessionState::Running,
+                    interrupt_cause: None,
+                },
+            }),
+            SessionEventsFrame::Delta(LiveDelta { text: "he".into() }),
+            SessionEventsFrame::History(HistoryMarker {
+                before: Some(3),
+                more: true,
+            }),
+        ];
+        for frame in frames {
+            let value = serde_json::to_value(&frame).unwrap();
+            assert_eq!(value["event"], frame.name());
+        }
+    }
 
     #[test]
     fn a_tool_start_without_a_target_serializes_as_it_did_before_targets() {

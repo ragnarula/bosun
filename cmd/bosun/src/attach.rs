@@ -15,6 +15,7 @@ use anyhow::Context;
 use bosun_agent::sse::SseError;
 use bosun_agent::sse::SseEvent;
 use bosun_agent::sse::sse_stream;
+use bosun_common::crew::CrewFrame;
 use bosun_common::crew::CrewView;
 use bosun_common::crew::Member;
 use bosun_common::crew::MemberState;
@@ -23,6 +24,8 @@ use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
 use bosun_common::session::Event;
+use bosun_common::session::EventFrame;
+use bosun_common::session::LiveDelta;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_control::api::PersonaSummary;
@@ -64,12 +67,10 @@ use ratatui::widgets::List;
 use ratatui::widgets::ListState;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Wrap;
-use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::crew;
-use crate::crew_state::CrewFrame;
 use crate::crew_state::CrewState;
 use crate::markdown::DiagramCache;
 use crate::markdown::markdown_rows;
@@ -1488,30 +1489,17 @@ fn input_row(input: &str, inner_width: usize) -> (TuiLine<'static>, usize) {
     (line, tail.chars().count())
 }
 
-/// A durable frame of a session's events.
-#[derive(Debug, Deserialize)]
-struct DurableFrame {
-    seq: i64,
-    event: Event,
-}
-
-/// A live frame of a session's events: output the loop has not stored yet.
-#[derive(Debug, Deserialize)]
-struct DeltaFrame {
-    text: String,
-}
-
 /// Applies one SSE frame of a session's events to its Log. A frame this
 /// client does not know, or one that does not parse, is skipped.
 fn apply_log_sse(log: &mut SessionLog, sse: &SseEvent) {
     match sse.event.as_deref() {
         Some("event") => {
-            if let Ok(frame) = serde_json::from_str::<DurableFrame>(&sse.data) {
+            if let Ok(frame) = serde_json::from_str::<EventFrame>(&sse.data) {
                 log.apply_event(frame.seq, &frame.event);
             }
         }
         Some("delta") => {
-            if let Ok(frame) = serde_json::from_str::<DeltaFrame>(&sse.data) {
+            if let Ok(frame) = serde_json::from_str::<LiveDelta>(&sse.data) {
                 log.apply_delta(&frame.text);
             }
         }
@@ -1851,7 +1839,7 @@ async fn stream_events(
             }
             item = stream.next() => match item {
                 Some(Ok(sse)) => match crew_frame(&sse) {
-                    Some(CrewFrame::Ended) => return Ok(StreamOutcome::Ended),
+                    Some(CrewFrame::Ended(_)) => return Ok(StreamOutcome::Ended),
                     Some(frame) => {
                         app.state.crew.apply(frame);
                         redraw(terminal, app)?;
@@ -4265,7 +4253,10 @@ mod tests {
         let frame = crew_frame(&crew("delta", r#"{"member":"s1","text":"hel"}"#)).unwrap();
         app.state.crew.apply(frame);
         assert_eq!(app.state.crew.live["s1"], "hel");
-        assert_eq!(crew_frame(&crew("ended", "{}")), Some(CrewFrame::Ended));
+        assert_eq!(
+            crew_frame(&crew("ended", "{}")),
+            Some(CrewFrame::Ended(bosun_common::crew::CrewEnded {}))
+        );
         assert_eq!(
             crew_frame(&SseEvent {
                 event: None,
@@ -4338,7 +4329,7 @@ mod tests {
         let mut app = crew_app();
         app.state
             .crew
-            .apply(CrewFrame::Delta(crate::crew_state::Delta {
+            .apply(CrewFrame::Delta(bosun_common::crew::CrewDelta {
                 member: "c1".into(),
                 text: "parsing the".into(),
             }));

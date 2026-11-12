@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -42,7 +43,7 @@ pub struct SkillReference {
 
 /// A skill repo row as listed: the tracked ref, the commit currently indexed
 /// (`sha`), and the package count the management UI shows per repo.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkillRepo {
     pub repo: String,
     pub host: String,

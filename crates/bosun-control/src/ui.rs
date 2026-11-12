@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::response::Response;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use tracing::info;
 use tracing::instrument;
@@ -232,7 +233,7 @@ pub(crate) const VIEWPORT_REPORT_MAX_BYTES: usize = 16 * 1024;
 
 /// A batch of viewport samples from one page load, sent when the page is
 /// loaded with `?viewport-report`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ViewportReport {
     /// Tells one page load's samples from another's.
     page: String,
@@ -247,7 +248,7 @@ pub struct ViewportReport {
 
 /// What the pane saw of the viewport as one event arrived, before the pane
 /// answered it. Sizes and places are CSS pixels.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct ViewportSample {
     /// The page's `performance.now()` when the event arrived, in ms.
     at: f64,
@@ -266,7 +267,7 @@ struct ViewportSample {
     focused: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 struct VisualViewport {
     width: Option<f64>,
     height: Option<f64>,
@@ -275,7 +276,7 @@ struct VisualViewport {
     scale: Option<f64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Edges {
     top: f64,
     bottom: f64,

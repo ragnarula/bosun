@@ -5,13 +5,14 @@
 //! and read endpoints never return the secret columns; the load-one-with-
 //! secrets shape stays inside the store and the connection manager.
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::tool::tool_name_is_valid;
 
 /// A configured MCP server's authentication kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum McpAuth {
     /// No authentication.
@@ -37,7 +38,7 @@ impl McpAuth {
 /// A configured MCP server as listed and returned by the registry routes.
 /// Secret values are deliberately absent; the store's load-with-secrets
 /// shape is separate so a list can never leak them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct McpServer {
     pub name: String,
     pub url: String,

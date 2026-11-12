@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -43,7 +44,7 @@ pub struct PollRequest {
 /// The node's update state as of its last poll. The node computes it from the
 /// control plane's version, its own version, its update config, and the
 /// outcome of its last update attempt.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateStatus {
     #[default]
@@ -143,7 +144,7 @@ impl NodeCommand {
 
 /// A demand that a node apply the control plane's version. The control plane
 /// fills in its own version; only the force flag travels from the CLI.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct NodeUpdateRequest {
     #[serde(default)]
     pub force: bool,
@@ -191,7 +192,7 @@ impl CommandResult {
 
 /// The body of `POST /api/v1/sessions`: a root session on `node`, working on
 /// what `source` names.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CreateSessionRequest {
     pub node: String,
     pub source: SessionSource,
@@ -208,7 +209,7 @@ pub struct CreateSessionRequest {
 
 /// What a new session works on: a fresh clone of a repository, or a
 /// directory that already exists on the node.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionSource {
     Clone {
@@ -246,14 +247,14 @@ pub struct NodeStartRequest {
     pub permission: Permission,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct DirEntry {
     pub name: String,
     pub path: PathBuf,
     pub is_repo: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct DirListing {
     pub path: Option<PathBuf>,
     pub parent: Option<PathBuf>,
@@ -261,12 +262,12 @@ pub struct DirListing {
 }
 
 /// The body of every error response from the control plane's routes.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct ErrorBody {
     pub error: ErrorDetail,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub struct ErrorDetail {
     /// What went wrong, in snake case, for a client to branch on.
     pub code: String,

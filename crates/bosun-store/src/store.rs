@@ -33,6 +33,7 @@ use bosun_common::skills::SkillPackage;
 use bosun_common::skills::SkillRepo;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -67,7 +68,7 @@ pub enum StoreError {
 }
 
 /// One recorded model call. `started_at_secs` is when the call was appended.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ModelCall {
     pub id: i64,
     pub session_id: String,
