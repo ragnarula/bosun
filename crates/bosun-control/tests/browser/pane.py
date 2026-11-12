@@ -122,6 +122,11 @@ SIDEWAYS_SCROLLERS = 'pre, .md-table-wrap, .md-mermaid'
 failures = []
 
 
+def error_body(code, message):
+    """An error response's body, in the control plane's error format."""
+    return json.dumps({'error': {'code': code, 'message': message}})
+
+
 def check(name, ok, detail=''):
     print(('PASS ' if ok else 'FAIL ') + name + (f' -- {detail}' if detail and not ok else ''))
     if not ok:
@@ -1422,7 +1427,7 @@ def check_addresses(browser, errors):
     page = new_page(browser, errors, http_errors=True)
     page.on('dialog', lambda dialog: dialog.accept())
     open_list(page)
-    page.route(f'**/api/v1/sessions/{EMPTY}', lambda route: route.fulfill(status=404, body='no such session'))
+    page.route(f'**/api/v1/sessions/{EMPTY}', lambda route: route.fulfill(status=404, content_type='application/json', body=error_body('session_not_found', 'no such session')))
     page.locator(SESSION_ROW, has_text=EMPTY_ROW).first.tap()
     check('a session the control plane no longer has closes, and the address stops naming it',
           until(page, closed) and list_showing(page) and 'ended' in page.inner_text('#status'))
@@ -1466,7 +1471,7 @@ def check_addresses(browser, errors):
                 body.update({'node': 'other-node', 'dir': '/elsewhere'})
                 route.fulfill(response=response, json=body)
             elif late == '404':
-                route.fulfill(status=404, body='no such session')
+                route.fulfill(status=404, content_type='application/json', body=error_body('session_not_found', 'no such session'))
             else:
                 route.abort()
         page.unroute(f'**/api/v1/sessions/{ASK}')
@@ -1944,11 +1949,12 @@ def check_fork(browser, errors):
           until(page, "(hash) => location.hash === hash", '#s=' + quote(EMPTY))
           and page.is_hidden(SHEET) and not page.is_disabled('#btn-fork'))
 
-    page.route('**/fork', lambda route: route.fulfill(status=409, body='no repository'))
+    page.route('**/fork', lambda route: route.fulfill(
+        status=409, content_type='application/json', body=error_body('not_forkable', 'no repository')))
     page.tap(MORE)
     page.wait_for_selector(SHEET, state='visible')
     page.tap('#btn-fork')
-    refused = until(page, "() => document.querySelector('#view-fork').textContent.startsWith('fork: ')")
+    refused = until(page, "() => document.querySelector('#view-fork').textContent === 'fork: no repository'")
     check('a refused fork says so in the sheet, and the control comes back',
           refused and page.is_visible(SHEET) and not page.is_disabled('#btn-fork'))
     page.context.close()
@@ -1987,11 +1993,13 @@ def check_clear(browser, errors):
     page.unroute('**/clear')
 
     page.route('**/clear', lambda route: route.fulfill(
-        status=409, body='the session is running; interrupt it first'))
+        status=409, content_type='application/json',
+        body=error_body('session_running', 'the session is running; interrupt it first')))
     page.tap(MORE)
     page.wait_for_selector(SHEET, state='visible')
     page.tap(CLEAR_BTN)
-    refused = until(page, f"() => document.querySelector('{CLEAR_NOTE}').textContent.startsWith('clear: ')")
+    refused = until(page, f"() => document.querySelector('{CLEAR_NOTE}').textContent"
+                          " === 'clear: the session is running; interrupt it first'")
     check('a refused clear says so beside the control, and the control comes back',
           refused and page.is_visible(SHEET) and not page.is_disabled(CLEAR_BTN),
           page.inner_text(CLEAR_NOTE))

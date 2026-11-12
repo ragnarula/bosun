@@ -10,11 +10,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
-use axum::extract::Path as AxumPath;
-use axum::extract::Query;
+use axum::extract::OriginalUri;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::PathRejection;
+use axum::extract::rejection::QueryRejection;
 use axum::http::HeaderMap;
 use axum::http::HeaderValue;
+use axum::http::Method;
 use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
@@ -61,6 +64,8 @@ use bosun_common::tunnel::Tunnel;
 use bosun_common::types::CommandResult;
 use bosun_common::types::CreateSessionRequest;
 use bosun_common::types::DirListing;
+use bosun_common::types::ErrorBody;
+use bosun_common::types::ErrorDetail;
 use bosun_common::types::NodeCommand;
 use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::PollRequest;
@@ -92,6 +97,9 @@ use crate::avatars::AVATAR_UPLOAD_MAX_BYTES;
 use crate::avatars::AvatarError;
 use crate::avatars::normalize_picture;
 use crate::commands::CommandQueue;
+use crate::extract::ApiJson;
+use crate::extract::ApiPath;
+use crate::extract::ApiQuery;
 use crate::loops::AgentRegistry;
 use crate::loops::live_output;
 use crate::mcp_manager::McpManager;
@@ -160,8 +168,19 @@ pub enum ApiError {
     #[error("no persona configured")]
     NoPersona,
 
-    #[error("{0}")]
-    Conflict(String),
+    #[error("session {id} is running; interrupt it first")]
+    SessionRunning { id: String },
+
+    #[error("session {id} is still being created; try again when it is waiting for input")]
+    SessionCreating { id: String },
+
+    #[error(
+        "session {id} has a pending question; answer it, or reject it, before clearing the context"
+    )]
+    QuestionPending { id: String },
+
+    #[error("no question is on screen for session {id}")]
+    NoQuestionOnScreen { id: String },
 
     #[error("persona {persona} is not configured")]
     PersonaNotFound { persona: String },
@@ -204,6 +223,16 @@ pub enum ApiError {
     SkillRepoFetch(#[from] SkillsFetchError),
     #[error(transparent)]
     PushSubscriptionInvalid(#[from] crate::push::SubscriptionError),
+    #[error("the request body is not valid: {0}")]
+    InvalidJson(#[from] JsonRejection),
+    #[error("the request path is not valid: {0}")]
+    InvalidPath(#[from] PathRejection),
+    #[error("the request query is not valid: {0}")]
+    InvalidQuery(#[from] QueryRejection),
+    #[error("no route serves {path}")]
+    NotFound { path: String },
+    #[error("{path} does not take {method}")]
+    MethodNotAllowed { method: String, path: String },
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }
@@ -233,81 +262,142 @@ impl From<StoreError> for ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, text) = match &self {
+impl ApiError {
+    fn status(&self) -> StatusCode {
+        match self {
             ApiError::NodeNotUp { .. }
             | ApiError::NodePredatesAutoUpdate { .. }
             | ApiError::NoPersona
             | ApiError::PersonaNotFound { .. }
             | ApiError::PersonaModelNotFound { .. }
-            | ApiError::PackageRepoMismatch { .. } => {
-                (StatusCode::BAD_REQUEST, Some(self.to_string()))
-            }
-            ApiError::NodeRejected { .. } | ApiError::NodeUnreachable { .. } => {
-                (StatusCode::BAD_GATEWAY, Some(self.to_string()))
-            }
-            ApiError::ChildIsWatchOnly { .. } => (StatusCode::BAD_REQUEST, Some(self.to_string())),
-            ApiError::ChildNotForkable { .. }
+            | ApiError::PackageRepoMismatch { .. }
+            | ApiError::ChildIsWatchOnly { .. }
+            | ApiError::ChildNotForkable { .. }
             | ApiError::NoRepositoryToFork { .. }
-            | ApiError::ForkModelNotConfigured { .. } => {
-                (StatusCode::BAD_REQUEST, Some(self.to_string()))
+            | ApiError::ForkModelNotConfigured { .. }
+            | ApiError::AvatarInvalid(_)
+            | ApiError::PushSubscriptionInvalid(_)
+            | ApiError::McpServerUrlInvalid
+            | ApiError::McpServerNameRequired
+            | ApiError::McpServerUnavailable { .. }
+            | ApiError::McpServerNotOAuth { .. } => StatusCode::BAD_REQUEST,
+            ApiError::NodeRejected { .. } | ApiError::NodeUnreachable { .. } => {
+                StatusCode::BAD_GATEWAY
             }
             // The session is real and the request is well formed; its state is
-            // what refuses a fork.
-            ApiError::NotForkable { .. } => (StatusCode::CONFLICT, Some(self.to_string())),
-            ApiError::Conflict(_) => (StatusCode::CONFLICT, Some(self.to_string())),
-            ApiError::AvatarInvalid(_) | ApiError::PushSubscriptionInvalid(_) => {
-                (StatusCode::BAD_REQUEST, Some(self.to_string()))
-            }
+            // what refuses the request.
+            ApiError::NotForkable { .. }
+            | ApiError::SessionRunning { .. }
+            | ApiError::SessionCreating { .. }
+            | ApiError::QuestionPending { .. }
+            | ApiError::NoQuestionOnScreen { .. }
+            | ApiError::RepoAlreadyExists { .. }
+            | ApiError::McpServerAlreadyExists { .. } => StatusCode::CONFLICT,
             ApiError::SessionNotFound { .. }
             | ApiError::ProjectNotFound { .. }
             | ApiError::AvatarNotFound { .. }
             | ApiError::RepoNotFound { .. }
-            | ApiError::McpServerNotFound { .. } => (StatusCode::NOT_FOUND, Some(self.to_string())),
-            ApiError::McpServerUrlInvalid | ApiError::McpServerNameRequired => {
-                (StatusCode::BAD_REQUEST, Some(self.to_string()))
-            }
-            ApiError::McpServerUnavailable { .. } => {
-                (StatusCode::BAD_REQUEST, Some(self.to_string()))
-            }
-            ApiError::McpServerNotOAuth { .. } => (StatusCode::BAD_REQUEST, Some(self.to_string())),
-            ApiError::McpOAuth(error) => match &error {
-                McpOAuthError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
-                _ => (StatusCode::BAD_REQUEST, Some(error.to_string())),
-            },
-            ApiError::RepoAlreadyExists { .. } | ApiError::McpServerAlreadyExists { .. } => {
-                (StatusCode::CONFLICT, Some(self.to_string()))
-            }
+            | ApiError::McpServerNotFound { .. }
+            | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
+            ApiError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
+            ApiError::McpOAuth(McpOAuthError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::McpOAuth(_) => StatusCode::BAD_REQUEST,
             // A failed repo fetch maps its skills-fetch error kind to the
             // status the fetch failed with: a repo or ref GitHub does not
             // have is 404, a malformed repo 400, an indexing problem 422, a
             // broken upstream 502, and an internal failure 500.
             ApiError::SkillRepoFetch(error) => match error {
                 SkillsFetchError::RepositoryNotFound { .. }
-                | SkillsFetchError::RefNotFound { .. } => {
-                    (StatusCode::NOT_FOUND, Some(error.to_string()))
-                }
-                SkillsFetchError::MalformedRepo { .. } => {
-                    (StatusCode::BAD_REQUEST, Some(error.to_string()))
-                }
+                | SkillsFetchError::RefNotFound { .. } => StatusCode::NOT_FOUND,
+                SkillsFetchError::MalformedRepo { .. } => StatusCode::BAD_REQUEST,
                 SkillsFetchError::Index { .. } | SkillsFetchError::TreeTruncated { .. } => {
-                    (StatusCode::UNPROCESSABLE_ENTITY, Some(error.to_string()))
+                    StatusCode::UNPROCESSABLE_ENTITY
                 }
                 SkillsFetchError::HttpStatus { .. } | SkillsFetchError::Network { .. } => {
-                    (StatusCode::BAD_GATEWAY, Some(error.to_string()))
+                    StatusCode::BAD_GATEWAY
                 }
-                SkillsFetchError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
+                SkillsFetchError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             },
-            ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
-        };
-
-        tracing::error!("error: {}", self.display_chain());
-
-        match text {
-            Some(text) => (status, text).into_response(),
-            None => status.into_response(),
+            ApiError::InvalidJson(rejection) => rejection.status(),
+            ApiError::InvalidPath(rejection) => rejection.status(),
+            ApiError::InvalidQuery(rejection) => rejection.status(),
+            ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+
+    /// The variant's name in snake case, which a client branches on. Every
+    /// internal failure is `internal`.
+    fn code(&self) -> &'static str {
+        match self {
+            ApiError::NodeNotUp { .. } => "node_not_up",
+            ApiError::NodePredatesAutoUpdate { .. } => "node_predates_auto_update",
+            ApiError::NodeRejected { .. } => "node_rejected",
+            ApiError::NodeUnreachable { .. } => "node_unreachable",
+            ApiError::SessionNotFound { .. } => "session_not_found",
+            ApiError::ProjectNotFound { .. } => "project_not_found",
+            ApiError::ChildIsWatchOnly { .. } => "child_is_watch_only",
+            ApiError::ChildNotForkable { .. } => "child_not_forkable",
+            ApiError::ForkModelNotConfigured { .. } => "fork_model_not_configured",
+            ApiError::NotForkable { .. } => "not_forkable",
+            ApiError::NoRepositoryToFork { .. } => "no_repository_to_fork",
+            ApiError::NoPersona => "no_persona",
+            ApiError::SessionRunning { .. } => "session_running",
+            ApiError::SessionCreating { .. } => "session_creating",
+            ApiError::QuestionPending { .. } => "question_pending",
+            ApiError::NoQuestionOnScreen { .. } => "no_question_on_screen",
+            ApiError::PersonaNotFound { .. } => "persona_not_found",
+            ApiError::PersonaModelNotFound { .. } => "persona_model_not_found",
+            ApiError::AvatarNotFound { .. } => "avatar_not_found",
+            ApiError::AvatarInvalid(_) => "avatar_invalid",
+            ApiError::RepoAlreadyExists { .. } => "repo_already_exists",
+            ApiError::RepoNotFound { .. } => "repo_not_found",
+            ApiError::McpServerNameRequired => "mcp_server_name_required",
+            ApiError::McpServerAlreadyExists { .. } => "mcp_server_already_exists",
+            ApiError::McpServerNotFound { .. } => "mcp_server_not_found",
+            ApiError::McpServerUnavailable { .. } => "mcp_server_unavailable",
+            ApiError::McpServerNotOAuth { .. } => "mcp_server_not_oauth",
+            ApiError::McpOAuth(McpOAuthError::Internal(_)) => "internal",
+            ApiError::McpOAuth(_) => "mcp_oauth",
+            ApiError::McpServerUrlInvalid => "mcp_server_url_invalid",
+            ApiError::PackageRepoMismatch { .. } => "package_repo_mismatch",
+            ApiError::SkillRepoFetch(SkillsFetchError::Internal(_)) => "internal",
+            ApiError::SkillRepoFetch(_) => "skill_repo_fetch",
+            ApiError::PushSubscriptionInvalid(_) => "push_subscription_invalid",
+            ApiError::InvalidJson(_) => "invalid_json",
+            ApiError::InvalidPath(_) => "invalid_path",
+            ApiError::InvalidQuery(_) => "invalid_query",
+            ApiError::NotFound { .. } => "not_found",
+            ApiError::MethodNotAllowed { .. } => "method_not_allowed",
+            ApiError::Internal(_) => "internal",
+        }
+    }
+
+    /// The message a client shows. An internal failure names only the step
+    /// that failed, the outermost context of its chain; the chain itself
+    /// goes to the log.
+    fn message(&self) -> String {
+        match self {
+            ApiError::Internal(error)
+            | ApiError::McpOAuth(McpOAuthError::Internal(error))
+            | ApiError::SkillRepoFetch(SkillsFetchError::Internal(error)) => {
+                format!("internal error: {error}")
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        let body = ErrorBody {
+            error: ErrorDetail {
+                code: self.code().to_string(),
+                message: self.message(),
+            },
+        };
+        tracing::error!("error: {}", self.display_chain());
+        (status, Json(body)).into_response()
     }
 }
 
@@ -679,10 +769,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             patch(update_mcp_server).delete(remove_mcp_server),
         )
         .route("/mcp/servers/{name}/authorize", post(authorize_mcp_server))
-        .route("/mcp/servers/{name}/retry", post(retry_mcp_server));
+        .route("/mcp/servers/{name}/retry", post(retry_mcp_server))
+        .method_not_allowed_fallback(method_not_allowed);
     let node = Router::new()
         .route("/poll", post(poll))
-        .route("/tunnel/{node}", get(tunnel));
+        .route("/tunnel/{node}", get(tunnel))
+        .method_not_allowed_fallback(method_not_allowed);
     let mut app = Router::new()
         .route("/", get(crate::ui::pane))
         .route("/ui", get(crate::ui::pane))
@@ -721,8 +813,31 @@ async fn add_version_header(request: Request<Body>, next: Next) -> Response {
     response
 }
 
-async fn not_found() -> StatusCode {
-    StatusCode::NOT_FOUND
+/// The path prefixes whose errors answer in the API's error format.
+const API_PATH_PREFIXES: &[&str] = &["/api/", "/node/"];
+
+/// A path no route serves. Below the API's prefixes the answer is in the
+/// error format; a pane path answers with a bare 404.
+async fn not_found(OriginalUri(uri): OriginalUri) -> Response {
+    let path = uri.path();
+    if API_PATH_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
+        ApiError::NotFound {
+            path: path.to_string(),
+        }
+        .into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn method_not_allowed(method: Method, OriginalUri(uri): OriginalUri) -> ApiError {
+    ApiError::MethodNotAllowed {
+        method: method.to_string(),
+        path: uri.path().to_string(),
+    }
 }
 
 /// The public key a browser subscribes to push notifications with.
@@ -739,7 +854,7 @@ async fn push_key(State(state): State<Arc<AppState>>) -> Result<Json<serde_json:
 async fn add_push_subscription(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<crate::push::SubscriptionBody>,
+    ApiJson(body): ApiJson<crate::push::SubscriptionBody>,
 ) -> Result<StatusCode, ApiError> {
     let origin = headers
         .get(header::ORIGIN)
@@ -761,7 +876,7 @@ struct PushEndpoint {
 #[instrument(skip_all)]
 async fn remove_push_subscription(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<PushEndpoint>,
+    ApiJson(body): ApiJson<PushEndpoint>,
 ) -> Result<StatusCode, ApiError> {
     state.store.remove_push_subscription(&body.endpoint).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -772,7 +887,7 @@ async fn remove_push_subscription(
 #[instrument(skip(state))]
 async fn poll(
     State(state): State<Arc<AppState>>,
-    Json(poll): Json<PollRequest>,
+    ApiJson(poll): ApiJson<PollRequest>,
 ) -> Json<PollResponse> {
     state.registry.upsert(
         &poll.node_name,
@@ -869,7 +984,7 @@ fn configured_persona(state: &AppState, name: &str) -> Result<(), ApiError> {
 #[instrument(skip(state))]
 async fn avatar_picture(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     configured_persona(&state, &name)?;
     let Some(png) = state.store.avatar_picture(&name).await? else {
@@ -893,7 +1008,7 @@ async fn avatar_picture(
 #[instrument(skip(state, body))]
 async fn upload_avatar(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     configured_persona(&state, &name)?;
@@ -909,7 +1024,7 @@ async fn upload_avatar(
 #[instrument(skip(state))]
 async fn remove_avatar(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     configured_persona(&state, &name)?;
     state.store.clear_avatar_picture(&name).await?;
@@ -921,7 +1036,7 @@ async fn remove_avatar(
 #[instrument(skip(state))]
 async fn shuffle_avatar(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     configured_persona(&state, &name)?;
     let seed = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
@@ -994,7 +1109,7 @@ async fn projects(State(state): State<Arc<AppState>>) -> Json<Vec<ProjectSummary
 #[instrument(skip(state))]
 async fn project(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<ProjectView>, ApiError> {
     state
         .projects
@@ -1009,7 +1124,7 @@ async fn project(
 #[instrument(skip(state))]
 async fn project_events(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     let updates = state.projects.subscribe();
     let first = state
@@ -1069,7 +1184,7 @@ pub(crate) async fn session_view(
 #[instrument(skip(state))]
 async fn session_detail(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<SessionView>, ApiError> {
     let session = state
         .store
@@ -1097,7 +1212,7 @@ pub struct ModelCallSummary {
 #[instrument(skip(state))]
 async fn session_model_calls(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<ModelCallSummary>, ApiError> {
     if state.store.get_session(&id).await?.is_none() {
         return Err(ApiError::SessionNotFound { id });
@@ -1134,7 +1249,7 @@ async fn session_model_calls(
 #[instrument(skip(state))]
 async fn create_session(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CreateSessionRequest>,
+    ApiJson(req): ApiJson<CreateSessionRequest>,
 ) -> Result<Json<Session>, ApiError> {
     if state.registry.node(&req.node, SystemTime::now()).is_none() {
         return Err(ApiError::NodeNotUp {
@@ -1224,7 +1339,7 @@ async fn create_session(
 #[instrument(skip(state))]
 async fn fork(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Session>, ApiError> {
     // The row and the window come from one read, and the fork copies exactly
     // those rows: the clone below can take seconds, and the original can run a
@@ -1376,7 +1491,7 @@ const READER_CLEAR_REASON: &str = "the reader started fresh";
 #[instrument(skip(state))]
 async fn clear(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let Some(session) = state.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
@@ -1386,15 +1501,11 @@ async fn clear(
         // turn's own rows back after a clear; a clear from outside the turn
         // would race it.
         SessionState::Running => {
-            return Err(ApiError::Conflict(
-                "the session is running; interrupt it first".into(),
-            ));
+            return Err(ApiError::SessionRunning { id });
         }
         // A session being created has no thread to read yet.
         SessionState::Creating => {
-            return Err(ApiError::Conflict(
-                "the session is still being created; try again when it is waiting for input".into(),
-            ));
+            return Err(ApiError::SessionCreating { id });
         }
         _ => {}
     }
@@ -1402,9 +1513,7 @@ async fn clear(
     // the `pending_asks` binding survives: the question would leave the model's
     // window and the next `ask` would still be refused.
     if state.store.get_pending_ask(&id).await?.is_some() {
-        return Err(ApiError::Conflict(
-            "a question is pending; answer it, or reject it, before clearing the context".into(),
-        ));
+        return Err(ApiError::QuestionPending { id });
     }
     state
         .store
@@ -1422,8 +1531,8 @@ struct DirsQuery {
 #[instrument(skip(state))]
 async fn dirs(
     State(state): State<Arc<AppState>>,
-    AxumPath(node): AxumPath<String>,
-    Query(query): Query<DirsQuery>,
+    ApiPath(node): ApiPath<String>,
+    ApiQuery(query): ApiQuery<DirsQuery>,
 ) -> Result<Json<DirListing>, ApiError> {
     if state.registry.node(&node, SystemTime::now()).is_none() {
         return Err(ApiError::NodeNotUp { node });
@@ -1463,8 +1572,8 @@ async fn dirs(
 #[instrument(skip(state))]
 async fn node_update(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
-    Json(req): Json<NodeUpdateRequest>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(req): ApiJson<NodeUpdateRequest>,
 ) -> Result<StatusCode, ApiError> {
     let Some(node) = state.registry.node(&name, SystemTime::now()) else {
         return Err(ApiError::NodeNotUp { node: name.clone() });
@@ -1538,7 +1647,7 @@ async fn subtree_sessions(state: &AppState, top: &str) -> Result<Vec<Session>, A
 #[instrument(skip(state))]
 async fn stop_session(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let subtree = match subtree_sessions(&state, &id).await {
         Ok(subtree) => subtree,
@@ -1616,7 +1725,7 @@ struct AddSkillRepoRequest {
 #[instrument(skip(state))]
 async fn add_skill_repo(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AddSkillRepoRequest>,
+    ApiJson(req): ApiJson<AddSkillRepoRequest>,
 ) -> Result<Json<SkillRepo>, ApiError> {
     state
         .store
@@ -1629,7 +1738,7 @@ async fn add_skill_repo(
 #[instrument(skip(state))]
 async fn update_skill_repo(
     State(state): State<Arc<AppState>>,
-    AxumPath(repo): AxumPath<String>,
+    ApiPath(repo): ApiPath<String>,
 ) -> Result<Json<SkillRepo>, ApiError> {
     let row = skill_repo_row(&state, &repo).await?;
     let _ = fetch_and_index(&state.github, &state.store, &repo, row.r#ref.as_deref()).await?;
@@ -1647,8 +1756,8 @@ struct PatchSkillRepoRequest {
 #[instrument(skip(state))]
 async fn patch_skill_repo(
     State(state): State<Arc<AppState>>,
-    AxumPath(repo): AxumPath<String>,
-    Json(req): Json<PatchSkillRepoRequest>,
+    ApiPath(repo): ApiPath<String>,
+    ApiJson(req): ApiJson<PatchSkillRepoRequest>,
 ) -> Result<StatusCode, ApiError> {
     skill_repo_row(&state, &repo).await?;
     if let Some(enabled) = req.enabled {
@@ -1660,7 +1769,7 @@ async fn patch_skill_repo(
 #[instrument(skip(state))]
 async fn remove_skill_repo(
     State(state): State<Arc<AppState>>,
-    AxumPath(repo): AxumPath<String>,
+    ApiPath(repo): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     state.store.remove_skill_repo(&repo).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1722,7 +1831,7 @@ struct AddMcpServerRequest {
 #[instrument(skip_all)]
 async fn add_mcp_server(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<AddMcpServerRequest>,
+    ApiJson(req): ApiJson<AddMcpServerRequest>,
 ) -> Result<Json<McpServer>, ApiError> {
     let name = req.name.trim();
     if name.is_empty() {
@@ -1789,8 +1898,8 @@ impl UpdateMcpServerRequest {
 #[instrument(skip_all)]
 async fn update_mcp_server(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
-    Json(req): Json<UpdateMcpServerRequest>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(req): ApiJson<UpdateMcpServerRequest>,
 ) -> Result<Json<McpServer>, ApiError> {
     // The public row never returns secret columns, so the pane cannot prefill
     // them; a field left absent means "keep the stored value", not "clear it".
@@ -1843,7 +1952,7 @@ async fn update_mcp_server(
 #[instrument(skip(state))]
 async fn remove_mcp_server(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     state.store.remove_mcp_server(&name).await?;
     // A deleted server must not keep a connection behind.
@@ -1854,7 +1963,7 @@ async fn remove_mcp_server(
 #[instrument(skip(state))]
 async fn retry_mcp_server(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     // A disabled server is not connected by design, so there is nothing to
     // retry; the operator enables it first.
@@ -1873,7 +1982,7 @@ async fn retry_mcp_server(
 #[instrument(skip(state))]
 async fn authorize_mcp_server(
     State(state): State<Arc<AppState>>,
-    AxumPath(name): AxumPath<String>,
+    ApiPath(name): ApiPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let server = state
         .store
@@ -1892,7 +2001,7 @@ async fn authorize_mcp_server(
 #[instrument(skip_all)]
 async fn mcp_oauth_callback(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<OAuthCallbackQuery>,
+    ApiQuery(query): ApiQuery<OAuthCallbackQuery>,
 ) -> Result<Response, ApiError> {
     // A failed callback becomes an `ApiError`, whose response logs the full
     // chain and maps the status like every other route.
@@ -1952,8 +2061,8 @@ struct AddMessageRequest {
 #[instrument(skip(state))]
 async fn add_message(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<AddMessageRequest>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(req): ApiJson<AddMessageRequest>,
 ) -> Result<StatusCode, ApiError> {
     let Some(session) = state.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
@@ -2004,7 +2113,7 @@ async fn add_message(
 #[instrument(skip(state))]
 async fn reject_ask(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let Some(session) = state.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
@@ -2014,9 +2123,7 @@ async fn reject_ask(
         info!(session_id = %id, "the user rejected the question on screen");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(ApiError::Conflict(format!(
-            "no question is on screen for session {id}"
-        )))
+        Err(ApiError::NoQuestionOnScreen { id })
     }
 }
 
@@ -2032,7 +2139,7 @@ async fn reject_ask(
 #[instrument(skip(state))]
 async fn interrupt(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let Some(session) = state.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
@@ -2112,8 +2219,8 @@ struct UpdateSessionRequest {
 #[instrument(skip(state))]
 async fn update_session(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpdateSessionRequest>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(req): ApiJson<UpdateSessionRequest>,
 ) -> Result<StatusCode, ApiError> {
     let Some(session) = state.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id: id.clone() });
@@ -2230,8 +2337,8 @@ struct HistoryPage {
 #[instrument(skip(state))]
 async fn history(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<HistoryQuery>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> Result<Json<HistoryPage>, ApiError> {
     if state.store.get_session(&id).await?.is_none() {
         return Err(ApiError::SessionNotFound { id });
@@ -2261,8 +2368,8 @@ async fn history(
 #[instrument(skip(state))]
 async fn events(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-    Query(query): Query<EventsQuery>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<EventsQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     if state.store.get_session(&id).await?.is_none() {
@@ -2404,7 +2511,7 @@ async fn enqueue_and_await(
 /// request.
 async fn tunnel(
     State(state): State<Arc<AppState>>,
-    AxumPath(node): AxumPath<String>,
+    ApiPath(node): ApiPath<String>,
     mut req: Request<Body>,
 ) -> Response {
     // The store cannot gate this route: the node opens its tunnel at boot,
@@ -2674,6 +2781,12 @@ pub(crate) mod tests {
             mcp_oauth: oauth,
             projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         })
+    }
+
+    /// The `code` of an error response's body.
+    pub(crate) async fn error_code(response: reqwest::Response) -> String {
+        let body: ErrorBody = response.json().await.unwrap();
+        body.error.code
     }
 
     pub(crate) async fn serve(state: Arc<AppState>) -> SocketAddr {
@@ -3086,8 +3199,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("watch-only"), "{text}");
+        assert_eq!(error_code(response).await, "child_is_watch_only");
         assert!(
             store.messages("child-1", true).await.unwrap().is_empty(),
             "a refused message records nothing"
@@ -3151,8 +3263,7 @@ pub(crate) mod tests {
                 StatusCode::BAD_REQUEST,
                 "{action} on a child session must be refused"
             );
-            let text = response.text().await.unwrap();
-            assert!(text.contains("watch-only"), "{action}: {text}");
+            assert_eq!(error_code(response).await, "child_is_watch_only");
         }
 
         let child = store
@@ -5361,11 +5472,7 @@ pub(crate) mod tests {
             }
             let response = request.send().await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
-            let text = response.text().await.unwrap();
-            assert!(
-                text.contains("watch-only"),
-                "{path} refused as watch-only: {text}"
-            );
+            assert_eq!(error_code(response).await, "child_is_watch_only");
         }
         assert!(
             store.get_session("grand-watch").await.unwrap().is_some(),
@@ -6296,8 +6403,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("persona ghost is not configured"), "{text}");
+        assert_eq!(error_code(response).await, "persona_not_found");
 
         let stored = store.get_session("s1").await.unwrap().unwrap();
         assert_eq!(stored.persona.as_deref(), Some("coder"));
@@ -7529,8 +7635,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("persona ghost is not configured"), "{text}");
+        assert_eq!(error_code(response).await, "persona_not_found");
         assert!(
             !state.commands.pending("n1"),
             "the node must never receive a command"
@@ -7559,8 +7664,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("persona ghost is not configured"), "{text}");
+        assert_eq!(error_code(response).await, "persona_not_found");
         assert!(
             !state.commands.pending("n1"),
             "the node must never receive a command"
@@ -7588,8 +7692,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("no persona configured"), "{text}");
+        assert_eq!(error_code(response).await, "no_persona");
         assert!(
             !state.commands.pending("n1"),
             "the node must never receive a command"
@@ -7902,8 +8005,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("predates auto-update"), "{text}");
+        assert_eq!(error_code(response).await, "node_predates_auto_update");
         assert!(
             !state.commands.pending("n1"),
             "a node without a version must never receive an update command"
@@ -7942,8 +8044,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("ghost is not up"), "{text}");
+        assert_eq!(error_code(response).await, "node_not_up");
         assert!(!state.commands.pending("ghost"));
     }
 
@@ -10034,8 +10135,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("already exists"), "{text}");
+        assert_eq!(error_code(response).await, "repo_already_exists");
         // The conflict was refused before any fetch: the stub saw exactly the
         // first add's four requests.
         assert_eq!(hits.lock().unwrap().len(), 4);
@@ -10059,8 +10159,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("malformed"), "{text}");
+        assert_eq!(error_code(response).await, "skill_repo_fetch");
         assert!(
             hits.lock().unwrap().is_empty(),
             "no request reaches the stub"
@@ -10103,8 +10202,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let text = response.text().await.unwrap();
-        assert!(text.contains("owner/ghost"), "{text}");
+        assert_eq!(error_code(response).await, "skill_repo_fetch");
         assert_eq!(
             hits.lock().unwrap().len(),
             1,
@@ -10262,11 +10360,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let text = response.text().await.unwrap();
-        assert!(
-            text.contains("owner/acme") && text.contains("was not found"),
-            "{text}"
-        );
+        assert_eq!(error_code(response).await, "repo_not_found");
     }
 
     #[tokio::test]
@@ -12106,5 +12200,269 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(list, json!([]));
+    }
+
+    /// One of each `ApiError` variant.
+    async fn one_of_each_api_error() -> Vec<ApiError> {
+        use axum::extract::FromRequest;
+        use axum::extract::FromRequestParts;
+
+        let id = || "s1".to_string();
+        let json = Json::<Value>::from_request(HttpRequest::new(Body::empty()), &())
+            .await
+            .err()
+            .unwrap();
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        let path = axum::extract::Path::<String>::from_request_parts(&mut parts, &())
+            .await
+            .err()
+            .unwrap();
+        let query =
+            axum::extract::Query::<HashMap<String, i64>>::try_from_uri(&"/?n=x".parse().unwrap())
+                .err()
+                .unwrap();
+        vec![
+            ApiError::NodeNotUp { node: id() },
+            ApiError::NodePredatesAutoUpdate { node: id() },
+            ApiError::NodeRejected {
+                node: id(),
+                detail: id(),
+            },
+            ApiError::NodeUnreachable { node: id() },
+            ApiError::SessionNotFound { id: id() },
+            ApiError::ProjectNotFound { id: id() },
+            ApiError::ChildIsWatchOnly { id: id() },
+            ApiError::ChildNotForkable { id: id() },
+            ApiError::ForkModelNotConfigured {
+                id: id(),
+                model: id(),
+            },
+            ApiError::NotForkable {
+                id: id(),
+                state: id(),
+            },
+            ApiError::NoRepositoryToFork { id: id() },
+            ApiError::NoPersona,
+            ApiError::SessionRunning { id: id() },
+            ApiError::SessionCreating { id: id() },
+            ApiError::QuestionPending { id: id() },
+            ApiError::NoQuestionOnScreen { id: id() },
+            ApiError::PersonaNotFound { persona: id() },
+            ApiError::PersonaModelNotFound {
+                persona: id(),
+                model: id(),
+            },
+            ApiError::AvatarNotFound { persona: id() },
+            ApiError::AvatarInvalid(AvatarError::Format),
+            ApiError::RepoAlreadyExists { repo: id() },
+            ApiError::RepoNotFound { repo: id() },
+            ApiError::McpServerNameRequired,
+            ApiError::McpServerAlreadyExists { name: id() },
+            ApiError::McpServerNotFound { name: id() },
+            ApiError::McpServerUnavailable { name: id() },
+            ApiError::McpServerNotOAuth { name: id() },
+            ApiError::McpOAuth(McpOAuthError::StateMismatch),
+            ApiError::McpServerUrlInvalid,
+            ApiError::PackageRepoMismatch {
+                repo: id(),
+                address: id(),
+                package_repo: id(),
+            },
+            ApiError::SkillRepoFetch(SkillsFetchError::MalformedRepo { repo: id() }),
+            ApiError::PushSubscriptionInvalid(crate::push::SubscriptionError::Endpoint),
+            ApiError::InvalidJson(json),
+            ApiError::InvalidPath(path),
+            ApiError::InvalidQuery(query),
+            ApiError::NotFound { path: id() },
+            ApiError::MethodNotAllowed {
+                method: id(),
+                path: id(),
+            },
+            ApiError::Internal(anyhow::anyhow!("failed to read the sessions")),
+        ]
+    }
+
+    /// Fails to compile when a variant is added, so the list above names it.
+    fn listed(error: &ApiError) -> bool {
+        match error {
+            ApiError::NodeNotUp { .. }
+            | ApiError::NodePredatesAutoUpdate { .. }
+            | ApiError::NodeRejected { .. }
+            | ApiError::NodeUnreachable { .. }
+            | ApiError::SessionNotFound { .. }
+            | ApiError::ProjectNotFound { .. }
+            | ApiError::ChildIsWatchOnly { .. }
+            | ApiError::ChildNotForkable { .. }
+            | ApiError::ForkModelNotConfigured { .. }
+            | ApiError::NotForkable { .. }
+            | ApiError::NoRepositoryToFork { .. }
+            | ApiError::NoPersona
+            | ApiError::SessionRunning { .. }
+            | ApiError::SessionCreating { .. }
+            | ApiError::QuestionPending { .. }
+            | ApiError::NoQuestionOnScreen { .. }
+            | ApiError::PersonaNotFound { .. }
+            | ApiError::PersonaModelNotFound { .. }
+            | ApiError::AvatarNotFound { .. }
+            | ApiError::AvatarInvalid(_)
+            | ApiError::RepoAlreadyExists { .. }
+            | ApiError::RepoNotFound { .. }
+            | ApiError::McpServerNameRequired
+            | ApiError::McpServerAlreadyExists { .. }
+            | ApiError::McpServerNotFound { .. }
+            | ApiError::McpServerUnavailable { .. }
+            | ApiError::McpServerNotOAuth { .. }
+            | ApiError::McpOAuth(_)
+            | ApiError::McpServerUrlInvalid
+            | ApiError::PackageRepoMismatch { .. }
+            | ApiError::SkillRepoFetch(_)
+            | ApiError::PushSubscriptionInvalid(_)
+            | ApiError::InvalidJson(_)
+            | ApiError::InvalidPath(_)
+            | ApiError::InvalidQuery(_)
+            | ApiError::NotFound { .. }
+            | ApiError::MethodNotAllowed { .. }
+            | ApiError::Internal(_) => true,
+        }
+    }
+
+    /// `NodeNotUp` as `node_not_up`, and `McpOAuth` as `mcp_oauth`.
+    fn snake_case(name: &str) -> String {
+        let mut snake = String::new();
+        let mut previous_lower = false;
+        for c in name.chars() {
+            if c.is_uppercase() && previous_lower {
+                snake.push('_');
+            }
+            previous_lower = c.is_lowercase();
+            snake.extend(c.to_lowercase());
+        }
+        snake
+    }
+
+    async fn error_body(error: ApiError) -> (StatusCode, ErrorBody) {
+        let response = error.into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn every_api_error_answers_with_its_variant_as_the_code_and_a_message() {
+        let errors = one_of_each_api_error().await;
+        let mut codes = std::collections::HashSet::new();
+        for error in errors {
+            assert!(listed(&error));
+            let debug = format!("{error:?}");
+            let variant = debug.split([' ', '(']).next().unwrap().to_string();
+            let (status, body) = error_body(error).await;
+            assert!(status.is_client_error() || status.is_server_error());
+            assert_eq!(body.error.code, snake_case(&variant), "{debug}");
+            assert!(!body.error.message.is_empty(), "{debug}");
+            assert!(codes.insert(body.error.code), "{debug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_internal_failure_is_internal_and_names_what_failed() {
+        let errors = [
+            ApiError::Internal(
+                anyhow::anyhow!("token sk-1").context("failed to read the sessions"),
+            ),
+            ApiError::McpOAuth(McpOAuthError::Internal(
+                anyhow::anyhow!("token sk-1").context("failed to read the sessions"),
+            )),
+            ApiError::SkillRepoFetch(SkillsFetchError::Internal(
+                anyhow::anyhow!("token sk-1").context("failed to read the sessions"),
+            )),
+        ];
+        for error in errors {
+            let (status, body) = error_body(error).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body.error.code, "internal");
+            assert_eq!(
+                body.error.message,
+                "internal error: failed to read the sessions"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_body_path_or_query_answers_in_the_error_format() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let client = reqwest::Client::new();
+        let code = |response: reqwest::Response| async move {
+            let status = response.status();
+            let body: ErrorBody = response.json().await.unwrap();
+            (status, body.error.code)
+        };
+        let response = client
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            code(response).await,
+            (StatusCode::BAD_REQUEST, "invalid_json".to_string())
+        );
+        let response = client
+            .get(format!(
+                "http://{addr}/api/v1/sessions/s1/events/history?before=x"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            code(response).await,
+            (StatusCode::BAD_REQUEST, "invalid_query".to_string())
+        );
+        // A path parameter that is not valid UTF-8 cannot be read.
+        let response = client
+            .get(format!("http://{addr}/api/v1/sessions/%FF"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            code(response).await,
+            (StatusCode::BAD_REQUEST, "invalid_path".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_api_path_or_method_answers_in_the_error_format() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let client = reqwest::Client::new();
+        for path in ["/api/v1/nothing", "/node/v1/nothing", "/api/v2/sessions"] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            let body: ErrorBody = response.json().await.unwrap();
+            assert_eq!(body.error.code, "not_found", "{path}");
+        }
+        let response = client
+            .put(format!("http://{addr}/api/v1/trees"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body: ErrorBody = response.json().await.unwrap();
+        assert_eq!(body.error.code, "method_not_allowed");
+        // A pane path keeps the bare 404 a browser expects.
+        let response = client
+            .get(format!("http://{addr}/nothing"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.bytes().await.unwrap().is_empty());
     }
 }

@@ -1,4 +1,3 @@
-use axum::Json;
 use axum::extract::Path;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
@@ -8,6 +7,8 @@ use axum::response::Response;
 use serde::Deserialize;
 use tracing::info;
 use tracing::instrument;
+
+use crate::extract::ApiJson;
 
 /// The web pane: a page listing nodes and sessions, with a live session view
 /// driven by the session API and the SSE event stream. The page, its
@@ -285,7 +286,10 @@ struct Edges {
 /// cannot be reproduced off the phone, so this log is how its numbers are
 /// read.
 #[instrument(skip_all)]
-pub async fn viewport_report(headers: HeaderMap, Json(report): Json<ViewportReport>) -> StatusCode {
+pub async fn viewport_report(
+    headers: HeaderMap,
+    ApiJson(report): ApiJson<ViewportReport>,
+) -> StatusCode {
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok());
@@ -439,7 +443,11 @@ mod tests {
             }],
         }))
         .unwrap();
-        let status = super::viewport_report(axum::http::HeaderMap::new(), axum::Json(report)).await;
+        let status = super::viewport_report(
+            axum::http::HeaderMap::new(),
+            crate::extract::ApiJson(report),
+        )
+        .await;
         assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         assert!(log.contains(" INFO "), "{log}");

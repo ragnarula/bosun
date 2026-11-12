@@ -2,6 +2,7 @@ pub mod api;
 pub mod avatars;
 pub mod commands;
 pub(crate) mod crew;
+mod extract;
 pub mod loops;
 pub mod mcp_client;
 pub mod mcp_manager;

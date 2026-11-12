@@ -40,6 +40,7 @@ use bosun_common::types::DirListing;
 use bosun_common::types::SessionSource;
 use bosun_common::types::UpdateStatus;
 use bosun_common::types::X_BOSUN_VERSION;
+use bosun_common::types::error_message;
 use bosun_common::version::VERSION;
 use bosun_common::version::compare;
 use bosun_control::api::AppState;
@@ -772,7 +773,7 @@ async fn run_clone(args: CloneArgs) -> anyhow::Result<()> {
             .text()
             .await
             .with_context(|| format!("failed to read response from {cp_url}"))?;
-        return Err(anyhow::anyhow!("clone failed: {text}"));
+        return Err(anyhow::anyhow!("clone failed: {}", error_message(&text)));
     }
     maybe_print_update_notice(response.headers());
     let text = response
@@ -883,7 +884,8 @@ async fn fetch_dirs(
             .await
             .with_context(|| format!("failed to read response from {cp_url}"))?;
         return Err(anyhow::anyhow!(
-            "failed to list directories on node {node}: {text}"
+            "failed to list directories on node {node}: {}",
+            error_message(&text)
         ));
     }
     maybe_print_update_notice(response.headers());
@@ -926,7 +928,7 @@ async fn spawn_dev(
             .text()
             .await
             .with_context(|| format!("failed to read response from {cp_url}"))?;
-        return Err(anyhow::anyhow!("dev failed: {text}"));
+        return Err(anyhow::anyhow!("dev failed: {}", error_message(&text)));
     }
     maybe_print_update_notice(response.headers());
     let text = response
@@ -1339,7 +1341,7 @@ async fn run_stop(args: StopArgs) -> anyhow::Result<()> {
             .text()
             .await
             .with_context(|| format!("failed to read response from {cp_url}"))?;
-        return Err(anyhow::anyhow!("stop failed: {text}"));
+        return Err(anyhow::anyhow!("stop failed: {}", error_message(&text)));
     }
     maybe_print_update_notice(response.headers());
     println!("stopped session {}", args.session_id);

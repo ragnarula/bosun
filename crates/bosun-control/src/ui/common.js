@@ -3,7 +3,7 @@
 
 import { statusEl, toastEl } from './dom.js';
 
-export { ago, patch, post, send, shortId, shortSha, showStatus, showToast, toastError, toastOk };
+export { ago, patch, post, responseError, send, shortId, shortSha, showStatus, showToast, toastError, toastOk };
 
 function showStatus(text) {
   statusEl.textContent = text;
@@ -58,10 +58,18 @@ async function send(method, url, body) {
     init.body = JSON.stringify(body);
   }
   const response = await fetch(url, init);
-  if (!response.ok) {
-    throw new Error('HTTP ' + response.status + ': ' + (await response.text()));
-  }
+  if (!response.ok) throw await responseError(response);
   return response;
+}
+
+// The error a failed response describes: the message of its JSON error body,
+// or its status when the body holds none.
+async function responseError(response) {
+  try {
+    const body = await response.json();
+    if (body && body.error && body.error.message) return new Error(body.error.message);
+  } catch {}
+  return new Error('HTTP ' + response.status);
 }
 
 function post(url, body) {

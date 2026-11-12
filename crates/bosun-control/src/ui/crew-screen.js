@@ -2,7 +2,7 @@
 // a face: draw another robot, upload a picture, or go back to the robot.
 
 import { $, crewTab } from './dom.js';
-import { post, toastError, toastOk } from './common.js';
+import { post, responseError, toastError, toastOk } from './common.js';
 import { personas, refreshPersonas } from './new-session.js';
 import { leaveScreen, showScreen } from './screens.js';
 import { avatar, icon, personaLabel } from './signal.js';
@@ -98,7 +98,7 @@ fileInput.addEventListener('change', async () => {
       headers: { 'Content-Type': file.type || 'application/octet-stream' },
       body: file,
     });
-    if (!response.ok) throw new Error(await response.text() || 'HTTP ' + response.status);
+    if (!response.ok) throw await responseError(response);
     await afterChange(personaLabel(persona.name) + "'s picture is saved");
   } catch (error) {
     toastError('upload: ' + error.message);

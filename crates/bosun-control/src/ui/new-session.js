@@ -22,7 +22,7 @@ import {
   personaName,
   recentList,
 } from './dom.js';
-import { ago, post, showStatus, showToast, toastError, toastOk } from './common.js';
+import { ago, post, responseError, showStatus, showToast, toastError, toastOk } from './common.js';
 import { nodes } from './machines.js';
 import { mcpServers } from './mcp.js';
 import { refreshTrees } from './session-list.js';
@@ -477,9 +477,7 @@ async function loadDirs() {
   if (dirPath) url += '?path=' + encodeURIComponent(dirPath);
   try {
     const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error('HTTP ' + response.status + ': ' + (await response.text()));
-    }
+    if (!response.ok) throw await responseError(response);
     dirListing = await response.json();
     renderDirs();
   } catch (error) {

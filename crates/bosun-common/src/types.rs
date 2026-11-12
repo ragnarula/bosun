@@ -260,9 +260,39 @@ pub struct DirListing {
     pub entries: Vec<DirEntry>,
 }
 
+/// The body of every error response from the control plane's routes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ErrorBody {
+    pub error: ErrorDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ErrorDetail {
+    /// What went wrong, in snake case, for a client to branch on.
+    pub code: String,
+    /// What went wrong, for a person to read.
+    pub message: String,
+}
+
+/// The message of an error response's body, or the body itself when it is
+/// not an [`ErrorBody`].
+pub fn error_message(body: &str) -> String {
+    match serde_json::from_str::<ErrorBody>(body) {
+        Ok(body) => body.error.message,
+        Err(_) => body.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_message_is_read_from_the_body() {
+        let body = r#"{"error":{"code":"session_not_found","message":"session s1 was not found"}}"#;
+        assert_eq!(error_message(body), "session s1 was not found");
+        assert_eq!(error_message("bad gateway"), "bad gateway");
+    }
 
     #[test]
     fn a_create_request_defaults_persona_prompt_and_mcp_servers() {

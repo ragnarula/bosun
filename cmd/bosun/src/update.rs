@@ -19,6 +19,7 @@ use anyhow::Context;
 use bosun_common::target::TARGET;
 use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::X_BOSUN_VERSION;
+use bosun_common::types::error_message;
 use bosun_common::update::UpdateError;
 use bosun_common::update::fetch_release_artifact;
 #[cfg(any(windows, test))]
@@ -158,7 +159,10 @@ pub(crate) async fn update_nodes(
                 .text()
                 .await
                 .with_context(|| format!("failed to read response from {cp_url}"))?;
-            return Err(anyhow::anyhow!("update failed for node {node}: {text}"));
+            return Err(anyhow::anyhow!(
+                "update failed for node {node}: {}",
+                error_message(&text)
+            ));
         }
         println!("{}", enqueued_message(node));
     }

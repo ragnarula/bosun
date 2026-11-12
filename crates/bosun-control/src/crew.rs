@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::Path as AxumPath;
 use axum::extract::State;
 use axum::response::sse::Event as SseEvent;
 use axum::response::sse::KeepAlive;
@@ -44,6 +43,7 @@ use crate::api::EVENTS_POLL_INTERVAL;
 use crate::api::HISTORY_PAGE_MAX;
 use crate::api::persona_summaries;
 use crate::api::session_view;
+use crate::extract::ApiPath;
 use crate::loops::live_output;
 
 /// How often a crew stream reads the tree's events, and its session rows.
@@ -62,7 +62,7 @@ const CREW_POLLS: CrewPolls = CrewPolls {
 #[instrument(skip(state))]
 pub async fn crew(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<CrewView>, ApiError> {
     let root = tree_root(&state, &id).await?;
     let (crew, _) = build_crew(&state, &id, &root).await?;
@@ -76,7 +76,7 @@ pub async fn crew(
 #[instrument(skip(state))]
 pub async fn crew_stream(
     State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
     follow_crew(state, &id, CREW_POLLS).await
 }
@@ -546,7 +546,7 @@ mod tests {
                     "/api/v1/sessions/{id}/crew/stream",
                     axum::routing::get(
                         move |State(state): State<Arc<AppState>>,
-                              AxumPath(id): AxumPath<String>| async move {
+                              ApiPath(id): ApiPath<String>| async move {
                             follow_crew(state, &id, polls).await
                         },
                     ),
