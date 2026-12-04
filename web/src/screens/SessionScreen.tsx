@@ -73,7 +73,12 @@ export function SessionPage({
   const question = openQuestion(crew);
   return (
     <>
-      <SessionHeader crew={crew} root={root} changes={changes.data} />
+      <SessionHeader
+        crew={crew}
+        root={root}
+        view={view}
+        changes={changes.data}
+      />
       <div className={styles.page}>
         {view === "decisions" ? (
           <DecisionsView crew={crew} />

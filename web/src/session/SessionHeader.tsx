@@ -1,11 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Link, NavLink, useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import type { CrewView, Member, SessionChanges } from "../api/types";
 import { usePersonas } from "../data/queries";
 import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
 import { useApi, usePlatform } from "../platform/context";
-import { paths } from "../routes";
+import { paths, type SessionView } from "../routes";
 import { lineCounts, memberTitle } from "../shell/sidebarGroups";
 import { StatusDot } from "../shell/StatusDot";
 import { TopBar } from "../shell/TopBar";
@@ -23,10 +23,13 @@ const END_QUESTION =
 export function SessionHeader({
   crew,
   root,
+  view,
   changes,
 }: {
   crew: CrewView;
   root: Member;
+  /** The view below the header, which sets where its back link goes. */
+  view: SessionView;
   /** `undefined` until the working copy has been read once. */
   changes: SessionChanges | undefined;
 }) {
@@ -87,12 +90,17 @@ export function SessionHeader({
 
   const readOnly = root.permission === "read_only";
   const title = memberTitle(root);
-  const needYou = crew.decisions.need_you;
   return (
     <TopBar className={styles.header}>
-      <Link to={paths.work} className={styles.back}>
-        ‹ Work
-      </Link>
+      {view === "chat" ? (
+        <Link to={paths.work} className={styles.back}>
+          ‹ Work
+        </Link>
+      ) : (
+        <Link to={paths.session(root.id)} className={styles.back}>
+          ‹ Transcript
+        </Link>
+      )}
       <h1 className={styles.title}>{title}</h1>
       <div className={styles.actions}>
         <button
@@ -216,21 +224,6 @@ export function SessionHeader({
           {error}
         </p>
       )}
-      <nav aria-label="Session views" className={styles.views}>
-        <NavLink to={paths.session(root.id)} end>
-          Transcript
-        </NavLink>
-        <NavLink to={paths.session(root.id, "decisions")}>
-          Decisions
-          {needYou > 0 && (
-            <span className={styles.count}>
-              {needYou}
-              <span className="visually-hidden"> need you</span>
-            </span>
-          )}
-        </NavLink>
-        <NavLink to={paths.session(root.id, "edits")}>Edits</NavLink>
-      </nav>
     </TopBar>
   );
 }
@@ -270,13 +263,16 @@ function Facts({
           </span>
         </span>
       )}
+      <DecisionsFact crew={crew} rootId={root.id} />
       {changes && changes.files.length > 0 && (
         <Link to={paths.session(root.id, "edits")} className={styles.fact}>
           {lineCounts(changes)} in {count(changes.files.length, "file")}
         </Link>
       )}
       <span className={styles.fact}>
-        <b>${crew.cost.toFixed(2)}</b> · started {duration(minutes)} ago
+        <span>
+          <b>${crew.cost.toFixed(2)}</b> · started {duration(minutes)} ago
+        </span>
       </span>
       {active > 0 && (
         <span className={`${styles.fact} ${styles.active}`}>
@@ -285,6 +281,29 @@ function Facts({
         </span>
       )}
     </div>
+  );
+}
+
+/** The tree's decisions, marked when some need the reader. */
+function DecisionsFact({ crew, rootId }: { crew: CrewView; rootId: string }) {
+  const { decisions, need_you } = crew.decisions;
+  if (decisions.length === 0) return null;
+  return (
+    <Link
+      to={paths.session(rootId, "decisions")}
+      className={`${styles.fact} ${need_you > 0 ? styles.needYou : ""}`}
+    >
+      <span>
+        {need_you > 0 ? (
+          <>
+            <b>{count(need_you, "decision")}</b>{" "}
+            {need_you === 1 ? "needs" : "need"} you
+          </>
+        ) : (
+          count(decisions.length, "decision")
+        )}
+      </span>
+    </Link>
   );
 }
 

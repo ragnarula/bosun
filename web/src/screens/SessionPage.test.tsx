@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import type { SessionView } from "../routes";
 import {
   cleanup,
   fireEvent,
@@ -101,6 +102,7 @@ function renderPage(
   crew: CrewView,
   platform = testPlatform,
   changes?: SessionChanges,
+  view: SessionView = "chat",
 ) {
   render(
     <PlatformContext value={platform}>
@@ -113,7 +115,7 @@ function renderPage(
                 page={
                   <SessionPage
                     id={id}
-                    view="chat"
+                    view={view}
                     state={{ crew, live: {}, ended: false, missing: false }}
                     changes={{ data: changes, reload: () => {}, set: () => {} }}
                   />
@@ -162,7 +164,7 @@ afterEach(() => {
 });
 
 describe("SessionPage", () => {
-  it("shows the decisions that need the reader on the Decisions tab", () => {
+  it("links the decisions that need the reader from the header", () => {
     renderPage(
       "root",
       crewOf({
@@ -175,11 +177,47 @@ describe("SessionPage", () => {
       }),
     );
 
-    const views = screen.getByRole("navigation", { name: "Session views" });
-    const tab = within(views).getByRole("link", {
-      name: "Decisions 2 need you",
+    const header = screen.getByRole("banner");
+    const link = within(header).getByRole("link", {
+      name: "2 decisions need you",
     });
-    expect(tab.getAttribute("href")).toBe("/work/s/root/decisions");
+    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+  });
+
+  it("links settled decisions from the header too", () => {
+    renderPage(
+      "root",
+      crewOf({
+        decisions: {
+          decisions: [decision(1)],
+          need_you: 0,
+          settled: 1,
+          made_alone: 1,
+        },
+      }),
+    );
+
+    const header = screen.getByRole("banner");
+    const link = within(header).getByRole("link", { name: "1 decision" });
+    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+  });
+
+  it("goes back to Work from the transcript", () => {
+    renderPage("root", crewOf({}));
+
+    const back = within(screen.getByRole("banner")).getByRole("link", {
+      name: "‹ Work",
+    });
+    expect(back.getAttribute("href")).toBe("/work");
+  });
+
+  it("goes back to the transcript from the decisions", () => {
+    renderPage("root", crewOf({}), testPlatform, undefined, "decisions");
+
+    const back = within(screen.getByRole("banner")).getByRole("link", {
+      name: "‹ Transcript",
+    });
+    expect(back.getAttribute("href")).toBe("/work/s/root");
   });
 
   it("links all the decisions from the top of the lead's chat", () => {
