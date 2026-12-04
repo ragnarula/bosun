@@ -18,8 +18,8 @@ const CLEAR_QUESTION =
 const END_QUESTION =
   "End this session? Every agent in it stops and the session is deleted.";
 
-/** The root session's goal, facts and actions. Its parent must span the
- * whole screen, so the row of actions stays at the top while it scrolls. */
+/** The root session's goal, facts, actions and views, which stay at the top
+ * of the viewport. It must be a direct child of the main area. */
 export function SessionHeader({
   crew,
   root,
@@ -83,54 +83,53 @@ export function SessionHeader({
   }
 
   const readOnly = root.permission === "read_only";
+  const title = memberTitle(root);
+  const needYou = crew.decisions.need_you;
   return (
-    <>
-      <TopBar>
-        <div className={styles.top}>
-          <Link to={paths.work} className={styles.back}>
-            ‹ Work
-          </Link>
-          <div className={styles.actions}>
-            <button
-              type="button"
-              className={styles.button}
-              aria-label={
-                readOnly
-                  ? "Read only. Let the agents edit"
-                  : "Can edit. Make read only"
-              }
-              disabled={busy !== undefined}
-              onClick={() =>
-                void run("Permission", () =>
-                  actions.update({
-                    permission: readOnly ? "read_write" : "read_only",
-                  }),
-                )
-              }
-            >
-              {readOnly ? "Read only" : "Can edit"}
-            </button>
-            <button
-              type="button"
-              className={`${styles.button} ${styles.danger}`}
-              disabled={busy !== undefined}
-              onClick={() => void run("Stop", actions.interrupt)}
-            >
-              Stop
-            </button>
-            <button
-              type="button"
-              className={`${styles.button} ${styles.more}`}
-              aria-label="Session actions"
-              aria-expanded={menuOpen}
-              aria-controls={menuId}
-              ref={menuButton}
-              onClick={() => setMenuOpen(!menuOpen)}
-            >
-              ⋯
-            </button>
-          </div>
-        </div>
+    <TopBar className={styles.header}>
+      <Link to={paths.work} className={styles.back}>
+        ‹ Work
+      </Link>
+      <h1 className={styles.title}>{title}</h1>
+      <div className={styles.actions}>
+        <button
+          type="button"
+          className={styles.button}
+          aria-label={
+            readOnly
+              ? "Read only. Let the agents edit"
+              : "Can edit. Make read only"
+          }
+          disabled={busy !== undefined}
+          onClick={() =>
+            void run("Permission", () =>
+              actions.update({
+                permission: readOnly ? "read_write" : "read_only",
+              }),
+            )
+          }
+        >
+          {readOnly ? "Read only" : "Can edit"}
+        </button>
+        <button
+          type="button"
+          className={`${styles.button} ${styles.danger}`}
+          disabled={busy !== undefined}
+          onClick={() => void run("Stop", actions.interrupt)}
+        >
+          Stop
+        </button>
+        <button
+          type="button"
+          className={`${styles.button} ${styles.more}`}
+          aria-label="Session actions"
+          aria-expanded={menuOpen}
+          aria-controls={menuId}
+          ref={menuButton}
+          onClick={() => setMenuOpen(!menuOpen)}
+        >
+          ⋯
+        </button>
         {menuOpen && (
           <div id={menuId} ref={menu} className={styles.menu}>
             <button
@@ -190,36 +189,46 @@ export function SessionHeader({
             </button>
           </div>
         )}
-        {error && (
-          <p role="alert" className={styles.error}>
-            {error}
-          </p>
-        )}
-      </TopBar>
-      <header className={styles.header}>
-        <h1 className={styles.title}>{memberTitle(root)}</h1>
-        <div className={styles.facts}>
+      </div>
+      {/* On a phone the status, the folder and the facts share one row that
+          scrolls sideways; on a laptop the status line sits under the title
+          and the facts take a row of their own. */}
+      <div className={styles.details}>
+        <div className={styles.status}>
           <span className={styles.state}>
             <StatusDot state={root.status.state} />
             {root.status.word}
           </span>
           <span
-            className={styles.mono}
+            className={styles.folder}
             title={`Working folder on ${root.node}`}
           >
             {root.node}:{root.dir}
           </span>
         </div>
         <Facts crew={crew} root={root} />
-        <nav aria-label="Session views" className={styles.views}>
-          <NavLink to={paths.session(root.id)} end>
-            Transcript
-          </NavLink>
-          <NavLink to={paths.session(root.id, "decisions")}>Decisions</NavLink>
-          <NavLink to={paths.session(root.id, "edits")}>Edits</NavLink>
-        </nav>
-      </header>
-    </>
+      </div>
+      {error && (
+        <p role="alert" className={styles.error}>
+          {error}
+        </p>
+      )}
+      <nav aria-label="Session views" className={styles.views}>
+        <NavLink to={paths.session(root.id)} end>
+          Transcript
+        </NavLink>
+        <NavLink to={paths.session(root.id, "decisions")}>
+          Decisions
+          {needYou > 0 && (
+            <span className={styles.count}>
+              {needYou}
+              <span className="visually-hidden"> need you</span>
+            </span>
+          )}
+        </NavLink>
+        <NavLink to={paths.session(root.id, "edits")}>Edits</NavLink>
+      </nav>
+    </TopBar>
   );
 }
 
@@ -242,31 +251,34 @@ function Facts({ crew, root }: { crew: CrewView; root: Member }) {
   return (
     <div className={styles.facts}>
       {crew.tasks.length > 0 && (
-        <span>
+        <span className={styles.fact}>
           <b>
             {done} of {count(crew.tasks.length, "task")}
           </b>
+          <span aria-hidden="true" className={styles.progress}>
+            <span style={{ width: `${(100 * done) / crew.tasks.length}%` }} />
+          </span>
         </span>
       )}
       {needYou > 0 && (
         <Link
           to={paths.session(root.id, "decisions")}
-          className={styles.decisions}
+          className={`${styles.fact} ${styles.decisions}`}
         >
           <b>{count(needYou, "decision")}</b> {needYou === 1 ? "needs" : "need"}{" "}
           you
         </Link>
       )}
       {crew.files.length > 0 && (
-        <Link to={paths.session(root.id, "edits")} className={styles.files}>
+        <Link to={paths.session(root.id, "edits")} className={styles.fact}>
           {lineCounts(crew.files)} in {count(crew.files.length, "file")}
         </Link>
       )}
-      <span>
+      <span className={styles.fact}>
         <b>${crew.cost.toFixed(2)}</b> · started {duration(minutes)} ago
       </span>
       {active > 0 && (
-        <span className={styles.active}>
+        <span className={`${styles.fact} ${styles.active}`}>
           <StatusDot state="working" />
           {count(active, "subagent")} active
         </span>

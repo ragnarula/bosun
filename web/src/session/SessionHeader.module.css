@@ -1,35 +1,51 @@
+/* Mobile first: the actions share the first row with ‹ Work, and the
+   status, folder and facts share one row that scrolls sideways. */
 .header {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding-bottom: var(--space-4);
-  border-bottom: 1px solid var(--color-border-soft);
-}
-
-.top {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "back actions"
+    "title title"
+    "details details"
+    "error error"
+    "views views";
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
+  /* No row gap, so the error's empty row takes no room; margins space the
+     rows instead. */
+  gap: 0 var(--space-4);
 }
 
 .back {
+  grid-area: back;
+  justify-self: start;
   display: inline-flex;
   align-items: center;
-  min-height: var(--touch-target);
+  min-height: 40px;
   font-size: var(--text-md);
   font-weight: 500;
   text-decoration: none;
 }
 
+.title {
+  grid-area: title;
+  margin: var(--space-2) 0;
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
 .actions {
+  grid-area: actions;
+  position: relative;
   display: flex;
   gap: var(--space-2);
 }
 
 .button {
   min-width: var(--touch-target);
-  height: var(--touch-target);
+  height: 40px;
   padding: 0 var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
@@ -48,11 +64,100 @@
   font-size: 18px;
 }
 
-/* It floats over the screen below the stuck row rather than pushing the
+.details {
+  grid-area: details;
+  display: flex;
+  gap: 6px;
+  margin: 0 calc(-1 * var(--main-gutter-x)) var(--space-2);
+  padding: 0 var(--main-gutter-x);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.status,
+.facts {
+  display: contents;
+}
+
+.state,
+.fact,
+.folder {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--space-1) 10px;
+  border-radius: var(--radius-md);
+  background: var(--color-selected);
+  color: var(--color-text-soft);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.state,
+.fact b {
+  font-weight: 600;
+}
+
+.folder {
+  order: 1;
+  font-family: var(--font-mono);
+}
+
+.progress {
+  display: none;
+}
+
+/* On a phone the Decisions tab carries the count. */
+.decisions {
+  display: none;
+}
+
+.decisions b {
+  color: var(--color-accent);
+}
+
+.fact.active {
+  background: transparent;
+  color: var(--color-faint);
+}
+
+.views {
+  grid-area: views;
+  display: flex;
+  gap: 2px;
+  margin: 0 calc(-1 * var(--space-2)) calc(-1 * var(--space-3) - 1px);
+}
+
+.views a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--touch-target);
+  padding: 0 10px;
+  border-bottom: 2px solid transparent;
+  color: var(--color-muted);
+  font-size: var(--text-base);
+  text-decoration: none;
+}
+
+.views a[aria-current="page"] {
+  border-bottom-color: var(--color-text);
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.count {
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+/* It floats under the ⋯ button, over the screen, rather than pushing the
    screen down. */
 .menu {
   position: absolute;
-  top: 100%;
+  top: calc(100% + var(--space-1));
   right: 0;
   display: flex;
   flex-direction: column;
@@ -104,87 +209,111 @@
 }
 
 .error {
-  margin: 0;
+  grid-area: error;
+  margin: 0 0 var(--space-2);
   color: var(--color-red);
   font-size: var(--text-md);
 }
 
-.title {
-  margin: 0;
-  font-size: 22px;
-  line-height: 28px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-  overflow-wrap: anywhere;
-}
-
-.facts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2) var(--space-4);
-  color: var(--color-text-soft);
-  font-size: var(--text-md);
-}
-
-.state {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-}
-
-.mono {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  overflow-wrap: anywhere;
-}
-
-.files {
-  color: var(--color-text-soft);
-}
-
-.decisions {
-  color: var(--color-text-soft);
-}
-
-.decisions b {
-  color: var(--color-accent);
-}
-
-.active {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--color-faint);
-  font-size: var(--text-sm);
-}
-
-.views {
-  display: flex;
-  gap: var(--space-1);
-  margin-top: var(--space-2);
-}
-
-.views a {
-  display: inline-flex;
-  align-items: center;
-  min-height: var(--touch-target);
-  padding: 0 var(--space-3);
-  border-radius: var(--radius-md);
-  color: var(--color-muted);
-  font-size: var(--text-md);
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.views a[aria-current="page"] {
-  background: var(--color-selected);
-  color: var(--color-text);
-}
-
-/* On a laptop the sidebar holds a tree's agents and edits. */
+/* On a laptop the actions sit beside the title and status line, the facts
+   take a row of their own, and the sidebar holds the views. */
 @media (min-width: 900px) {
+  .header {
+    grid-template-areas:
+      "back actions"
+      "title actions"
+      "status actions"
+      "facts facts"
+      "error error";
+    align-items: start;
+    gap: 0 var(--space-4);
+  }
+
+  .back {
+    min-height: 0;
+  }
+
+  .title {
+    margin: var(--space-1) 0 6px;
+    font-size: 22px;
+    line-height: 28px;
+  }
+
+  .details {
+    display: contents;
+  }
+
+  .error {
+    margin: var(--space-2) 0 0;
+  }
+
+  .status,
+  .facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .status {
+    grid-area: status;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  .facts {
+    grid-area: facts;
+    gap: var(--space-2) var(--space-5);
+    margin-top: 14px;
+  }
+
+  .state,
+  .fact,
+  .folder {
+    padding: 0;
+    background: transparent;
+    font-size: var(--text-md);
+  }
+
+  .state {
+    padding: 2px var(--space-2);
+    background: var(--color-selected);
+    color: var(--color-text);
+  }
+
+  .folder {
+    font-size: var(--text-sm);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .fact {
+    gap: var(--space-2);
+  }
+
+  .decisions {
+    display: inline-flex;
+  }
+
+  .progress {
+    display: block;
+    width: 80px;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--color-border-soft);
+  }
+
+  .progress > span {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--color-text);
+  }
+
+  .fact.active {
+    margin-left: auto;
+    gap: 6px;
+    font-size: var(--text-sm);
+  }
+
   .views {
     display: none;
   }

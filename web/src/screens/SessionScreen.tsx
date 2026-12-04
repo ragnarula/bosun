@@ -58,35 +58,37 @@ export function SessionPage({
   }
   const question = openQuestion(crew);
   return (
-    <div className={styles.page}>
+    <>
       <SessionHeader crew={crew} root={root} />
-      {view === "decisions" ? (
-        <DecisionsView crew={crew} />
-      ) : view === "edits" ? (
-        <EditsView root={root} />
-      ) : (
-        <>
-          <ViewSwitch shown={shown} onShow={setShown} />
-          {shown === "log" ? (
-            <LogView sessionId={root.id} />
-          ) : (
-            <section aria-label="Chat with the lead" className={styles.chat}>
-              <DecisionsLink rootId={root.id} decisions={crew.decisions} />
-              <Thread
-                crew={crew}
-                live={live}
-                memberId={crew.root_id}
-                hiddenId={question?.id}
-              />
-              {ended ? (
-                <p className={styles.note}>This session has ended.</p>
-              ) : (
-                <Composer crew={crew} />
-              )}
-            </section>
-          )}
-        </>
-      )}
-    </div>
+      <div className={styles.page}>
+        {view === "decisions" ? (
+          <DecisionsView crew={crew} />
+        ) : view === "edits" ? (
+          <EditsView root={root} />
+        ) : (
+          <>
+            <ViewSwitch shown={shown} onShow={setShown} />
+            {shown === "log" ? (
+              <LogView sessionId={root.id} />
+            ) : (
+              <section aria-label="Chat with the lead" className={styles.chat}>
+                <DecisionsLink rootId={root.id} decisions={crew.decisions} />
+                <Thread
+                  crew={crew}
+                  live={live}
+                  memberId={crew.root_id}
+                  hiddenId={question?.id}
+                />
+                {ended ? (
+                  <p className={styles.note}>This session has ended.</p>
+                ) : (
+                  <Composer crew={crew} />
+                )}
+              </section>
+            )}
+          </>
+        )}
+      </div>
+    </>
   );
 }

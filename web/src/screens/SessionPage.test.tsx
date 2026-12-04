@@ -171,6 +171,26 @@ describe("SessionPage", () => {
     expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
   });
 
+  it("shows the decisions that need the reader on the Decisions tab", () => {
+    renderPage(
+      "root",
+      crewOf({
+        decisions: {
+          decisions: [decision(1), decision(2)],
+          need_you: 2,
+          settled: 0,
+          made_alone: 2,
+        },
+      }),
+    );
+
+    const views = screen.getByRole("navigation", { name: "Session views" });
+    const tab = within(views).getByRole("link", {
+      name: "Decisions 2 need you",
+    });
+    expect(tab.getAttribute("href")).toBe("/work/s/root/decisions");
+  });
+
   it("links all the decisions from the top of the lead's chat", () => {
     renderPage(
       "root",

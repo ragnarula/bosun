@@ -1,32 +1,25 @@
-/* The padding gives the row room from the viewport's edge and from its
-   border once it is stuck. The negative margins cancel that padding and the
-   parent's --space-4 gap at rest, so the row sits --space-2 above the title. */
+/* The negative margins cancel the main area's gutters, so the bar spans the
+   main area from edge to edge. */
 .bar {
   position: sticky;
   top: 0;
-  /* Above the sticky composer and the rest of the screen, so an open menu
-     in the row shows over them. */
+  /* Above the sticky composer and the rest of the screen, so a menu that
+     floats out of the bar shows over them. */
   z-index: 1;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  margin: calc(-1 * var(--space-2)) 0 calc(-1 * var(--space-4));
-  padding: calc(var(--space-2) + env(safe-area-inset-top)) 0 var(--space-2);
-  border-bottom: 1px solid transparent;
-  background: var(--color-bg);
+  margin: 0 calc(-1 * var(--main-gutter-x));
+  padding: calc(var(--space-3) + env(safe-area-inset-top)) var(--main-gutter-x)
+    var(--space-3);
+  border-bottom: 1px solid var(--color-border-soft);
+  background: var(--color-surface);
 }
 
-/* The border shows only once the page has scrolled the row up to the top. */
-@supports (animation-timeline: scroll()) {
+.bar:first-child {
+  margin-top: calc(-1 * var(--main-gutter-top));
+}
+
+@media (min-width: 900px) {
   .bar {
-    animation: stuck linear both;
-    animation-timeline: scroll();
-    animation-range: 0 var(--space-6);
-  }
-}
-
-@keyframes stuck {
-  to {
-    border-bottom-color: var(--color-border-soft);
+    padding-top: calc(20px + env(safe-area-inset-top));
+    padding-bottom: var(--space-4);
   }
 }
