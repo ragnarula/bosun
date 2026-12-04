@@ -2,6 +2,7 @@ import { useId, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import type { Decision } from "../api/types";
 import { ago } from "../data/duration";
+import { Markdown } from "../markdown/Markdown";
 import { useApi } from "../platform/context";
 import { paths } from "../routes";
 import { useAction } from "../setup/useAction";
@@ -28,6 +29,7 @@ export function DecisionCard({
   const actions = decisionActions(api);
   const { busy, error, run } = useAction();
   const [changing, setChanging] = useState(false);
+  const optionsId = useId();
   const open = decision.needs_reader;
   const alone = decision.made === "alone";
   const { can_keep: canKeep, can_change: canChange } = decision;
@@ -46,14 +48,23 @@ export function DecisionCard({
       </div>
       <h3 className={styles.title}>{decision.title}</h3>
       {alone ? (
-        <p className={styles.why}>Why: {decision.why}</p>
+        <div className={styles.why}>
+          <Markdown text={decision.why} />
+        </div>
       ) : (
         <p className={styles.why}>You answered: “{decision.why}”</p>
       )}
       {!compact && alone && decision.options_considered.length > 0 && (
-        <p className={styles.why}>
-          Other options looked at: {decision.options_considered.join(", ")}.
-        </p>
+        <div>
+          <span id={optionsId} className={styles.label}>
+            Other options looked at
+          </span>
+          <ul aria-labelledby={optionsId} className={styles.options}>
+            {decision.options_considered.map((option, index) => (
+              <li key={index}>{option}</li>
+            ))}
+          </ul>
+        </div>
       )}
       {!compact && decision.files.length > 0 && (
         <p className={styles.files}>

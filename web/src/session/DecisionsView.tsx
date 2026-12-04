@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import type { CrewView } from "../api/types";
 import { useNow } from "../data/useNow";
+import { Markdown } from "../markdown/Markdown";
 import { paths } from "../routes";
 import { DecisionCard } from "./DecisionCard";
 import { shownDecisions, type DecisionFilter } from "./decisions";
@@ -63,9 +64,9 @@ export function DecisionsView({ crew }: { crew: CrewView }) {
             The lead asks you
           </div>
           {question.questions.map((part, index) => (
-            <p key={index} className={styles.questionText}>
-              {part.message}
-            </p>
+            <div key={index} className={styles.questionText}>
+              <Markdown text={part.message} />
+            </div>
           ))}
           <Link to={paths.session(rootId)} className={styles.answer}>
             Answer in the session

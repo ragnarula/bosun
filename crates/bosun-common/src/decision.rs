@@ -145,6 +145,8 @@ pub struct TreeDecisions {
     pub decisions: Vec<Decision>,
     /// The decisions that need the reader: made alone and still open.
     pub need_you: usize,
+    /// The decisions that do not need the reader.
+    pub settled: usize,
     /// The decisions agents made without the reader.
     pub made_alone: usize,
 }
@@ -154,11 +156,13 @@ pub struct TreeDecisions {
 pub fn tree_decisions(mut decisions: Vec<Decision>) -> TreeDecisions {
     decisions.sort_by_key(|decision| std::cmp::Reverse(decision.id));
     decisions.truncate(MAX_TREE_DECISIONS);
+    let need_you = decisions
+        .iter()
+        .filter(|decision| decision.moves.needs_reader)
+        .count();
     TreeDecisions {
-        need_you: decisions
-            .iter()
-            .filter(|decision| decision.moves.needs_reader)
-            .count(),
+        need_you,
+        settled: decisions.len() - need_you,
         made_alone: decisions
             .iter()
             .filter(|decision| decision.made == DecisionMade::Alone)
@@ -386,7 +390,7 @@ mod tests {
         ]);
         let ids: Vec<i64> = tree.decisions.iter().map(|d| d.id).collect();
         assert_eq!(ids, [3, 2, 1]);
-        assert_eq!((tree.need_you, tree.made_alone), (1, 2));
+        assert_eq!((tree.need_you, tree.settled, tree.made_alone), (1, 2, 2));
     }
 
     #[test]

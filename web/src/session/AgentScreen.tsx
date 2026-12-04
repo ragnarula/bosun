@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import type { CrewView, Member } from "../api/types";
 import { paths } from "../routes";
 import { StatusDot } from "../shell/StatusDot";
+import { TopBar } from "../shell/TopBar";
 import styles from "./AgentScreen.module.css";
 import { LogView } from "./LogView";
 import { Thread } from "./Thread";
@@ -23,10 +24,12 @@ export function AgentScreen({
   const lead = crew.members.find((member) => member.id === crew.root_id);
   return (
     <div className={styles.screen}>
-      <header className={styles.header}>
+      <TopBar>
         <Link to={paths.session(crew.root_id)} className={styles.back}>
           ‹ {lead?.name ?? "Lead"}
         </Link>
+      </TopBar>
+      <header className={styles.header}>
         <h1 className={styles.title}>{agent.name}</h1>
         <p className={styles.facts}>
           <span className={styles.state}>

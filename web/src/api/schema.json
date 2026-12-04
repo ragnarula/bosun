@@ -2841,7 +2841,8 @@
           "description": "The version the control plane runs, so a client can show whether the\nnode runs the same one without a second request.",
           "type": "string"
         },
-        "last_seen_secs": {
+        "last_seen_at_secs": {
+          "description": "When the node last sent a heartbeat, in unix seconds.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2870,7 +2871,7 @@
         "version",
         "update_status",
         "up",
-        "last_seen_secs",
+        "last_seen_at_secs",
         "control_plane_version",
         "sessions"
       ],
@@ -4253,11 +4254,18 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "settled": {
+          "description": "The decisions that do not need the reader.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
         "decisions",
         "need_you",
+        "settled",
         "made_alone"
       ],
       "type": "object"

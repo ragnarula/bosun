@@ -46,7 +46,7 @@
 }
 
 .needs_you .row {
-  border-color: #f3c4a6;
+  border-color: var(--color-accent-border);
 }
 
 .main {

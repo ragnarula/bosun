@@ -32,7 +32,7 @@ const decisions = [
   decision(3, { title: "Retry in the sender", ...keptMoves }),
   decision(2, {
     title: "Exponential backoff with jitter",
-    why: "It matches the client's retry policy.",
+    why: "It matches the client's retry policy.\n\n- one jitter source\n- one cap",
     options_considered: ["a fixed 5 s delay", "linear backoff"],
     files: ["node/health.rs"],
   }),
@@ -43,7 +43,7 @@ const question = {
   author: "root",
   threads: ["root"],
   type: "question",
-  questions: [{ message: "Which log level?", options: [] }],
+  questions: [{ message: "Which log level?\n\n- info\n- debug", options: [] }],
   path: ["root"],
   answers: [],
   to: { kind: "you" },
@@ -57,7 +57,7 @@ function crewOf(fields: Partial<CrewView> = {}): CrewView {
     items: [],
     tasks: [],
     files: [],
-    decisions: { decisions, need_you: 1, made_alone: 2 },
+    decisions: { decisions, need_you: 1, settled: 2, made_alone: 2 },
     ...fields,
   };
 }
@@ -103,6 +103,12 @@ describe("DecisionsView", () => {
     expect(within(open).getByText("Which log level?")).toBeTruthy();
     expect(
       within(open)
+        .getAllByRole("listitem")
+        .map((each) => each.textContent),
+      "the question is Markdown",
+    ).toEqual(["info", "debug"]);
+    expect(
+      within(open)
         .getByRole("link", { name: "Answer in the session" })
         .getAttribute("href"),
     ).toBe("/work/s/root");
@@ -112,10 +118,24 @@ describe("DecisionsView", () => {
     });
     expect(within(backoff).getByText(/Decided without you/)).toBeTruthy();
     expect(
-      within(backoff).getByText(
-        "Other options looked at: a fixed 5 s delay, linear backoff.",
-      ),
+      within(backoff).getByText("It matches the client's retry policy."),
     ).toBeTruthy();
+    expect(
+      within(backoff)
+        .getByRole("list", { name: "Other options looked at" })
+        .querySelectorAll("li"),
+    ).toHaveLength(2);
+    expect(
+      within(backoff)
+        .getAllByRole("listitem")
+        .map((each) => each.textContent),
+      "the reason is Markdown, and the options are a list",
+    ).toEqual([
+      "one jitter source",
+      "one cap",
+      "a fixed 5 s delay",
+      "linear backoff",
+    ]);
     expect(
       within(backoff)
         .getByRole("link", { name: "node/health.rs" })
@@ -266,6 +286,8 @@ function questionOf(): CrewView["question"] {
     origin: "root",
     path: ["root"],
     caption: "Which log level?",
-    questions: [{ message: "Which log level?", options: [] }],
+    questions: [
+      { message: "Which log level?\n\n- info\n- debug", options: [] },
+    ],
   };
 }

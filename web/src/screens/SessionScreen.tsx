@@ -4,6 +4,7 @@ import type { CrewStream } from "../data/useCrew";
 import type { SessionView } from "../routes";
 import { AgentScreen } from "../session/AgentScreen";
 import { Composer } from "../session/Composer";
+import { DecisionsLink } from "../session/DecisionsLink";
 import { DecisionsView } from "../session/DecisionsView";
 import { EditsView } from "../session/EditsView";
 import { openQuestion } from "../session/openQuestion";
@@ -70,6 +71,7 @@ export function SessionPage({
             <LogView sessionId={root.id} />
           ) : (
             <section aria-label="Chat with the lead" className={styles.chat}>
+              <DecisionsLink rootId={root.id} decisions={crew.decisions} />
               <Thread
                 crew={crew}
                 live={live}

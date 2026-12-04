@@ -8,6 +8,7 @@ import { useApi, usePlatform } from "../platform/context";
 import { paths } from "../routes";
 import { lineCounts, memberTitle } from "../shell/sidebarGroups";
 import { StatusDot } from "../shell/StatusDot";
+import { TopBar } from "../shell/TopBar";
 import { failureText, sessionActions } from "./actions";
 import styles from "./SessionHeader.module.css";
 import { count } from "./threadBlocks";
@@ -17,7 +18,8 @@ const CLEAR_QUESTION =
 const END_QUESTION =
   "End this session? Every agent in it stops and the session is deleted.";
 
-/** The root session's goal, facts and actions. */
+/** The root session's goal, facts and actions. Its parent must span the
+ * whole screen, so the row of actions stays at the top while it scrolls. */
 export function SessionHeader({
   crew,
   root,
@@ -82,136 +84,142 @@ export function SessionHeader({
 
   const readOnly = root.permission === "read_only";
   return (
-    <header className={styles.header}>
-      <div className={styles.top}>
-        <Link to={paths.work} className={styles.back}>
-          ‹ Work
-        </Link>
-        <div className={styles.actions}>
-          <button
-            type="button"
-            className={styles.button}
-            aria-label={
-              readOnly
-                ? "Read only. Let the agents edit"
-                : "Can edit. Make read only"
-            }
-            disabled={busy !== undefined}
-            onClick={() =>
-              void run("Permission", () =>
-                actions.update({
-                  permission: readOnly ? "read_write" : "read_only",
-                }),
-              )
-            }
-          >
-            {readOnly ? "Read only" : "Can edit"}
-          </button>
-          <button
-            type="button"
-            className={`${styles.button} ${styles.danger}`}
-            disabled={busy !== undefined}
-            onClick={() => void run("Stop", actions.interrupt)}
-          >
-            Stop
-          </button>
-          <button
-            type="button"
-            className={`${styles.button} ${styles.more}`}
-            aria-label="Session actions"
-            aria-expanded={menuOpen}
-            aria-controls={menuId}
-            ref={menuButton}
-            onClick={() => setMenuOpen(!menuOpen)}
-          >
-            ⋯
-          </button>
-        </div>
-      </div>
-      {menuOpen && (
-        <div id={menuId} ref={menu} className={styles.menu}>
-          <button
-            type="button"
-            disabled={busy !== undefined}
-            onClick={() =>
-              void run("Fork", async () => {
-                const fork = await actions.fork();
-                navigate(paths.session(fork.id));
-              })
-            }
-          >
-            {busy === "Fork" ? "Forking…" : "Fork"}
-          </button>
-          <button
-            type="button"
-            disabled={busy !== undefined}
-            onClick={() => {
-              if (confirm(CLEAR_QUESTION)) {
-                void run("Clear context", actions.clear);
+    <>
+      <TopBar>
+        <div className={styles.top}>
+          <Link to={paths.work} className={styles.back}>
+            ‹ Work
+          </Link>
+          <div className={styles.actions}>
+            <button
+              type="button"
+              className={styles.button}
+              aria-label={
+                readOnly
+                  ? "Read only. Let the agents edit"
+                  : "Can edit. Make read only"
               }
-            }}
-          >
-            Clear context
-          </button>
-          <button
-            type="button"
-            aria-expanded={choosingAgent}
-            disabled={busy !== undefined}
-            onClick={() => setChoosingAgent(!choosingAgent)}
-          >
-            Change agent…
-          </button>
-          {choosingAgent && (
-            <AgentChoice
-              current={root.persona}
               disabled={busy !== undefined}
-              onChoose={(persona) =>
-                void run("Change agent", () => actions.update({ persona }))
+              onClick={() =>
+                void run("Permission", () =>
+                  actions.update({
+                    permission: readOnly ? "read_write" : "read_only",
+                  }),
+                )
               }
-            />
-          )}
-          <button
-            type="button"
-            className={styles.danger}
-            disabled={busy !== undefined}
-            onClick={() => {
-              if (confirm(END_QUESTION)) {
-                void run("End", async () => {
-                  await actions.end();
-                  navigate(paths.work);
-                });
-              }
-            }}
-          >
-            End session
-          </button>
+            >
+              {readOnly ? "Read only" : "Can edit"}
+            </button>
+            <button
+              type="button"
+              className={`${styles.button} ${styles.danger}`}
+              disabled={busy !== undefined}
+              onClick={() => void run("Stop", actions.interrupt)}
+            >
+              Stop
+            </button>
+            <button
+              type="button"
+              className={`${styles.button} ${styles.more}`}
+              aria-label="Session actions"
+              aria-expanded={menuOpen}
+              aria-controls={menuId}
+              ref={menuButton}
+              onClick={() => setMenuOpen(!menuOpen)}
+            >
+              ⋯
+            </button>
+          </div>
         </div>
-      )}
-      {error && (
-        <p role="alert" className={styles.error}>
-          {error}
-        </p>
-      )}
-
-      <h1 className={styles.title}>{memberTitle(root)}</h1>
-      <div className={styles.facts}>
-        <span className={styles.state}>
-          <StatusDot state={root.status.state} />
-          {root.status.word}
-        </span>
-        <span className={styles.mono} title={`Working folder on ${root.node}`}>
-          {root.node}:{root.dir}
-        </span>
-      </div>
-      <Facts crew={crew} root={root} />
-      <nav aria-label="Session views" className={styles.views}>
-        <NavLink to={paths.session(root.id)} end>
-          Transcript
-        </NavLink>
-        <NavLink to={paths.session(root.id, "decisions")}>Decisions</NavLink>
-        <NavLink to={paths.session(root.id, "edits")}>Edits</NavLink>
-      </nav>
-    </header>
+        {menuOpen && (
+          <div id={menuId} ref={menu} className={styles.menu}>
+            <button
+              type="button"
+              disabled={busy !== undefined}
+              onClick={() =>
+                void run("Fork", async () => {
+                  const fork = await actions.fork();
+                  navigate(paths.session(fork.id));
+                })
+              }
+            >
+              {busy === "Fork" ? "Forking…" : "Fork"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== undefined}
+              onClick={() => {
+                if (confirm(CLEAR_QUESTION)) {
+                  void run("Clear context", actions.clear);
+                }
+              }}
+            >
+              Clear context
+            </button>
+            <button
+              type="button"
+              aria-expanded={choosingAgent}
+              disabled={busy !== undefined}
+              onClick={() => setChoosingAgent(!choosingAgent)}
+            >
+              Change agent…
+            </button>
+            {choosingAgent && (
+              <AgentChoice
+                current={root.persona}
+                disabled={busy !== undefined}
+                onChoose={(persona) =>
+                  void run("Change agent", () => actions.update({ persona }))
+                }
+              />
+            )}
+            <button
+              type="button"
+              className={styles.danger}
+              disabled={busy !== undefined}
+              onClick={() => {
+                if (confirm(END_QUESTION)) {
+                  void run("End", async () => {
+                    await actions.end();
+                    navigate(paths.work);
+                  });
+                }
+              }}
+            >
+              End session
+            </button>
+          </div>
+        )}
+        {error && (
+          <p role="alert" className={styles.error}>
+            {error}
+          </p>
+        )}
+      </TopBar>
+      <header className={styles.header}>
+        <h1 className={styles.title}>{memberTitle(root)}</h1>
+        <div className={styles.facts}>
+          <span className={styles.state}>
+            <StatusDot state={root.status.state} />
+            {root.status.word}
+          </span>
+          <span
+            className={styles.mono}
+            title={`Working folder on ${root.node}`}
+          >
+            {root.node}:{root.dir}
+          </span>
+        </div>
+        <Facts crew={crew} root={root} />
+        <nav aria-label="Session views" className={styles.views}>
+          <NavLink to={paths.session(root.id)} end>
+            Transcript
+          </NavLink>
+          <NavLink to={paths.session(root.id, "decisions")}>Decisions</NavLink>
+          <NavLink to={paths.session(root.id, "edits")}>Edits</NavLink>
+        </nav>
+      </header>
+    </>
   );
 }
 

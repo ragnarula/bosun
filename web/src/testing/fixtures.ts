@@ -46,7 +46,7 @@ export function node(
   return {
     name,
     up: true,
-    last_seen_secs: 0,
+    last_seen_at_secs: 0,
     version: "1.2.0",
     control_plane_version: "1.2.0",
     update_status: "up-to-date",
@@ -92,6 +92,7 @@ export function memoryPlatform(): Platform {
 export const noDecisions: TreeDecisions = {
   decisions: [],
   need_you: 0,
+  settled: 0,
   made_alone: 0,
 };
 

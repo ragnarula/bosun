@@ -13,7 +13,8 @@ pub struct NodeHealth {
     pub version: String,
     pub update_status: UpdateStatus,
     pub up: bool,
-    pub last_seen_secs: u64,
+    /// When the node last sent a heartbeat, in unix seconds.
+    pub last_seen_at_secs: u64,
     /// The version the control plane runs, so a client can show whether the
     /// node runs the same one without a second request.
     pub control_plane_version: String,
@@ -81,7 +82,7 @@ impl NodeRegistry {
                 version: record.version,
                 update_status: record.update_status,
                 up: is_up(record.last_seen, now, self.timeout),
-                last_seen_secs: bosun_common::time::unix_secs(record.last_seen) as u64,
+                last_seen_at_secs: bosun_common::time::unix_secs(record.last_seen) as u64,
                 control_plane_version: bosun_common::version::VERSION.to_string(),
                 sessions: 0,
             })
@@ -99,7 +100,7 @@ impl NodeRegistry {
             version: record.version.clone(),
             update_status: record.update_status.clone(),
             up: true,
-            last_seen_secs: bosun_common::time::unix_secs(record.last_seen) as u64,
+            last_seen_at_secs: bosun_common::time::unix_secs(record.last_seen) as u64,
             control_plane_version: bosun_common::version::VERSION.to_string(),
             sessions: 0,
         })
@@ -147,7 +148,7 @@ mod tests {
         assert_eq!(health.len(), 1);
         assert!(health[0].up);
         assert_eq!(health[0].name, "node-1");
-        assert_eq!(health[0].last_seen_secs, 100);
+        assert_eq!(health[0].last_seen_at_secs, 100);
     }
 
     #[test]
@@ -177,7 +178,7 @@ mod tests {
         registry.upsert("node-1", "0.6.0", UpdateStatus::default(), epoch(110));
         let health = registry.list(epoch(120));
         assert_eq!(health.len(), 1);
-        assert_eq!(health[0].last_seen_secs, 110);
+        assert_eq!(health[0].last_seen_at_secs, 110);
         assert_eq!(health[0].version, "0.6.0");
     }
 
@@ -238,7 +239,7 @@ mod tests {
             version: "0.5.5".into(),
             update_status: UpdateStatus::default(),
             up,
-            last_seen_secs: 100,
+            last_seen_at_secs: 100,
             control_plane_version: bosun_common::version::VERSION.to_string(),
             sessions,
         }

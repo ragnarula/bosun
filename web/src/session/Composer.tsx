@@ -243,7 +243,7 @@ function QuestionPart({
           {option.detail && (
             <details className={styles.detail}>
               <summary>More context</summary>
-              <p>{option.detail}</p>
+              <Markdown text={option.detail} />
             </details>
           )}
         </div>

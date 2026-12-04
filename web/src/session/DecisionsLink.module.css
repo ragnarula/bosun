@@ -1,0 +1,37 @@
+.link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--touch-target);
+  padding: 0 14px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: 10px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-base);
+  text-decoration: none;
+}
+
+.needsYou {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-soft);
+}
+
+.counts {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settled {
+  color: var(--color-faint);
+}
+
+.all {
+  flex: 0 0 auto;
+  color: var(--color-text-soft);
+  font-weight: 600;
+}
+
+.needsYou .all {
+  color: var(--color-accent-strong);
+}

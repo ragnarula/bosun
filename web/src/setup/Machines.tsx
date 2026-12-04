@@ -59,7 +59,7 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
               <span className={styles.detail}>
                 {node.up
                   ? `Up · ${node.sessions > 0 ? count(node.sessions, "session") : "idle"}`
-                  : `Down · last seen ${lastSeen(now, node.last_seen_secs)}`}
+                  : `Down · last seen ${lastSeen(now, node.last_seen_at_secs)}`}
               </span>
               <span className={styles.note}>{versionText(node, differs)}</span>
               {canUpdate && (

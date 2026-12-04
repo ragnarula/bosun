@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -157,11 +158,34 @@ describe("SessionPage", () => {
     renderPage(
       "root",
       crewOf({
-        decisions: { decisions: [decision(1)], need_you: 1, made_alone: 1 },
+        decisions: {
+          decisions: [decision(1)],
+          need_you: 1,
+          settled: 0,
+          made_alone: 1,
+        },
       }),
     );
 
     const link = screen.getByRole("link", { name: "1 decision needs you" });
+    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+  });
+
+  it("links all the decisions from the top of the lead's chat", () => {
+    renderPage(
+      "root",
+      crewOf({
+        decisions: {
+          decisions: [decision(1)],
+          need_you: 1,
+          settled: 0,
+          made_alone: 1,
+        },
+      }),
+    );
+
+    const chat = screen.getByRole("region", { name: "Chat with the lead" });
+    const link = within(chat).getByRole("link", { name: /All decisions/ });
     expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
   });
 

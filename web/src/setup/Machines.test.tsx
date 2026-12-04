@@ -14,7 +14,7 @@ afterEach(() => {
 
 function node(name: string, fields: Partial<NodeHealth> = {}): NodeHealth {
   return machine(name, {
-    last_seen_secs: Math.floor(Date.now() / 1000),
+    last_seen_at_secs: Math.floor(Date.now() / 1000),
     ...fields,
   });
 }
@@ -38,7 +38,7 @@ describe("Machines", () => {
       node("dock-03"),
       node("mac-mini", {
         up: false,
-        last_seen_secs: Math.floor(Date.now() / 1000) - 2 * 3600,
+        last_seen_at_secs: Math.floor(Date.now() / 1000) - 2 * 3600,
       }),
     ]);
 

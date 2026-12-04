@@ -67,7 +67,7 @@
   flex-direction: column;
   gap: var(--space-2);
   padding: 14px var(--space-4);
-  border: 1px solid #f3c4a6;
+  border: 1px solid var(--color-accent-border);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
   overflow-wrap: anywhere;

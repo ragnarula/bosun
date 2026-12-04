@@ -777,6 +777,7 @@ mod tests {
         assert_eq!(items[0]["decision"]["state"], "kept");
         assert_eq!(crew["decisions"]["decisions"][0]["state"], "kept");
         assert_eq!(crew["decisions"]["need_you"], 0);
+        assert_eq!(crew["decisions"]["settled"], 1);
         assert_eq!(crew["decisions"]["made_alone"], 1);
     }
 
