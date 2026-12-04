@@ -16,3 +16,7 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-apple-d
 hosting = "github"
 # Steps that run before each build, relative to .github/workflows
 github-build-setup = "../build-setup.yml"
+
+# GitHub no longer runs macos-14, which dist picks for Apple silicon.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
