@@ -459,7 +459,7 @@ async fn deliver(
 /// and its overview is left out.
 async fn live_members(store: &Store) -> Result<Vec<(Session, SessionOverview)>, StoreError> {
     let mut members = Vec::new();
-    for session in store.list_sessions().await? {
+    for session in store.list_work_sessions().await? {
         if matches!(
             session.state,
             SessionState::Creating | SessionState::Stopped
@@ -805,6 +805,40 @@ mod tests {
         let long = "x".repeat(BODY_CHARS + 50);
         let cut = notice(&root, Trigger::Question, Some(&long));
         assert_eq!(cut.body.chars().count(), BODY_CHARS + 1);
+    }
+
+    #[tokio::test]
+    async fn a_chat_about_a_decision_is_no_tree_to_notify_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let (root, _) = member("root", "root", false, 0, 0);
+        store.create_session(&root).await.unwrap();
+        let decision = store
+            .record_decision(
+                "root",
+                &bosun_common::decision::NewDecision {
+                    title: "t".into(),
+                    why: "w".into(),
+                    options_considered: Vec::new(),
+                    files: Vec::new(),
+                    made: bosun_common::decision::DecisionMade::Alone,
+                },
+                "call",
+            )
+            .await
+            .unwrap();
+        let (chat, _) = member("chat", "chat", false, 0, 0);
+        store
+            .open_decision_chat(decision.id, &chat, &[], "why?")
+            .await
+            .unwrap();
+        let ids: Vec<String> = live_members(&store)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(session, _)| session.id)
+            .collect();
+        assert_eq!(ids, ["root"]);
     }
 
     #[test]

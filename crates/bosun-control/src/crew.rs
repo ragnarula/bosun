@@ -754,6 +754,7 @@ mod tests {
                     files: Vec::new(),
                     made: bosun_common::decision::DecisionMade::Alone,
                 },
+                "call-decide",
             )
             .await
             .unwrap();

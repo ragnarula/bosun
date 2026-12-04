@@ -56,7 +56,7 @@ use bosun_common::crew::tree_cards;
 use bosun_common::decision::Decision;
 use bosun_common::decision::DecisionState;
 use bosun_common::decision::TreeDecisions;
-use bosun_common::decision::about_message;
+use bosun_common::decision::decision_chat_tools;
 use bosun_common::decision::tree_decisions;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
@@ -93,6 +93,7 @@ use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
 use bosun_common::types::SessionSource;
+use bosun_store::store::DecisionChatOpen;
 use bosun_store::store::DecisionStateChange;
 use bosun_store::store::EventScope;
 use bosun_store::store::ModelCall;
@@ -215,6 +216,14 @@ pub enum ApiError {
         from: DecisionState,
         to: DecisionState,
     },
+
+    #[error("decision {id} was changed, which ended its chat")]
+    DecisionChanged { id: i64 },
+
+    #[error(
+        "model {model} is not configured, so decision {id} has no agent to chat with; configure the model and try again"
+    )]
+    ChatModelNotConfigured { id: i64, model: String },
 
     #[error("question {question} has no answer; answer every question")]
     AnswersIncomplete { question: usize },
@@ -349,6 +358,7 @@ impl ApiError {
             | ApiError::ChildNotForkable { .. }
             | ApiError::NoRepositoryToFork { .. }
             | ApiError::ForkModelNotConfigured { .. }
+            | ApiError::ChatModelNotConfigured { .. }
             | ApiError::PushSubscriptionInvalid(_)
             | ApiError::McpServerUrlInvalid
             | ApiError::McpServerNameRequired
@@ -376,6 +386,7 @@ impl ApiError {
             | ApiError::QuestionPending { .. }
             | ApiError::NoQuestionOnScreen { .. }
             | ApiError::DecisionStateInvalid { .. }
+            | ApiError::DecisionChanged { .. }
             | ApiError::GithubTokenMissing
             | ApiError::NoWorkingCopy { .. }
             | ApiError::NoBranch { .. }
@@ -438,6 +449,8 @@ impl ApiError {
             ApiError::MessageEmpty => "message_empty",
             ApiError::DecisionNotFound { .. } => "decision_not_found",
             ApiError::DecisionStateInvalid { .. } => "decision_state_invalid",
+            ApiError::DecisionChanged { .. } => "decision_changed",
+            ApiError::ChatModelNotConfigured { .. } => "chat_model_not_configured",
             ApiError::AnswersIncomplete { .. } => "answers_incomplete",
             ApiError::AnswersInvalid(_) => "answers_invalid",
             ApiError::PersonaNotFound { .. } => "persona_not_found",
@@ -1069,7 +1082,7 @@ async fn nodes(State(state): State<Arc<AppState>>) -> Result<Json<Vec<NodeHealth
 /// The registry's nodes, each with the count of its sessions that have not
 /// stopped.
 async fn nodes_with_sessions(state: &AppState) -> Result<Vec<NodeHealth>, ApiError> {
-    let sessions = state.store.list_sessions().await?;
+    let sessions = state.store.list_work_sessions().await?;
     let mut nodes = state.registry.list(SystemTime::now());
     for node in &mut nodes {
         let live = sessions
@@ -1135,7 +1148,7 @@ async fn personas(State(state): State<Arc<AppState>>) -> Json<Vec<PersonaSummary
 }
 
 async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
-    let sessions = state.store.list_sessions().await?;
+    let sessions = state.store.list_work_sessions().await?;
     let mut views = Vec::with_capacity(sessions.len());
     for session in sessions {
         views.push(session_view(state, session).await?);
@@ -1315,7 +1328,8 @@ pub(crate) struct ChangeDecisionRequest {
 }
 
 /// The reader changes a decision: it becomes `changed`, and the tree's root
-/// receives the instruction with the decision named.
+/// receives the instruction with the decision named and the decision's chat,
+/// which ends.
 #[instrument(skip(state))]
 async fn change_decision(
     State(state): State<Arc<AppState>>,
@@ -1326,10 +1340,26 @@ async fn change_decision(
     if instruction.is_empty() {
         return Err(ApiError::MessageEmpty);
     }
+    // The chat's loop stops only once the change is written: stopping it
+    // first would leave an open chat with no loop when the change is refused.
     match state.store.change_decision(id, instruction).await? {
         DecisionStateChange::Changed(decision) => {
             info!(decision_id = id, "the reader changed a decision");
             state.loops.send(&decision.root_id, LoopEvent::UserMessage);
+            if let Some(chat_id) = &decision.chat_session_id {
+                state.loops.stop(chat_id);
+                // The change is written, so a failure here leaves the node's
+                // executor running, not the change undone.
+                match state.store.get_session(chat_id).await {
+                    Ok(Some(chat)) => enqueue_stop(&state, &chat.node, chat_id),
+                    Ok(None) => {}
+                    Err(error) => warn!(
+                        session_id = %chat_id,
+                        error = %error.display_chain(),
+                        "failed to read the ended chat to stop its executor"
+                    ),
+                }
+            }
             Ok(Json(decision))
         }
         DecisionStateChange::Refused { from } => Err(ApiError::DecisionStateInvalid {
@@ -1347,14 +1377,14 @@ pub(crate) struct DecisionMessageRequest {
     content: String,
 }
 
-/// The reader writes to the tree's root about a decision, which the message
-/// names. The decision's state stays.
+/// The reader writes in the chat about a decision. The first message opens
+/// the chat; every message wakes it. The decision's state stays.
 #[instrument(skip(state))]
 async fn decision_message(
     State(state): State<Arc<AppState>>,
     ApiPath(id): ApiPath<i64>,
     ApiJson(req): ApiJson<DecisionMessageRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<Decision>, ApiError> {
     let content = req.content.trim();
     if content.is_empty() {
         return Err(ApiError::MessageEmpty);
@@ -1362,8 +1392,159 @@ async fn decision_message(
     let Some(decision) = state.store.get_decision(id).await? else {
         return Err(ApiError::DecisionNotFound { id });
     };
-    message_root(&state, &decision.root_id, about_message(&decision, content)).await?;
-    Ok(StatusCode::NO_CONTENT)
+    if decision.state == DecisionState::Changed {
+        return Err(ApiError::DecisionChanged { id });
+    }
+    match &decision.chat_session_id {
+        Some(chat_id) => {
+            message_root(&state, chat_id, content.to_string()).await?;
+            Ok(Json(decision))
+        }
+        None => Ok(Json(open_decision_chat(&state, id, content).await?)),
+    }
+}
+
+/// Opens the chat about decision `id` with the reader's first message: a
+/// read-only session of its own, on the node and in the working copy of the
+/// session that made the decision, with that session's thread up to the
+/// decision. It is no tree's member and no tree of its own in Work: it
+/// belongs to the decision, which names it.
+async fn open_decision_chat(
+    state: &Arc<AppState>,
+    id: i64,
+    content: &str,
+) -> Result<Decision, ApiError> {
+    let Some(source) = state.store.decision_chat_source(id).await? else {
+        return Err(ApiError::DecisionNotFound { id });
+    };
+    let maker = source.maker;
+    let provider = state.providers.get(&maker.model).cloned().ok_or_else(|| {
+        ApiError::ChatModelNotConfigured {
+            id,
+            model: maker.model.clone(),
+        }
+    })?;
+    if state
+        .registry
+        .node(&maker.node, SystemTime::now())
+        .is_none()
+    {
+        return Err(ApiError::NodeNotUp {
+            node: maker.node.clone(),
+        });
+    }
+
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    // The chat reads the maker's working copy as it is now; its executor is
+    // read-only, so it changes nothing there.
+    let command = NodeCommand::Start {
+        id: state.commands.next_id(),
+        session_id: chat_id.clone(),
+        dir: Some(PathBuf::from(&maker.dir)),
+        permission: Permission::ReadOnly,
+    };
+    let started = enqueue_and_await(state, &maker.node, command)
+        .await
+        .and_then(|result| match result {
+            CommandResult::Session { session, .. } => Ok(session),
+            CommandResult::Error { message, .. } => Err(ApiError::NodeRejected {
+                node: maker.node.clone(),
+                detail: message,
+            }),
+            _ => Err(ApiError::Internal(anyhow::anyhow!(
+                "node answered start with a non-session result"
+            ))),
+        })
+        .and_then(|session| {
+            session
+                .dir
+                .map(|dir| dir.display().to_string())
+                .ok_or_else(|| {
+                    ApiError::Internal(anyhow::anyhow!(
+                        "node did not report a directory for the decision's chat"
+                    ))
+                })
+        });
+    let dir = match started {
+        Ok(dir) => dir,
+        Err(error) => {
+            // A node that timed out or answered badly may still run the
+            // executor.
+            enqueue_stop(state, &maker.node, &chat_id);
+            return Err(error);
+        }
+    };
+    let chat = Session {
+        id: chat_id.clone(),
+        node: maker.node.clone(),
+        repo_url: maker.repo_url.clone(),
+        git_ref: maker.git_ref.clone(),
+        dir,
+        model: maker.model.clone(),
+        persona: maker.persona.clone(),
+        parent_id: None,
+        owner_id: chat_id.clone(),
+        permission: Permission::ReadOnly,
+        allowed_tools: decision_chat_tools(&maker.allowed_tools),
+        mcp_servers: String::new(),
+        state: SessionState::Creating,
+        interrupt_cause: None,
+        created_at_secs: now_secs(),
+        prompt: None,
+        summary: None,
+    };
+    let opened = state
+        .store
+        .open_decision_chat(id, &chat, &source.window, content)
+        .await;
+    if let Ok(DecisionChatOpen::Opened(decision)) = opened {
+        state.loops.start(
+            &chat.id,
+            state.store.clone(),
+            provider,
+            state.tunnels.clone(),
+            &chat.model,
+        );
+        state.loops.wake(&chat.id);
+        info!(
+            decision_id = id,
+            session_id = %chat.id,
+            maker = %maker.id,
+            messages = source.window.len(),
+            "the reader opened a chat about a decision"
+        );
+        return Ok(decision);
+    }
+    // The executor is up on the node for a chat that does not exist.
+    enqueue_stop(state, &chat.node, &chat.id);
+    match opened? {
+        DecisionChatOpen::Opened(_) => unreachable!("handled above"),
+        // Another first message opened the chat while this one waited for the
+        // node.
+        DecisionChatOpen::Exists { chat_id } => {
+            message_root(state, &chat_id, content.to_string()).await?;
+            state
+                .store
+                .get_decision(id)
+                .await?
+                .ok_or(ApiError::DecisionNotFound { id })
+        }
+        DecisionChatOpen::Changed => Err(ApiError::DecisionChanged { id }),
+        DecisionChatOpen::NotFound => Err(ApiError::DecisionNotFound { id }),
+    }
+}
+
+/// Asks `node` to stop the executor of session `id`, without waiting for the
+/// answer.
+fn enqueue_stop(state: &AppState, node: &str, id: &str) {
+    state.commands.enqueue(
+        node,
+        NodeCommand::Stop {
+            id: state.commands.next_id(),
+            session_id: id.to_string(),
+        },
+        None,
+    );
 }
 
 async fn keep_decision(state: &AppState, id: i64) -> Result<Decision, ApiError> {
@@ -1941,7 +2122,15 @@ async fn stop_session(
 
     for session in subtree.iter().rev() {
         state.loops.stop(&session.id);
-        state.store.remove_session(&session.id).await?;
+        // The chats about the session's decisions go with the decisions,
+        // including a chat the reader opened during the stops above.
+        for chat_id in state.store.remove_session(&session.id).await? {
+            state.loops.stop(&chat_id);
+            if let Some(chat) = state.store.get_session(&chat_id).await? {
+                enqueue_stop(&state, &chat.node, &chat_id);
+            }
+            state.store.remove_session(&chat_id).await?;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4401,6 +4590,20 @@ pub(crate) mod tests {
         node_name: &'static str,
         seen: Arc<Mutex<Vec<NodeCommand>>>,
     ) -> tokio::task::JoinHandle<()> {
+        fake_node_with(addr, node_name, seen, Arc::new(|| Box::pin(async {})))
+    }
+
+    /// Runs before a fake node answers a `Start`, so a test can change the
+    /// store while the control plane waits for the node.
+    type BeforeStart = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
+    /// `fake_node`, running `before_start` before it answers each `Start`.
+    fn fake_node_with(
+        addr: SocketAddr,
+        node_name: &'static str,
+        seen: Arc<Mutex<Vec<NodeCommand>>>,
+        before_start: BeforeStart,
+    ) -> tokio::task::JoinHandle<()> {
         let client = reqwest::Client::new();
         tokio::spawn(async move {
             let mut result: Option<CommandResult> = None;
@@ -4432,6 +4635,7 @@ pub(crate) mod tests {
                         ref session_id,
                         ..
                     } => {
+                        before_start().await;
                         let id = command.id();
                         result = Some(CommandResult::Session {
                             id,
@@ -7806,11 +8010,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
         store
-            .record_decision("kid", &decided("first"))
+            .record_decision("kid", &decided("first"), "call-decide")
             .await
             .unwrap();
         store
-            .record_decision("root", &decided("second"))
+            .record_decision("root", &decided("second"), "call-decide")
             .await
             .unwrap();
 
@@ -7859,7 +8063,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
         store.create_session(&session("root")).await.unwrap();
         let decision = store
-            .record_decision("root", &decided("first"))
+            .record_decision("root", &decided("first"), "call-decide")
             .await
             .unwrap();
         let patch = |id: i64, state: &'static str| {
@@ -7906,7 +8110,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let decision = store
-            .record_decision("kid", &decided("Retry in the sender"))
+            .record_decision("kid", &decided("Retry in the sender"), "call-decide")
             .await
             .unwrap();
         let change = |id: i64, instruction: &'static str| {
@@ -7927,7 +8131,8 @@ pub(crate) mod tests {
             newest_text(&store, "root").await,
             bosun_common::decision::change_message(
                 &decision.clone().in_state(DecisionState::Changed),
-                "retry in the receiver"
+                "retry in the receiver",
+                &[],
             ),
             "the tree's root receives the instruction with the decision named"
         );
@@ -7939,18 +8144,97 @@ pub(crate) mod tests {
         assert_eq!(error_code(missing).await, "decision_not_found");
     }
 
-    #[tokio::test]
-    async fn a_message_about_a_decision_reaches_the_root_and_leaves_its_state() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root")).await.unwrap();
-        let decision = store
-            .record_decision("root", &decided("first"))
+    /// A state with a scripted provider and node `n1` up, serving, with
+    /// root `root` that recorded a decision alone between `the task` and
+    /// `after the decision`, as the loop writes a `decide` call.
+    async fn state_with_a_decision(
+        dir: &tempfile::TempDir,
+        replies: &[&str],
+    ) -> (
+        Arc<AppState>,
+        SocketAddr,
+        Arc<Mutex<Vec<Value>>>,
+        Arc<Mutex<Vec<NodeCommand>>>,
+        tokio::task::JoinHandle<()>,
+        bosun_common::decision::Decision,
+    ) {
+        let scripts = Arc::new(Mutex::new(
+            replies
+                .iter()
+                .map(|reply| vec![text_chunk(reply)])
+                .collect::<VecDeque<_>>(),
+        ));
+        let (state, _, bodies) = state_with_provider(dir, scripts).await;
+        state
+            .registry
+            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let addr = serve(state.clone()).await;
+        let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let node = fake_node(addr, "n1", seen.clone());
+
+        let store = &state.store;
+        let mut root = session("root");
+        root.model = "main-model".into();
+        root.state = SessionState::WaitingForInput;
+        store.create_session(&root).await.unwrap();
+        let text = |text: &str| Block::Text { text: text.into() };
+        store
+            .append_message("root", Role::User, &text("the task"))
             .await
             .unwrap();
+        store
+            .append_message(
+                "root",
+                Role::Assistant,
+                &Block::ToolCall {
+                    id: "call-decide".into(),
+                    name: "decide".into(),
+                    args: json!({"title": "Retry in the sender", "why": "because"}),
+                    continues_completion: false,
+                },
+            )
+            .await
+            .unwrap();
+        let decision = store
+            .record_decision("root", &decided("Retry in the sender"), "call-decide")
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "root",
+                Role::User,
+                &Block::ToolResult {
+                    id: "call-decide".into(),
+                    name: "decide".into(),
+                    is_error: false,
+                    content: json!({"decision_id": decision.id}),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append_message("root", Role::Assistant, &text("after the decision"))
+            .await
+            .unwrap();
+        (state, addr, bodies, seen, node, decision)
+    }
+
+    fn chat_texts(thread: &[(i64, bosun_common::session::Message)]) -> Vec<String> {
+        thread
+            .iter()
+            .filter_map(|(_, message)| match &message.block {
+                Block::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_message_about_a_decision_opens_a_read_only_chat_cut_at_the_decision() {
+        let dir = tempdir().unwrap();
+        let (state, addr, bodies, seen, node, decision) =
+            state_with_a_decision(&dir, &["the chat's first answer", "a", "b", "c"]).await;
+        let client = reqwest::Client::new();
         let send = |id: i64, content: &'static str| {
             client
                 .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
@@ -7959,20 +8243,124 @@ pub(crate) mod tests {
         };
 
         let sent = send(decision.id, "why not cap it at 10 s?").await.unwrap();
-        assert_eq!(sent.status(), StatusCode::NO_CONTENT);
         assert_eq!(
-            newest_text(&store, "root").await,
-            bosun_common::decision::about_message(&decision, "why not cap it at 10 s?")
+            sent.status(),
+            StatusCode::OK,
+            "{}",
+            sent.text().await.unwrap_or_default()
+        );
+        let opened: bosun_common::decision::Decision = sent.json().await.unwrap();
+        let chat_id = opened
+            .chat_session_id
+            .clone()
+            .expect("the decision names its chat");
+        assert_eq!(opened.state, DecisionState::Open, "the state stays");
+
+        let chat = state.store.get_session(&chat_id).await.unwrap().unwrap();
+        assert_eq!(chat.permission, Permission::ReadOnly);
+        assert_eq!(
+            chat.allowed_tools,
+            "file_read,grep,glob,history_read,webfetch,skill"
         );
         assert_eq!(
-            store
-                .get_decision(decision.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .state,
-            DecisionState::Open
+            (chat.parent_id.as_deref(), chat.owner_id.as_str()),
+            (None, chat_id.as_str())
         );
+        assert_eq!((chat.node.as_str(), chat.dir.as_str()), ("n1", "/tmp/x"));
+        let started = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                NodeCommand::Start {
+                    session_id,
+                    dir,
+                    permission,
+                    ..
+                } if *session_id == chat_id => Some((dir.clone(), *permission)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            started,
+            [(Some(PathBuf::from("/tmp/x")), Permission::ReadOnly)],
+            "the chat reads the maker's working copy and changes nothing"
+        );
+        assert_eq!(
+            state.store.messages("root", true).await.unwrap().len(),
+            4,
+            "the message goes to the chat, not to the root"
+        );
+
+        wait_for("the chat to answer", || {
+            let store = state.store.clone();
+            let chat_id = chat_id.clone();
+            async move {
+                chat_texts(&store.messages(&chat_id, true).await.unwrap())
+                    .contains(&"the chat's first answer".to_string())
+            }
+        })
+        .await;
+        let request = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|body| body.to_string().contains("why not cap it at 10 s?"))
+            .cloned()
+            .expect("the chat asked its model");
+        let text = request["messages"].to_string();
+        assert!(text.contains("the task") && text.contains("call-decide"));
+        assert!(
+            !text.contains("after the decision"),
+            "the chat knows nothing after the decision: {text}"
+        );
+        let tools: Vec<&str> = request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            !tools
+                .iter()
+                .any(|name| ["shell", "edit", "decide", "ask", "spawn"].contains(name)),
+            "{tools:?}"
+        );
+
+        let again = send(decision.id, "and 20 s?").await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+        let again: bosun_common::decision::Decision = again.json().await.unwrap();
+        assert_eq!(again.chat_session_id.as_deref(), Some(chat_id.as_str()));
+        assert!(
+            chat_texts(&state.store.messages(&chat_id, true).await.unwrap())
+                .contains(&"and 20 s?".to_string()),
+            "a later message goes to the same chat"
+        );
+        let starts = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|command| matches!(command, NodeCommand::Start { .. }))
+            .count();
+        assert_eq!(starts, 1, "one chat per decision");
+
+        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/{chat_id}/crew"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = crew["items"].to_string();
+        assert!(items.contains("why not cap it at 10 s?"));
+        assert!(
+            !items.contains("the task"),
+            "the reader's view of the chat starts with the chat"
+        );
+        node.abort();
+
         assert_eq!(
             error_code(send(decision.id, "").await.unwrap()).await,
             "message_empty"
@@ -7981,6 +8369,266 @@ pub(crate) mod tests {
             error_code(send(9_999, "hi").await.unwrap()).await,
             "decision_not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn a_first_message_that_loses_the_race_goes_to_the_chat_that_won() {
+        let dir = tempdir().unwrap();
+        let (state, addr, _, seen, node, decision) = state_with_a_decision(&dir, &["a", "b"]).await;
+        node.abort();
+        // Another first message opens the chat while this one waits for the
+        // node to start its executor.
+        let store = state.store.clone();
+        let id = decision.id;
+        let node = fake_node_with(
+            addr,
+            "n1",
+            seen.clone(),
+            Arc::new(move || {
+                let store = store.clone();
+                Box::pin(async move {
+                    let mut won = session("chat-won");
+                    won.permission = Permission::ReadOnly;
+                    store
+                        .open_decision_chat(id, &won, &[], "the other message")
+                        .await
+                        .unwrap();
+                })
+            }),
+        );
+
+        let sent = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
+            .json(&json!({ "content": "why?" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+        let sent: bosun_common::decision::Decision = sent.json().await.unwrap();
+        assert_eq!(sent.chat_session_id.as_deref(), Some("chat-won"));
+        assert_eq!(
+            chat_texts(&state.store.messages("chat-won", true).await.unwrap())
+                .last()
+                .map(String::as_str),
+            Some("why?"),
+            "the message goes to the chat that won"
+        );
+        let lost = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| match command {
+                NodeCommand::Start { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(state.store.get_session(&lost).await.unwrap().is_none());
+        wait_for("the losing executor to stop", || {
+            let seen = seen.clone();
+            let lost = lost.clone();
+            async move {
+                seen.lock().unwrap().iter().any(|command| {
+                    matches!(command, NodeCommand::Stop { session_id, .. } if *session_id == lost)
+                })
+            }
+        })
+        .await;
+        node.abort();
+    }
+
+    #[tokio::test]
+    async fn a_chat_needs_its_makers_model_and_node() {
+        let dir = tempdir().unwrap();
+        let (state, addr, _, _, node, _) = state_with_a_decision(&dir, &[]).await;
+        let decision_of = |id: &'static str, model: &'static str, node: &'static str| {
+            let store = state.store.clone();
+            async move {
+                let mut maker = session(id);
+                maker.model = model.into();
+                maker.node = node.into();
+                store.create_session(&maker).await.unwrap();
+                store
+                    .record_decision(id, &decided("t"), "call")
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let off_node = decision_of("off-node", "main-model", "n9").await;
+        let no_model = decision_of("no-model", "missing", "n1").await;
+        let send = |id: i64| {
+            reqwest::Client::new()
+                .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
+                .json(&json!({ "content": "why?" }))
+                .send()
+        };
+        let refused = send(off_node).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(refused).await, "node_not_up");
+        let refused = send(no_model).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(refused).await, "chat_model_not_configured");
+        node.abort();
+    }
+
+    #[tokio::test]
+    async fn a_decision_chat_is_no_tree_and_no_session_of_work() {
+        let dir = tempdir().unwrap();
+        let (state, addr, _, _, node, decision) =
+            state_with_a_decision(&dir, &["answer", "a", "b"]).await;
+        let client = reqwest::Client::new();
+        let opened: bosun_common::decision::Decision = client
+            .post(format!(
+                "http://{addr}/api/v1/decisions/{}/messages",
+                decision.id
+            ))
+            .json(&json!({ "content": "why?" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let chat_id = opened.chat_session_id.unwrap();
+        let get = |path: &'static str| {
+            let client = client.clone();
+            async move {
+                client
+                    .get(format!("http://{addr}/api/v1{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+        let ids = |list: &Value, field: &str| -> Vec<String> {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .map(|each| each.pointer(field).unwrap().as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&get("/trees").await, "/root/id"), ["root"]);
+        assert_eq!(ids(&get("/sessions").await, "/id"), ["root"]);
+        let nodes = get("/nodes").await;
+        assert_eq!(nodes[0]["sessions"], 1, "the chat is not counted");
+        let crew = get("/sessions/root/crew").await;
+        assert_eq!(ids(&crew["members"], "/id"), ["root"]);
+        assert!(
+            state.store.get_session(&chat_id).await.unwrap().is_some(),
+            "the chat is a session of its own"
+        );
+
+        let stopped = client
+            .delete(format!("http://{addr}/api/v1/sessions/root"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+        assert!(
+            state.store.get_session(&chat_id).await.unwrap().is_none(),
+            "the chat goes with its tree"
+        );
+        node.abort();
+    }
+
+    #[tokio::test]
+    async fn revise_sends_the_root_the_decision_change_with_the_chat_and_ends_the_chat() {
+        let dir = tempdir().unwrap();
+        let (state, addr, _, seen, node, decision) = state_with_a_decision(
+            &dir,
+            &[
+                "it cannot tell a lost beat",
+                "a",
+                "the root's reply",
+                "b",
+                "c",
+            ],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let opened: bosun_common::decision::Decision = client
+            .post(format!(
+                "http://{addr}/api/v1/decisions/{}/messages",
+                decision.id
+            ))
+            .json(&json!({ "content": "why not the receiver?" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let chat_id = opened.chat_session_id.unwrap();
+        wait_for("the chat to answer and wait", || {
+            let store = state.store.clone();
+            let chat_id = chat_id.clone();
+            async move {
+                store.get_session(&chat_id).await.unwrap().unwrap().state
+                    == SessionState::WaitingForInput
+            }
+        })
+        .await;
+
+        let changed = client
+            .post(format!(
+                "http://{addr}/api/v1/decisions/{}/change",
+                decision.id
+            ))
+            .json(&json!({ "instruction": "retry in the receiver" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        let root_thread = chat_texts(&state.store.messages("root", true).await.unwrap());
+        let sent = root_thread
+            .iter()
+            .find(|text| text.contains("retry in the receiver"))
+            .expect("the root receives the change");
+        assert!(
+            sent.contains("Reader: why not the receiver?")
+                && sent.contains("Agent: it cannot tell a lost beat"),
+            "{sent}"
+        );
+        assert_eq!(
+            state
+                .store
+                .get_session(&chat_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            SessionState::Stopped,
+            "the chat ends"
+        );
+        wait_for("the chat's executor to stop", || {
+            let seen = seen.clone();
+            let chat_id = chat_id.clone();
+            async move {
+                seen.lock().unwrap().iter().any(|command| {
+                    matches!(command, NodeCommand::Stop { session_id, .. } if *session_id == chat_id)
+                })
+            }
+        })
+        .await;
+        node.abort();
+        assert!(
+            !chat_texts(&state.store.messages(&chat_id, true).await.unwrap()).is_empty(),
+            "and stays readable"
+        );
+        let refused = client
+            .post(format!(
+                "http://{addr}/api/v1/decisions/{}/messages",
+                decision.id
+            ))
+            .json(&json!({ "content": "one more" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(refused).await, "decision_changed");
     }
 
     #[tokio::test]
@@ -7994,9 +8642,18 @@ pub(crate) mod tests {
             .create_session(&child_session("kid", "root"))
             .await
             .unwrap();
-        store.record_decision("kid", &decided("a")).await.unwrap();
-        let kept = store.record_decision("root", &decided("b")).await.unwrap();
-        store.record_decision("root", &decided("c")).await.unwrap();
+        store
+            .record_decision("kid", &decided("a"), "call-decide")
+            .await
+            .unwrap();
+        let kept = store
+            .record_decision("root", &decided("b"), "call-decide")
+            .await
+            .unwrap();
+        store
+            .record_decision("root", &decided("c"), "call-decide")
+            .await
+            .unwrap();
         store
             .set_decision_state(kept.id, DecisionState::Kept)
             .await
@@ -8019,7 +8676,7 @@ pub(crate) mod tests {
         let client = reqwest::Client::new();
         store.create_session(&session("root")).await.unwrap();
         store
-            .record_decision("root", &decided("before"))
+            .record_decision("root", &decided("before"), "call-decide")
             .await
             .unwrap();
         let since = || async {
@@ -8053,7 +8710,7 @@ pub(crate) mod tests {
         .await;
         assert_eq!(since().await, 0);
         store
-            .record_decision("root", &decided("after"))
+            .record_decision("root", &decided("after"), "call-decide")
             .await
             .unwrap();
         store
@@ -8063,6 +8720,7 @@ pub(crate) mod tests {
                     made: bosun_common::decision::DecisionMade::WithReader,
                     ..decided("with the reader")
                 },
+                "call-decide",
             )
             .await
             .unwrap();
@@ -13287,6 +13945,8 @@ pub(crate) mod tests {
                 from: DecisionState::Changed,
                 to: DecisionState::Kept,
             },
+            ApiError::DecisionChanged { id: 1 },
+            ApiError::ChatModelNotConfigured { id: 1, model: id() },
             ApiError::AnswersIncomplete { question: 1 },
             ApiError::AnswersInvalid(InvalidAnswers::UnknownQuestion { question: 2 }),
             ApiError::PersonaNotFound { persona: id() },
@@ -13359,6 +14019,8 @@ pub(crate) mod tests {
             | ApiError::MessageEmpty
             | ApiError::DecisionNotFound { .. }
             | ApiError::DecisionStateInvalid { .. }
+            | ApiError::DecisionChanged { .. }
+            | ApiError::ChatModelNotConfigured { .. }
             | ApiError::AnswersIncomplete { .. }
             | ApiError::AnswersInvalid(_)
             | ApiError::PersonaNotFound { .. }

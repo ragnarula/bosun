@@ -1101,6 +1101,14 @@
         "can_keep": {
           "type": "boolean"
         },
+        "chat_session_id": {
+          "default": null,
+          "description": "The session that holds the reader's chat about the decision, once\nthe reader has written in it. Its crew stream carries the chat.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "created_at_ms": {
           "description": "When the decision was recorded, in unix milliseconds.",
           "format": "uint64",

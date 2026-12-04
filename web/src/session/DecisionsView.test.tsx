@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -8,9 +9,10 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CrewView, Item } from "../api/types";
 import { PlatformContext } from "../platform/context";
+import { FakeEventSource } from "../testing/fakeEventSource";
 import { json, stubFetch, type Call } from "../testing/fakeFetch";
 import {
   decision,
@@ -69,11 +71,36 @@ function answer(call: Call): Response | undefined {
   if (call.method === "POST" && call.path === "/decisions/2/change") {
     return json({ ...decisions[2], state: "changed" });
   }
-  if (call.method === "POST" && call.path.endsWith("/messages")) {
-    return new Response(null, { status: 204 });
+  if (call.method === "POST" && call.path === "/decisions/2/messages") {
+    return json({ ...decisions[2], chat_session_id: "chat-2" });
   }
   return undefined;
 }
+
+/** The crew of a decision's chat: the reader's message and the answer. */
+function chatCrew(): CrewView {
+  const said = (id: string, type: string, text: string) =>
+    ({ id, author: "chat-2", threads: ["chat-2"], type, text }) as Item;
+  return {
+    root_id: "chat-2",
+    cost: 0,
+    members: [member("chat-2", { name: "Lead", status: idle })],
+    items: [
+      said("1", "received", "Why not 10 s?"),
+      said("2", "text", "A 10 s cap hides a dead node."),
+    ],
+    tasks: [],
+    files: [],
+    decisions: noDecisions,
+  };
+}
+
+const idle = { caption: "", state: "idle", word: "ready" } as const;
+
+beforeEach(() => {
+  FakeEventSource.created = [];
+  vi.stubGlobal("EventSource", FakeEventSource);
+});
 
 function renderView(crew: CrewView) {
   render(
@@ -236,6 +263,101 @@ describe("DecisionsView", () => {
       }),
     );
     await waitFor(() => expect((chat as HTMLInputElement).value).toBe(""));
+    await waitFor(() =>
+      expect(
+        FakeEventSource.last().url,
+        "the first message's answer names the chat, which the card follows",
+      ).toBe("http://cp.test/api/v1/sessions/chat-2/crew/stream"),
+    );
+  });
+
+  it("folds the chat, shows it when opened, and revises with it", async () => {
+    const calls = stubFetch(answer);
+    const chatting = decision(2, {
+      ...decisions[2],
+      chat_session_id: "chat-2",
+    });
+    renderView(
+      crewOf({
+        decisions: {
+          decisions: [chatting],
+          need_you: 1,
+          settled: 0,
+          made_alone: 1,
+        },
+      }),
+    );
+    const card = screen.getByRole("article", {
+      name: "Exponential backoff with jitter",
+    });
+    expect(
+      FakeEventSource.created,
+      "a folded chat holds no stream",
+    ).toHaveLength(0);
+    fireEvent.click(within(card).getByRole("button", { name: /Chat/ }));
+    const source = FakeEventSource.last();
+    expect(source.url).toBe(
+      "http://cp.test/api/v1/sessions/chat-2/crew/stream",
+    );
+    act(() => source.emit("snapshot", JSON.stringify(chatCrew())));
+
+    const chat = within(card).getByRole("region", { name: "Chat" });
+    expect(within(chat).getByText("Why not 10 s?")).toBeTruthy();
+    expect(
+      within(chat).getByText("A 10 s cap hides a dead node."),
+    ).toBeTruthy();
+    expect(
+      within(card).getByRole("textbox", { name: "Chat about this decision" }),
+    ).toBeTruthy();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Revise…" }));
+    fireEvent.change(
+      within(card).getByRole("textbox", { name: "What should change?" }),
+      { target: { value: "Cap it at 30 s" } },
+    );
+    fireEvent.click(within(card).getByRole("button", { name: "Revise" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "POST",
+        path: "/decisions/2/change",
+        body: { instruction: "Cap it at 30 s" },
+      }),
+    );
+  });
+
+  it("folds an ended chat and opens its stream only when the reader opens it", () => {
+    stubFetch(answer);
+    const revised = decision(2, {
+      ...decisions[2],
+      chat_session_id: "chat-2",
+      state: "changed",
+      needs_reader: false,
+      can_keep: false,
+      can_change: false,
+    });
+    renderView(
+      crewOf({
+        decisions: {
+          decisions: [revised],
+          need_you: 0,
+          settled: 1,
+          made_alone: 1,
+        },
+      }),
+    );
+    const card = screen.getByRole("article", {
+      name: "Exponential backoff with jitter",
+    });
+    expect(within(card).queryByRole("textbox")).toBe(null);
+    expect(within(card).queryByRole("button", { name: "Revise…" })).toBe(null);
+    expect(FakeEventSource.created).toHaveLength(0);
+
+    fireEvent.click(within(card).getByRole("button", { name: /Chat/ }));
+    const source = FakeEventSource.last();
+    act(() => source.emit("snapshot", JSON.stringify(chatCrew())));
+    expect(
+      within(card).getByText("A 10 s cap hides a dead node."),
+    ).toBeTruthy();
   });
 });
 

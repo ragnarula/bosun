@@ -2,16 +2,20 @@ import { useId, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import type { Decision } from "../api/types";
 import { ago } from "../data/duration";
+import { useCrew } from "../data/useCrew";
 import { Markdown } from "../markdown/Markdown";
 import { useApi } from "../platform/context";
 import { paths } from "../routes";
 import { useAction } from "../setup/useAction";
 import styles from "./DecisionCard.module.css";
 import { decisionActions } from "./decisions";
+import { Fold } from "./Fold";
+import { Thread } from "./Thread";
 
 /** One decision with what the server allows the reader to do with it: keep
- * it, change it, or, outside the thread, write to the lead about it. The
- * crew stream brings the decision's new state. */
+ * it, change it, or, outside the thread, chat about it with the agent that
+ * made it. A change after a chat is a revision, and the lead receives the
+ * chat with it. The crew stream brings the decision's new state. */
 export function DecisionCard({
   decision,
   now,
@@ -29,10 +33,16 @@ export function DecisionCard({
   const actions = decisionActions(api);
   const { busy, error, run } = useAction();
   const [changing, setChanging] = useState(false);
+  // The first message's answer names the chat before the crew stream does.
+  const [openedChat, setOpenedChat] = useState<string>();
+  // Each unfolded chat holds a stream, so a chat unfolds only when the
+  // reader opens it or writes in it.
+  const [chatShown, setChatShown] = useState(false);
   const optionsId = useId();
   const open = decision.needs_reader;
   const alone = decision.made === "alone";
   const { can_keep: canKeep, can_change: canChange } = decision;
+  const chatId = decision.chat_session_id ?? openedChat;
 
   return (
     <article
@@ -99,7 +109,7 @@ export function DecisionCard({
               disabled={busy !== undefined}
               onClick={() => setChanging(true)}
             >
-              Change…
+              {chatId ? "Revise…" : "Change…"}
             </button>
           )}
         </div>
@@ -108,7 +118,7 @@ export function DecisionCard({
         <TextForm
           label="What should change?"
           placeholder="Tell the lead what to do instead…"
-          submit="Send change"
+          submit={chatId ? "Revise" : "Send change"}
           busy={busy !== undefined}
           onCancel={() => setChanging(false)}
           onSend={async (instruction) => {
@@ -120,14 +130,27 @@ export function DecisionCard({
           }}
         />
       )}
-      {!compact && (
+      {!compact && chatId && (
+        <Fold
+          summary={<span className={styles.label}>Chat</span>}
+          open={chatShown}
+          onToggle={setChatShown}
+        >
+          <ChatThread sessionId={chatId} />
+        </Fold>
+      )}
+      {!compact && canChange && (
         <TextForm
           label="Chat about this decision"
           placeholder={open ? "Ask about this decision…" : "Ask or comment…"}
           submit="Send"
           busy={busy !== undefined}
           onSend={(content) =>
-            run("Message", () => actions.chat(decision.id, content))
+            run("Message", async () => {
+              const sent = await actions.chat(decision.id, content);
+              if (sent.chat_session_id) setOpenedChat(sent.chat_session_id);
+              setChatShown(true);
+            })
           }
         />
       )}
@@ -137,6 +160,23 @@ export function DecisionCard({
         </p>
       )}
     </article>
+  );
+}
+
+/** The chat about a decision, inline in its card, kept current by the chat
+ * session's crew stream. */
+function ChatThread({ sessionId }: { sessionId: string }) {
+  const { crew, live } = useCrew(sessionId);
+  const agent = crew?.members.find((member) => member.id === crew.root_id);
+  return (
+    <section aria-label="Chat" className={styles.chat}>
+      {crew && <Thread crew={crew} live={live} memberId={crew.root_id} />}
+      {agent?.status.state === "working" && !live[agent.id] && (
+        <p className={styles.working}>
+          {agent.name} is {agent.status.word}…
+        </p>
+      )}
+    </section>
   );
 }
 

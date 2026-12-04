@@ -3962,6 +3962,7 @@ mod tests {
             made: crate::decision::DecisionMade::Alone,
             state,
             created_at_ms: 5,
+            chat_session_id: None,
             moves: crate::decision::DecisionMoves::of(crate::decision::DecisionMade::Alone, state),
         }
     }

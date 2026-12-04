@@ -43,7 +43,7 @@ export function decisionActions(api: ApiClient) {
         instruction,
       } satisfies ChangeDecisionRequest),
     chat: (id: number, content: string) =>
-      api.post(`${path(id)}/messages`, {
+      api.post<Decision>(`${path(id)}/messages`, {
         content,
       } satisfies DecisionMessageRequest),
   };

@@ -719,6 +719,7 @@ async fn seed_decisions_session(store: &Store) {
                 "config, so ops can tune it",
                 DecisionMade::WithReader,
             ),
+            "call-decide",
         )
         .await
         .unwrap();
@@ -730,6 +731,7 @@ async fn seed_decisions_session(store: &Store) {
                 "The receiver cannot tell a lost beat from a slow one.",
                 DecisionMade::Alone,
             ),
+            "call-decide",
         )
         .await
         .unwrap();
@@ -749,6 +751,7 @@ async fn seed_decisions_session(store: &Store) {
                     DecisionMade::Alone,
                 )
             },
+            "call-decide",
         )
         .await
         .unwrap();

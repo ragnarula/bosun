@@ -29,6 +29,7 @@ use bosun_common::mcp::McpTool;
 use bosun_common::mcp::expose_mcp_tools;
 use bosun_common::mcp::parse_mcp_servers;
 use bosun_common::secrets::StreamRedactor;
+use bosun_common::session::ACTION_NUDGE;
 use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
@@ -1486,13 +1487,6 @@ const ANNOUNCEMENT_OPENERS: [&str; 3] = ["now", "next", "then"];
 /// operator rather than spending on it without bound.
 const NUDGE_LIMIT: u32 = 3;
 
-/// The message the loop appends when a turn ends with prose and makes no tool
-/// call. It is authored in the user role, so the model reads it as the next
-/// message; the bracketed `[harness nudge]` attribution shows the transcript's
-/// reader that the harness, not the operator, asked.
-const ACTION_NUDGE: &str = "[harness nudge] your last message made no tool call and the work is not \
-     finished. Make the call now, or say plainly that you are finished.";
-
 /// Whether a turn's final message ends by announcing an action it never made.
 ///
 /// The harness prompt requires an intention and the act it announces in one
@@ -2693,7 +2687,10 @@ async fn run_turn_inner(
                 .await?;
                 let (content, is_error) = match parse_decide_args(&args) {
                     Ok(decision) => {
-                        let recorded = deps.store.record_decision(session_id, &decision).await?;
+                        let recorded = deps
+                            .store
+                            .record_decision(session_id, &decision, &id)
+                            .await?;
                         (json!({ "decision_id": recorded.id }), false)
                     }
                     Err(error) => (json!({ "error": error.to_string() }), true),

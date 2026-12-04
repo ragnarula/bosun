@@ -23,6 +23,8 @@ use bosun_common::decision::MAX_TITLE_CHARS;
 use bosun_common::decision::MAX_TREE_DECISIONS;
 use bosun_common::decision::NewDecision;
 use bosun_common::decision::change_message;
+use bosun_common::decision::chat_instructions;
+use bosun_common::decision::chat_window;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
 use bosun_common::mcp::McpServerSecret;
@@ -222,6 +224,29 @@ pub enum RouteAnswer {
     LeafGone { leaf_id: String },
 }
 
+/// What a chat about a decision starts from, read in one call: the decision,
+/// the session that made it, and that session's window cut at the decision.
+#[derive(Debug, Clone)]
+pub struct DecisionChatSource {
+    pub decision: Decision,
+    pub maker: Session,
+    pub window: Vec<(i64, Message)>,
+}
+
+/// What a request to open the chat about a decision did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecisionChatOpen {
+    NotFound,
+    /// The reader changed the decision, which ends its chat.
+    Changed,
+    /// The decision already has a chat, in this session.
+    Exists {
+        chat_id: String,
+    },
+    /// The chat now exists, and the decision names it.
+    Opened(Decision),
+}
+
 /// What a request to move a decision to another state did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionStateChange {
@@ -397,7 +422,9 @@ CREATE TABLE IF NOT EXISTS decisions (
   files TEXT NOT NULL,
   made TEXT NOT NULL,
   state TEXT NOT NULL,
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  at_message_id INTEGER,
+  chat_session_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_root ON decisions(root_id, id);
 ";
@@ -499,6 +526,16 @@ impl Store {
             )
             .context("failed to add the cached_input_tokens column")?;
         }
+        if !column_exists(&conn, "decisions", "at_message_id")? {
+            // A decision recorded before the column has no row to cut its
+            // chat at, which NULL states: its chat copies the whole window.
+            conn.execute("ALTER TABLE decisions ADD COLUMN at_message_id INTEGER", [])
+                .context("failed to add the at_message_id column")?;
+        }
+        if !column_exists(&conn, "decisions", "chat_session_id")? {
+            conn.execute("ALTER TABLE decisions ADD COLUMN chat_session_id TEXT", [])
+                .context("failed to add the chat_session_id column")?;
+        }
         // A database from an older release can hold tables that nothing
         // reads.
         conn.execute_batch(
@@ -567,52 +604,11 @@ impl Store {
     pub async fn fork_source(&self, session_id: &str) -> Result<Option<ForkSource>, StoreError> {
         let session_id = session_id.to_string();
         self.with_conn(move |conn| {
-            let session = {
-                let mut stmt = conn
-                    .prepare(
-                        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
-                    )
-                    .context("failed to prepare session query")?;
-                let mut rows = stmt
-                    .query([&session_id])
-                    .context("failed to query session")?;
-                match rows.next().context("failed to read session row")? {
-                    Some(row) => session_from_row(row)?,
-                    None => return Ok(None),
-                }
+            let Some(session) = read_session(conn, &session_id)? else {
+                return Ok(None);
             };
-            let window: Vec<(i64, Message)> = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, role, block FROM messages WHERE session_id = ?1 AND archived = 0 ORDER BY id",
-                    )
-                    .context("failed to prepare the window query")?;
-                let rows = stmt
-                    .query_map([&session_id], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })
-                    .context("failed to query the window")?;
-                let mut window = Vec::new();
-                for row in rows {
-                    let (id, role, block) = row.context("failed to read the window")?;
-                    window.push((
-                        id,
-                        Message {
-                            role: serde_json::from_str(&role).context("failed to parse role")?,
-                            block: serde_json::from_str(&block).context("failed to parse block")?,
-                        },
-                    ));
-                }
-                window
-            };
-            Ok(Some(ForkSource {
-                session,
-                window,
-            }))
+            let window = read_window(conn, &session_id)?;
+            Ok(Some(ForkSource { session, window }))
         })
         .await
     }
@@ -672,28 +668,10 @@ impl Store {
             }
             insert_session(&tx, &fork)?;
             let copied: Vec<Message> = window.iter().map(|(_, message)| message.clone()).collect();
-            // The calls the copied thread names, so the fork's own tool-call
-            // records match the thread it copied.
-            let calls: Vec<String> = copied
-                .iter()
-                .filter_map(|message| match &message.block {
-                    Block::ToolCall { id, .. } => Some(id.clone()),
-                    _ => None,
-                })
-                .collect();
             for message in &copied {
                 insert_message(&tx, &fork.id, message)?;
             }
-            for call_id in calls {
-                tx.execute(
-                    "INSERT INTO tool_calls (session_id, call_id, name, args, result, is_error)
-                     SELECT ?1, call_id, name, args, result, is_error FROM tool_calls
-                     WHERE session_id = ?2 AND call_id = ?3
-                     ON CONFLICT(session_id, call_id) DO NOTHING",
-                    params![fork.id, original_id, call_id],
-                )
-                .context("failed to copy a tool call row")?;
-            }
+            copy_tool_calls(&tx, &fork.id, &original_id, &copied)?;
             tx.commit().context("failed to commit the fork")?;
             Ok(copied.len())
         })
@@ -702,36 +680,20 @@ impl Store {
 
     pub async fn get_session(&self, id: &str) -> Result<Option<Session>, StoreError> {
         let id = id.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"
-                ))
-                .context("failed to prepare session query")?;
-            let mut rows = stmt.query([id]).context("failed to query session")?;
-            match rows.next().context("failed to read session row")? {
-                Some(row) => Ok(Some(session_from_row(row)?)),
-                None => Ok(None),
-            }
-        })
-        .await
+        self.with_conn(move |conn| read_session(conn, &id)).await
     }
 
+    /// Every session, the chats about decisions included.
     pub async fn list_sessions(&self) -> Result<Vec<Session>, StoreError> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions ORDER BY id"
-                ))
-                .context("failed to prepare session list query")?;
-            let mut rows = stmt.query([]).context("failed to query sessions")?;
-            let mut sessions = Vec::new();
-            while let Some(row) = rows.next().context("failed to read session row")? {
-                sessions.push(session_from_row(row)?);
-            }
-            Ok(sessions)
-        })
-        .await
+        self.with_conn(move |conn| read_sessions(conn, "1 = 1", []))
+            .await
+    }
+
+    /// Every session the reader works with: every session but the chats
+    /// about decisions, which belong to their decisions.
+    pub async fn list_work_sessions(&self) -> Result<Vec<Session>, StoreError> {
+        self.with_conn(move |conn| read_sessions(conn, NOT_A_DECISION_CHAT, []))
+            .await
     }
 
     /// The sessions of the tree `root_id`, the root included, ordered by id.
@@ -782,23 +744,8 @@ impl Store {
     /// Callers must not append the event separately.
     pub async fn set_state(&self, id: &str, state: SessionState) -> Result<(), StoreError> {
         self.with_session(id, move |conn, session_id| {
-            let state_json = serde_json::to_string(&state)?;
             let tx = transaction(conn)?;
-            tx.execute(
-                "UPDATE sessions SET state = ?1 WHERE id = ?2",
-                params![state_json, session_id],
-            )
-            .context("failed to update session state")?;
-            append_event(
-                &tx,
-                session_id,
-                "state",
-                &Event::State {
-                    at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
-                    state,
-                    interrupt_cause: None,
-                },
-            )?;
+            set_state_tx(&tx, session_id, state)?;
             tx.commit().context("failed to commit state change")?;
             Ok(())
         })
@@ -1700,18 +1647,30 @@ impl Store {
         .await
     }
 
-    /// Records a decision session `session_id` made, in its tree, with the
-    /// event that carries it, in one transaction. A decision made alone starts
-    /// open.
+    /// Records a decision session `session_id` made with the `decide` call
+    /// `call_id`, in its tree, with the event that carries it, in one
+    /// transaction. A decision made alone starts open. The call's row in the
+    /// thread is where a chat about the decision cuts the thread.
     pub async fn record_decision(
         &self,
         session_id: &str,
         decision: &NewDecision,
+        call_id: &str,
     ) -> Result<Decision, StoreError> {
         let decision = decision.clone();
+        let call_id = call_id.to_string();
         self.with_session(session_id, move |conn, session_id| {
             let tx = transaction(conn)?;
-            let recorded = insert_decision(&tx, session_id, &decision)?;
+            let call_row: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(id) FROM messages WHERE session_id = ?1
+                     AND json_extract(block, '$.kind') = 'tool_call'
+                     AND json_extract(block, '$.id') = ?2",
+                    params![session_id, call_id],
+                    |row| row.get(0),
+                )
+                .context("failed to read the decide call's row")?;
+            let recorded = insert_decision(&tx, session_id, &decision, call_row)?;
             tx.commit().context("failed to commit the decision")?;
             Ok(recorded)
         })
@@ -1779,7 +1738,10 @@ impl Store {
     /// Changes decision `id` for the reader, in one transaction: the
     /// decision becomes changed, the event that carries it is appended, and
     /// the tree's root receives `instruction` with the decision named, as a
-    /// message from the reader. Waking the root is the caller's to do.
+    /// message from the reader. When the decision has a chat, the message
+    /// carries the chat's text and the chat session stops; its rows stay for
+    /// the reader. Waking the root, and stopping the chat's loop and
+    /// executor, are the caller's to do.
     pub async fn change_decision(
         &self,
         id: i64,
@@ -1803,19 +1765,127 @@ impl Store {
             .context("failed to store the decision's state")?;
             let changed = decision.in_state(DecisionState::Changed);
             append_decision_event(&tx, &changed)?;
+            let chat = match &changed.chat_session_id {
+                Some(chat_id) => {
+                    set_state_tx(&tx, chat_id, SessionState::Stopped)?;
+                    chat_messages(&tx, chat_id)?
+                }
+                None => Vec::new(),
+            };
             insert_message(
                 &tx,
                 &changed.root_id,
                 &Message {
                     role: Role::User,
                     block: Block::Text {
-                        text: change_message(&changed, &instruction),
+                        text: change_message(&changed, &instruction, &chat),
                     },
                 },
             )?;
             tx.commit()
                 .context("failed to commit the changed decision")?;
             Ok(DecisionStateChange::Changed(changed))
+        })
+        .await
+    }
+
+    /// What a chat about decision `id` starts from. None when the decision
+    /// or the session that made it is gone.
+    pub async fn decision_chat_source(
+        &self,
+        id: i64,
+    ) -> Result<Option<DecisionChatSource>, StoreError> {
+        self.with_conn(move |conn| {
+            let Some(decision) = read_decision(conn, id)? else {
+                return Ok(None);
+            };
+            let at: Option<i64> = conn
+                .query_row(
+                    "SELECT at_message_id FROM decisions WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .context("failed to read the decision's row")?;
+            let Some(maker) = read_session(conn, &decision.session_id)? else {
+                return Ok(None);
+            };
+            let window = read_window(conn, &maker.id)?;
+            Ok(Some(DecisionChatSource {
+                decision,
+                maker,
+                window: chat_window(window, at),
+            }))
+        })
+        .await
+    }
+
+    /// Opens the chat about decision `id` in session `chat`, in one
+    /// transaction: the chat's row, `window` copied from the maker as rows
+    /// with no events, so the reader's view of the chat starts with the
+    /// chat, the tool-call rows those messages name, the chat's instructions
+    /// as a row the reader does not see, and the reader's `content` as the
+    /// chat's first message. The decision then names the chat, and its event
+    /// carries that. A decision that has a chat already, or that the reader
+    /// changed, gets no second one. Starting the chat's loop is the caller's
+    /// to do.
+    pub async fn open_decision_chat(
+        &self,
+        id: i64,
+        chat: &Session,
+        window: &[(i64, Message)],
+        content: &str,
+    ) -> Result<DecisionChatOpen, StoreError> {
+        let chat = chat.clone();
+        let window = window.to_vec();
+        let content = content.to_string();
+        self.with_conn(move |conn| {
+            let tx = transaction(conn)?;
+            let Some(decision) = read_decision(&tx, id)? else {
+                return Ok(DecisionChatOpen::NotFound);
+            };
+            if decision.state == DecisionState::Changed {
+                return Ok(DecisionChatOpen::Changed);
+            }
+            if let Some(chat_id) = decision.chat_session_id {
+                return Ok(DecisionChatOpen::Exists { chat_id });
+            }
+            insert_session(&tx, &chat)?;
+            let copied: Vec<Message> = window.into_iter().map(|(_, message)| message).collect();
+            for message in &copied {
+                insert_message_row(&tx, &chat.id, message)?;
+            }
+            copy_tool_calls(&tx, &chat.id, &decision.session_id, &copied)?;
+            insert_message_row(
+                &tx,
+                &chat.id,
+                &Message {
+                    role: Role::User,
+                    block: Block::Text {
+                        text: chat_instructions(&decision),
+                    },
+                },
+            )?;
+            insert_message(
+                &tx,
+                &chat.id,
+                &Message {
+                    role: Role::User,
+                    block: Block::Text { text: content },
+                },
+            )?;
+            tx.execute(
+                "UPDATE decisions SET chat_session_id = ?1 WHERE id = ?2",
+                params![chat.id, id],
+            )
+            .context("failed to name the decision's chat")?;
+            let opened = Decision {
+                chat_session_id: Some(chat.id.clone()),
+                ..decision
+            };
+            append_decision_event(&tx, &opened)?;
+            tx.commit()
+                .context("failed to commit the decision's chat")?;
+            Ok(DecisionChatOpen::Opened(opened))
         })
         .await
     }
@@ -2173,10 +2243,24 @@ impl Store {
 
     /// Deletes the session and its messages, events, tool calls and model
     /// calls in one transaction, and the tree's files when it is a root.
-    pub async fn remove_session(&self, id: &str) -> Result<(), StoreError> {
+    /// Returns the chats about the decisions it deleted, whose sessions are
+    /// the caller's to remove.
+    pub async fn remove_session(&self, id: &str) -> Result<Vec<String>, StoreError> {
         let id = id.to_string();
         self.with_conn(move |conn| {
             let tx = transaction(conn)?;
+            let chats: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT chat_session_id FROM decisions
+                         WHERE (session_id = ?1 OR root_id = ?1) AND chat_session_id IS NOT NULL",
+                    )
+                    .context("failed to prepare the chats query")?;
+                stmt.query_map([&id], |row| row.get(0))
+                    .context("failed to query the chats")?
+                    .collect::<Result<_, _>>()
+                    .context("failed to read the chats")?
+            };
             tx.execute("DELETE FROM events WHERE session_id = ?1", [&id])
                 .context("failed to delete session events")?;
             tx.execute("DELETE FROM messages WHERE session_id = ?1", [&id])
@@ -2197,10 +2281,15 @@ impl Store {
                 [&id],
             )
             .context("failed to delete the session's decisions")?;
+            tx.execute(
+                "UPDATE decisions SET chat_session_id = NULL WHERE chat_session_id = ?1",
+                [&id],
+            )
+            .context("failed to forget the removed chat")?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [&id])
                 .context("failed to delete session")?;
             tx.commit().context("failed to commit session removal")?;
-            Ok(())
+            Ok(chats)
         })
         .await
     }
@@ -3035,16 +3124,19 @@ fn append_event(
 }
 
 /// A decision's columns, in the order `decision_from_row` reads them.
-const DECISION_COLUMNS: &str =
-    "id, root_id, session_id, title, why, options_considered, files, made, state, created_at_ms";
+const DECISION_COLUMNS: &str = "id, root_id, session_id, title, why, options_considered, files, made, state, created_at_ms, chat_session_id";
 
 /// Inserts a decision of `session_id` in its session's tree, and appends the
 /// event that carries it. A decision made with the reader is settled when it
 /// is made, so it starts kept.
+///
+/// `at_message_id` is the row of the session's thread the decision was made
+/// at, where a chat about it cuts the thread.
 fn insert_decision(
     tx: &rusqlite::Transaction,
     session_id: &str,
     decision: &NewDecision,
+    at_message_id: Option<i64>,
 ) -> Result<Decision, anyhow::Error> {
     let root_id: String = tx
         .query_row(
@@ -3059,8 +3151,8 @@ fn insert_decision(
     };
     let created_at_ms = bosun_common::time::unix_ms(SystemTime::now());
     tx.execute(
-        "INSERT INTO decisions (root_id, session_id, title, why, options_considered, files, made, state, created_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO decisions (root_id, session_id, title, why, options_considered, files, made, state, created_at_ms, at_message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             root_id,
             session_id,
@@ -3071,6 +3163,7 @@ fn insert_decision(
             decision.made.as_str(),
             state.as_str(),
             created_at_ms as i64,
+            at_message_id,
         ],
     )
     .context("failed to insert the decision")?;
@@ -3085,6 +3178,7 @@ fn insert_decision(
         made: decision.made,
         state,
         created_at_ms,
+        chat_session_id: None,
         moves: DecisionMoves::of(decision.made, state),
     };
     append_decision_event(tx, &recorded)?;
@@ -3175,6 +3269,7 @@ fn decision_from_row(row: &rusqlite::Row) -> Result<Decision, anyhow::Error> {
         made,
         state,
         created_at_ms: row.get::<_, i64>(9)? as u64,
+        chat_session_id: row.get(10)?,
         moves: DecisionMoves::of(made, state),
     })
 }
@@ -3182,6 +3277,160 @@ fn decision_from_row(row: &rusqlite::Row) -> Result<Decision, anyhow::Error> {
 /// A session's columns, in the order `session_from_row` reads them: one place
 /// names them, so a query cannot drift from the row it builds.
 const SESSION_COLUMNS: &str = "id, node, repo_url, git_ref, dir, model, persona, permission, allowed_tools, mcp_servers, state, created_at_secs, prompt, parent_id, owner_id, interrupt_cause, summary";
+
+/// The condition on `sessions` that leaves out the chats about decisions.
+const NOT_A_DECISION_CHAT: &str =
+    "id NOT IN (SELECT chat_session_id FROM decisions WHERE chat_session_id IS NOT NULL)";
+
+/// The sessions that meet `filter`, a condition on `sessions` with its
+/// parameters in `params`, ordered by id.
+fn read_sessions<P: rusqlite::Params>(
+    conn: &rusqlite::Connection,
+    filter: &str,
+    params: P,
+) -> Result<Vec<Session>, anyhow::Error> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE {filter} ORDER BY id"
+        ))
+        .context("failed to prepare session list query")?;
+    let mut rows = stmt.query(params).context("failed to query sessions")?;
+    let mut sessions = Vec::new();
+    while let Some(row) = rows.next().context("failed to read session row")? {
+        sessions.push(session_from_row(row)?);
+    }
+    Ok(sessions)
+}
+
+fn read_session(conn: &rusqlite::Connection, id: &str) -> Result<Option<Session>, anyhow::Error> {
+    Ok(read_sessions(conn, "id = ?1", [id])?.into_iter().next())
+}
+
+/// The session's window: its active messages with their row ids, oldest
+/// first.
+fn read_window(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Vec<(i64, Message)>, anyhow::Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, role, block FROM messages WHERE session_id = ?1 AND archived = 0 ORDER BY id",
+        )
+        .context("failed to prepare the window query")?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .context("failed to query the window")?;
+    let mut window = Vec::new();
+    for row in rows {
+        let (id, role, block) = row.context("failed to read the window")?;
+        window.push((
+            id,
+            Message {
+                role: serde_json::from_str(&role).context("failed to parse role")?,
+                block: serde_json::from_str(&block).context("failed to parse block")?,
+            },
+        ));
+    }
+    Ok(window)
+}
+
+/// Copies the tool-call rows of session `from` that `messages` name into
+/// session `to`, so the copy's own tool-call records match the thread it
+/// copied.
+fn copy_tool_calls(
+    tx: &rusqlite::Transaction,
+    to: &str,
+    from: &str,
+    messages: &[Message],
+) -> Result<(), anyhow::Error> {
+    for message in messages {
+        let Block::ToolCall { id: call_id, .. } = &message.block else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO tool_calls (session_id, call_id, name, args, result, is_error)
+             SELECT ?1, call_id, name, args, result, is_error FROM tool_calls
+             WHERE session_id = ?2 AND call_id = ?3
+             ON CONFLICT(session_id, call_id) DO NOTHING",
+            params![to, from, call_id],
+        )
+        .context("failed to copy a tool call row")?;
+    }
+    Ok(())
+}
+
+/// Sets the session's state and appends the `Event::State` that carries it,
+/// in the caller's transaction.
+fn set_state_tx(
+    tx: &rusqlite::Transaction,
+    session_id: &str,
+    state: SessionState,
+) -> Result<(), anyhow::Error> {
+    tx.execute(
+        "UPDATE sessions SET state = ?1 WHERE id = ?2",
+        params![serde_json::to_string(&state)?, session_id],
+    )
+    .context("failed to update session state")?;
+    append_event(
+        tx,
+        session_id,
+        "state",
+        &Event::State {
+            at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
+            state,
+            interrupt_cause: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// The messages the session's events carry, oldest first: for a chat about
+/// a decision, the chat itself and not the thread it copied.
+fn chat_messages(
+    tx: &rusqlite::Transaction,
+    session_id: &str,
+) -> Result<Vec<Message>, anyhow::Error> {
+    let mut stmt = tx
+        .prepare("SELECT seq, session_id, payload FROM events WHERE session_id = ?1 ORDER BY seq")
+        .context("failed to prepare the chat's events query")?;
+    let mut rows = stmt
+        .query([session_id])
+        .context("failed to query the chat's events")?;
+    let read = read_event_rows(&mut rows)?;
+    Ok(read
+        .events
+        .into_iter()
+        .filter_map(|scoped| match scoped.event {
+            Event::Message { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Writes one message row with no event: a row the session's model reads
+/// and its readers do not see.
+fn insert_message_row(
+    tx: &rusqlite::Transaction,
+    session_id: &str,
+    message: &Message,
+) -> Result<i64, anyhow::Error> {
+    tx.execute(
+        "INSERT INTO messages (session_id, role, block) VALUES (?1, ?2, ?3)",
+        params![
+            session_id,
+            serde_json::to_string(&message.role)?,
+            serde_json::to_string(&message.block)?,
+        ],
+    )
+    .context("failed to insert message")?;
+    Ok(tx.last_insert_rowid())
+}
 
 /// Writes one session row, in whatever transaction the caller holds: a fork
 /// writes its row inside the transaction that copies the thread it started from.
@@ -3242,16 +3491,7 @@ fn insert_stored_message(
     if let Block::ToolResult { content, .. } = &mut message.block {
         stored_redactor(tx)?.redact_value(content);
     }
-    tx.execute(
-        "INSERT INTO messages (session_id, role, block) VALUES (?1, ?2, ?3)",
-        params![
-            session_id,
-            serde_json::to_string(&message.role)?,
-            serde_json::to_string(&message.block)?,
-        ],
-    )
-    .context("failed to insert message")?;
-    let message_id = tx.last_insert_rowid();
+    let message_id = insert_message_row(tx, session_id, &message)?;
     append_event(
         tx,
         session_id,
@@ -3437,7 +3677,7 @@ fn record_ask_answer(
         return Ok(());
     };
     for decision in answered_decisions(&ask.questions, answer, answers) {
-        insert_decision(tx, session_id, &decision)?;
+        insert_decision(tx, session_id, &decision, Some(message_id))?;
     }
     let answered = Block::Ask(Ask {
         answer: Some(answer.to_string()),
@@ -5947,6 +6187,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_decision_recorded_before_its_chat_columns_is_migrated() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE decisions (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   root_id TEXT NOT NULL,
+                   session_id TEXT NOT NULL,
+                   title TEXT NOT NULL,
+                   why TEXT NOT NULL,
+                   options_considered TEXT NOT NULL,
+                   files TEXT NOT NULL,
+                   made TEXT NOT NULL,
+                   state TEXT NOT NULL,
+                   created_at_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO decisions (root_id, session_id, title, why, options_considered, files, made, state, created_at_ms)
+                 VALUES ('root-1', 'root-1', 'old', 'w', '[]', '[]', 'alone', 'open', 1);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        let old = store.get_decision(1).await.unwrap().unwrap();
+        assert_eq!(old.chat_session_id, None);
+        let source = store.decision_chat_source(1).await.unwrap().unwrap();
+        assert!(source.window.is_empty(), "an old decision has no cut");
+        let opened = store
+            .open_decision_chat(1, &chat_session("chat-1"), &[], "why?")
+            .await
+            .unwrap();
+        assert!(
+            matches!(&opened, DecisionChatOpen::Opened(d) if d.chat_session_id.as_deref() == Some("chat-1")),
+            "the migrated columns take a write: {opened:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_database_without_the_summary_column_is_migrated() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("sessions.db");
@@ -6530,7 +6811,7 @@ mod tests {
             .await
             .unwrap();
         let first = store
-            .record_decision("leaf-1", &alone("first"))
+            .record_decision("leaf-1", &alone("first"), "call-decide")
             .await
             .unwrap();
         assert_eq!(first.root_id, "root-1");
@@ -6538,7 +6819,7 @@ mod tests {
         assert_eq!(first.state, DecisionState::Open);
         assert_eq!(first.files, ["src/lib.rs"]);
         store
-            .record_decision("root-1", &alone("second"))
+            .record_decision("root-1", &alone("second"), "call-decide")
             .await
             .unwrap();
 
@@ -6561,7 +6842,9 @@ mod tests {
         );
         assert!(store.tree_decisions("leaf-1").await.unwrap().is_empty());
         assert!(matches!(
-            store.record_decision("gone", &alone("x")).await,
+            store
+                .record_decision("gone", &alone("x"), "call-decide")
+                .await,
             Err(StoreError::SessionNotFound { .. })
         ));
     }
@@ -6572,7 +6855,7 @@ mod tests {
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         store.create_session(&session("root-1")).await.unwrap();
         let decision = store
-            .record_decision("root-1", &alone("first"))
+            .record_decision("root-1", &alone("first"), "call-decide")
             .await
             .unwrap();
         let kept = store
@@ -6632,7 +6915,7 @@ mod tests {
             .await
             .unwrap();
         let decision = store
-            .record_decision("leaf-1", &alone("first"))
+            .record_decision("leaf-1", &alone("first"), "call-decide")
             .await
             .unwrap();
 
@@ -6647,7 +6930,7 @@ mod tests {
         assert!(!changed.moves.can_change);
         let messages = store.messages("root-1", true).await.unwrap();
         assert!(
-            matches!(&messages.last().unwrap().1.block, Block::Text { text } if *text == change_message(&changed, "do the other way")),
+            matches!(&messages.last().unwrap().1.block, Block::Text { text } if *text == change_message(&changed, "do the other way", &[])),
             "{messages:?}"
         );
         assert!(store.messages("leaf-1", true).await.unwrap().is_empty());
@@ -6666,6 +6949,272 @@ mod tests {
         assert_eq!(
             store.change_decision(9_999, "x").await.unwrap(),
             DecisionStateChange::NotFound
+        );
+    }
+
+    /// A store whose root `root-1` recorded a decision alone between `the
+    /// task` and `after the decision`, as the loop writes a `decide` call.
+    async fn store_with_a_decision(dir: &tempfile::TempDir) -> (Store, Decision) {
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        let text = |text: &str| Block::Text { text: text.into() };
+        store
+            .append_message("root-1", Role::User, &text("the task"))
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::ToolCall {
+                    id: "c1".into(),
+                    name: "decide".into(),
+                    args: serde_json::json!({"title": "first", "why": "because"}),
+                    continues_completion: false,
+                },
+            )
+            .await
+            .unwrap();
+        // A message from elsewhere can land while the call runs; it came
+        // after the decision.
+        store
+            .append_message("root-1", Role::User, &text("a message mid-call"))
+            .await
+            .unwrap();
+        let decision = store
+            .record_decision("root-1", &alone("first"), "c1")
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "root-1",
+                Role::User,
+                &Block::ToolResult {
+                    id: "c1".into(),
+                    name: "decide".into(),
+                    is_error: false,
+                    content: serde_json::json!({"decision_id": decision.id}),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .append_message("root-1", Role::Assistant, &text("after the decision"))
+            .await
+            .unwrap();
+        (store, decision)
+    }
+
+    fn chat_session(id: &str) -> Session {
+        Session {
+            permission: Permission::ReadOnly,
+            ..session(id)
+        }
+    }
+
+    fn kinds(messages: &[(i64, Message)]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|(_, message)| match &message.block {
+                Block::Text { text } => text.chars().take(24).collect(),
+                Block::ToolCall { name, .. } => format!("call {name}"),
+                Block::ToolResult { name, .. } => format!("result {name}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_decision_chat_opens_once_with_the_makers_thread_cut_at_the_decision() {
+        let dir = tempdir().unwrap();
+        let (store, decision) = store_with_a_decision(&dir).await;
+
+        let source = store
+            .decision_chat_source(decision.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.maker.id, "root-1");
+        assert_eq!(
+            kinds(&source.window),
+            ["the task", "call decide", "result decide"],
+            "the chat knows the thread up to the decision and nothing after"
+        );
+
+        let opened = store
+            .open_decision_chat(decision.id, &chat_session("chat-1"), &source.window, "why?")
+            .await
+            .unwrap();
+        let DecisionChatOpen::Opened(opened) = opened else {
+            panic!("{opened:?}");
+        };
+        assert_eq!(opened.chat_session_id.as_deref(), Some("chat-1"));
+        assert_eq!(
+            store.get_decision(decision.id).await.unwrap(),
+            Some(opened.clone())
+        );
+        let root_events = store.events_after("root-1", 0).await.unwrap();
+        assert!(
+            matches!(root_events.last(), Some((_, Event::Decision { decision, .. })) if decision.chat_session_id.as_deref() == Some("chat-1")),
+            "the decision's event names its chat: {root_events:?}"
+        );
+
+        let chat_thread = store.messages("chat-1", true).await.unwrap();
+        let chat_kinds = kinds(&chat_thread);
+        assert_eq!(
+            chat_kinds[..3],
+            ["the task", "call decide", "result decide"]
+        );
+        assert!(chat_kinds[3].starts_with("The reader opened a cha"));
+        assert_eq!(chat_kinds[4], "why?");
+        let chat_events = store.events_after("chat-1", 0).await.unwrap();
+        let shown: Vec<&Message> = chat_events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                Event::Message { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown.len(),
+            1,
+            "the reader's view of the chat starts with the chat: {chat_events:?}"
+        );
+        assert_eq!(
+            store.messages("root-1", true).await.unwrap().len(),
+            5,
+            "the maker is not written to"
+        );
+
+        assert_eq!(
+            store
+                .open_decision_chat(decision.id, &chat_session("chat-2"), &[], "again")
+                .await
+                .unwrap(),
+            DecisionChatOpen::Exists {
+                chat_id: "chat-1".into()
+            }
+        );
+        assert!(store.get_session("chat-2").await.unwrap().is_none());
+
+        let ids = |sessions: Vec<Session>| sessions.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.list_work_sessions().await.unwrap()), ["root-1"]);
+        assert_eq!(
+            ids(store.list_sessions().await.unwrap()),
+            ["chat-1", "root-1"]
+        );
+        store.remove_session("chat-1").await.unwrap();
+        assert_eq!(
+            store
+                .get_decision(decision.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .chat_session_id,
+            None,
+            "a removed chat is forgotten"
+        );
+        assert_eq!(
+            store
+                .open_decision_chat(9_999, &chat_session("chat-3"), &[], "x")
+                .await
+                .unwrap(),
+            DecisionChatOpen::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_a_decision_with_a_chat_sends_the_chat_and_stops_it() {
+        let dir = tempdir().unwrap();
+        let (store, decision) = store_with_a_decision(&dir).await;
+        store
+            .open_decision_chat(decision.id, &chat_session("chat-1"), &[], "why?")
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "chat-1",
+                Role::Assistant,
+                &Block::Text {
+                    text: "because".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let change = store
+            .change_decision(decision.id, "do the other way")
+            .await
+            .unwrap();
+        let DecisionStateChange::Changed(changed) = change else {
+            panic!("{change:?}");
+        };
+        let sent = store.messages("root-1", true).await.unwrap();
+        let Block::Text { text } = &sent.last().unwrap().1.block else {
+            panic!("{sent:?}");
+        };
+        assert!(text.contains("do the other way"));
+        assert!(text.contains("Reader: why?") && text.contains("Agent: because"));
+        assert!(
+            !text.contains("The reader opened a chat"),
+            "the chat's instructions are the chat model's, not the root's"
+        );
+        assert_eq!(changed.chat_session_id.as_deref(), Some("chat-1"));
+        assert_eq!(
+            store.get_session("chat-1").await.unwrap().unwrap().state,
+            SessionState::Stopped,
+            "the chat ends and stays readable"
+        );
+        assert_eq!(
+            store
+                .open_decision_chat(decision.id, &chat_session("chat-2"), &[], "more")
+                .await
+                .unwrap(),
+            DecisionChatOpen::Changed
+        );
+        assert_eq!(
+            store.remove_session("root-1").await.unwrap(),
+            ["chat-1"],
+            "removing the maker names the chat its decision held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_about_an_answered_question_starts_at_the_question() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Ask(Ask::new(vec![Question::plain("Which store?", vec![])])),
+            )
+            .await
+            .unwrap();
+        store
+            .answer_open_ask("root-1", "SQLite", &[])
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Text {
+                    text: "after the answer".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let decision = store.tree_decisions("root-1").await.unwrap().remove(0);
+        let source = store
+            .decision_chat_source(decision.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.window.len(), 1);
+        assert!(
+            matches!(&source.window[0].1.block, Block::Ask(ask) if ask.answer.as_deref() == Some("SQLite"))
         );
     }
 
@@ -6697,9 +7246,18 @@ mod tests {
         store.create_session(&session("root-1")).await.unwrap();
         store.create_session(&session("root-2")).await.unwrap();
         let before = bosun_common::time::unix_ms(SystemTime::now()) - 1;
-        let kept = store.record_decision("root-1", &alone("a")).await.unwrap();
-        store.record_decision("root-1", &alone("b")).await.unwrap();
-        store.record_decision("root-2", &alone("c")).await.unwrap();
+        let kept = store
+            .record_decision("root-1", &alone("a"), "call-decide")
+            .await
+            .unwrap();
+        store
+            .record_decision("root-1", &alone("b"), "call-decide")
+            .await
+            .unwrap();
+        store
+            .record_decision("root-2", &alone("c"), "call-decide")
+            .await
+            .unwrap();
         store
             .record_decision(
                 "root-2",
@@ -6707,6 +7265,7 @@ mod tests {
                     made: DecisionMade::WithReader,
                     ..alone("d")
                 },
+                "call-decide",
             )
             .await
             .unwrap();

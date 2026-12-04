@@ -1,15 +1,22 @@
 import { useState, type ReactNode } from "react";
 import styles from "./Thread.module.css";
 
-/** One line that one press opens to show what it folds. */
+/** One line that one press opens to show what it folds. A caller that
+ * passes `open` and `onToggle` holds the state; otherwise the fold does. */
 export function Fold({
   summary,
   children,
+  open: held,
+  onToggle,
 }: {
   summary: ReactNode;
   children: ReactNode;
+  open?: boolean;
+  onToggle?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [own, setOwn] = useState(false);
+  const open = held ?? own;
+  const setOpen = onToggle ?? setOwn;
   return (
     <div className={styles.fold}>
       <button

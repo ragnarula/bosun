@@ -8,6 +8,13 @@ use crate::crew::frame_body;
 use crate::decision::Decision;
 use crate::tool::ALL_TOOLS;
 
+/// The message the loop appends when a turn ends with prose and makes no tool
+/// call. It is authored in the user role, so the model reads it as the next
+/// message; the bracketed `[harness nudge]` attribution shows the transcript's
+/// reader that the harness, not the operator, asked.
+pub const ACTION_NUDGE: &str = "[harness nudge] your last message made no tool call and the work is not \
+     finished. Make the call now, or say plainly that you are finished.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
