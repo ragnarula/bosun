@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use bosun_common::error::ErrorExt;
+use bosun_common::secrets::Redactor;
+use bosun_common::secrets::SecretEnv;
+use bosun_common::secrets::StreamRedactor;
 use bosun_common::tool::ToolMsg;
 use bosun_common::tool::ToolOp;
 use bosun_common::tool::read_tool_frame;
@@ -157,8 +160,13 @@ async fn relay_connection(event: OpenEvent, manager: Arc<NodeManager>, tunnel: T
                 );
             }
         }
-        ToolOp::Call { run_id, tool, args } => {
-            relay_call(logical, &state, &run_id, &tool, &args).await;
+        ToolOp::Call {
+            run_id,
+            tool,
+            args,
+            env,
+        } => {
+            relay_call(logical, &state, &run_id, &tool, &args, &env).await;
         }
     }
 }
@@ -176,8 +184,13 @@ async fn relay_call(
     run_id: &str,
     tool: &str,
     args: &Value,
+    env: &SecretEnv,
 ) {
-    let outcome = run_call(state, run_id, tool, args).await;
+    let outcome = run_call(state, run_id, tool, args, env).await;
+    // The node knows the values of the secrets this call named, so nothing
+    // it writes or sends for the call holds them: not the live output, not a
+    // spilled file in the working copy, and not an error or its log line.
+    let redactor = Redactor::new(env.0.clone());
     let mut logical = logical;
     match outcome {
         Ok(CallOutcome::Result { content }) => {
@@ -188,6 +201,7 @@ async fn relay_call(
                 other => serde_json::to_string(other).expect("a result value serializes"),
             };
             let frame = if bosun_common::tool::should_spill(&text) {
+                let text = redactor.redact_text(&text);
                 match spill_to_file(state, run_id, tool, &text).await {
                     Ok(file) => ToolMsg::Spilled {
                         file,
@@ -217,24 +231,29 @@ async fn relay_call(
             }
         }
         Ok(CallOutcome::Shell(stream)) => {
-            relay_shell_stream(logical, state, run_id, tool, stream).await;
+            relay_shell_stream(logical, state, run_id, tool, stream, redactor).await;
         }
         Err(error) => {
             match &error {
                 ExecutorError::Tool(bosun_executor::tools::ToolError::Internal(internal)) => {
                     error!(
-                        error = %internal.display_chain(),
+                        error = %redactor.redact_text(&internal.display_chain()),
                         tool = %tool,
                         run_id = %run_id,
                         "tool call failed with an internal error"
                     );
                 }
-                _ => warn!(error = %error, tool = %tool, run_id = %run_id, "tool call failed"),
+                _ => warn!(
+                    error = %redactor.redact_text(&error.to_string()),
+                    tool = %tool,
+                    run_id = %run_id,
+                    "tool call failed"
+                ),
             }
             if let Err(write_error) = write_tool_frame(
                 &mut logical,
                 &ToolMsg::Error {
-                    message: error.to_string(),
+                    message: redactor.redact_text(&error.to_string()),
                 },
             )
             .await
@@ -266,8 +285,10 @@ async fn relay_shell_stream(
     run_id: &str,
     tool: &str,
     mut stream: ShellStream,
+    redactor: Redactor,
 ) {
     let (mut reader, mut writer) = tokio::io::split(logical);
+    let mut live = StreamRedactor::new(redactor.clone());
     let mut buf = [0u8; 1024];
     // The full streamed output, kept so a run that exceeds the spill limits
     // can be written to a file at the end.
@@ -285,8 +306,9 @@ async fn relay_shell_stream(
                 match event {
                     ShellEvent::Out(text) => {
                         output.push_str(&text);
+                        let text = live.push(&text);
                         let budget = bosun_common::tool::SPILL_BYTE_LIMIT;
-                        if forwarded < budget {
+                        if forwarded < budget && !text.is_empty() {
                             let chunk = text
                                 .chars()
                                 .take(budget - forwarded)
@@ -301,9 +323,21 @@ async fn relay_shell_stream(
                         }
                     }
                     ShellEvent::Done(exit_code) => {
+                        let rest = std::mem::replace(&mut live, StreamRedactor::new(Redactor::default())).finish();
+                        let budget = bosun_common::tool::SPILL_BYTE_LIMIT;
+                        if !rest.is_empty() && forwarded < budget {
+                            let chunk = rest.chars().take(budget - forwarded).collect::<String>();
+                            if write_tool_frame(&mut writer, &ToolMsg::Event { text: chunk })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         // A small shell run ends as today. A large one spills:
                         // the file holds the full output, the preview names it.
                         if bosun_common::tool::should_spill(&output) {
+                            let output = redactor.redact_text(&output);
                             match spill_to_file(state, run_id, tool, &output).await {
                                 Ok(file) => {
                                     let _ = write_tool_frame(
@@ -370,6 +404,14 @@ async fn spill_to_file(
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("failed to create {}", dir.display()))?;
+    // A spill holds raw tool output, so git never picks it up: a commit of
+    // the whole working copy must not carry it to a remote.
+    let ignore = dir.join(".gitignore");
+    if !tokio::fs::try_exists(&ignore).await.unwrap_or(false) {
+        tokio::fs::write(&ignore, "*\n")
+            .await
+            .with_context(|| format!("failed to write {}", ignore.display()))?;
+    }
     // A tool name like `file/read` and a run id from the wire must not become
     // nested paths in the spilled file's name.
     let tool_slug = tool.replace('/', "-").replace("..", "-");
@@ -571,6 +613,7 @@ mod tests {
                 run_id: run_id.into(),
                 tool: tool.into(),
                 args,
+                env: bosun_common::secrets::SecretEnv::default(),
             },
         )
         .await
@@ -740,6 +783,7 @@ mod tests {
                 run_id: "run-1".into(),
                 tool: "shell".into(),
                 args: json!({ "command": "echo hello" }),
+                env: bosun_common::secrets::SecretEnv::default(),
             },
         )
         .await
@@ -795,6 +839,7 @@ mod tests {
                 run_id: "run-big".into(),
                 tool: "shell".into(),
                 args: json!({ "command": command }),
+                env: bosun_common::secrets::SecretEnv::default(),
             },
         )
         .await
@@ -854,6 +899,73 @@ mod tests {
         assert!(
             forwarded < full.len(),
             "live forwarding is capped below the file"
+        );
+
+        relay.abort();
+    }
+
+    /// A spilled run that prints a secret it named: neither the live frames,
+    /// the preview nor the file in the working copy holds the value, and git
+    /// ignores the spill directory.
+    #[tokio::test]
+    async fn a_spilled_run_holds_no_value_of_its_secrets() {
+        let root = tempdir().unwrap();
+        let manager = manager_with(root.path(), &["s1"]).await;
+        let (cp_tunnel, node_tunnel, opens) = tunnel_pair();
+        let relay = tokio::spawn(relay_tunnel(node_tunnel, opens, manager));
+
+        let mut conn = cp_tunnel.open("s1").await.expect("open for s1");
+        let command = format!(
+            "for i in $(seq 1 {}); do echo line-$i-$BOSUN_TEST_TOKEN; done",
+            bosun_common::tool::SPILL_LINE_LIMIT + 10
+        );
+        write_tool_frame(
+            &mut conn,
+            &ToolOp::Call {
+                run_id: "run-secret".into(),
+                tool: "shell".into(),
+                args: json!({ "command": command }),
+                env: bosun_common::secrets::SecretEnv(
+                    [("BOSUN_TEST_TOKEN".to_string(), "ghp_value123".to_string())].into(),
+                ),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut events = String::new();
+        let file = loop {
+            let message = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_tool_frame::<_, ToolMsg>(&mut conn),
+            )
+            .await
+            .expect("the shell stream hung")
+            .expect("read failed")
+            .expect("the connection closed before the terminal frame");
+            match message {
+                ToolMsg::Event { text } => events.push_str(&text),
+                ToolMsg::Spilled { file, preview, .. } => {
+                    assert!(!preview.contains("ghp_value123"), "{preview}");
+                    assert!(preview.contains("[secret BOSUN_TEST_TOKEN]"), "{preview}");
+                    break file;
+                }
+                other => panic!("unexpected frame in a spilled shell stream: {other:?}"),
+            }
+        };
+        assert!(!events.contains("ghp_value123"));
+        assert!(events.contains("line-1-[secret BOSUN_TEST_TOKEN]"));
+        let spill_dir = root.path().join("s1").join("tool-output");
+        let full = tokio::fs::read_to_string(root.path().join("s1").join(&file))
+            .await
+            .unwrap();
+        assert!(!full.contains("ghp_value123"));
+        assert!(full.contains("line-2001-[secret BOSUN_TEST_TOKEN]"));
+        assert_eq!(
+            tokio::fs::read_to_string(spill_dir.join(".gitignore"))
+                .await
+                .unwrap(),
+            "*\n"
         );
 
         relay.abort();
@@ -935,6 +1047,7 @@ mod tests {
                         run_id: "run-1".into(),
                         tool: "shell".into(),
                         args: json!({ "command": "sleep 64" }),
+                        env: bosun_common::secrets::SecretEnv::default(),
                     },
                 )
                 .await
@@ -1003,6 +1116,7 @@ mod tests {
                     run_id: "run-cancel".into(),
                     tool: "shell".into(),
                     args: json!({ "command": "sleep 65" }),
+                    env: bosun_common::secrets::SecretEnv::default(),
                 },
             )
             .await

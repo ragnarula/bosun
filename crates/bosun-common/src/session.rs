@@ -3,7 +3,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::ask::Ask;
 use crate::crew::frame_body;
+use crate::decision::Decision;
 use crate::tool::ALL_TOOLS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -100,6 +102,11 @@ pub struct SessionOverview {
     /// The session's task list, counted by status.
     #[serde(default)]
     pub tasks: TaskCounts,
+    /// When the session's newest loop activity other than a dropped wake
+    /// happened, in unix milliseconds. A dropped wake did no work, and a
+    /// restart drops one for every stopped session.
+    #[serde(default)]
+    pub active_at_ms: Option<u64>,
 }
 
 /// One loop activity and when the loop recorded it.
@@ -192,26 +199,8 @@ pub enum Block {
         is_error: bool,
         content: Value,
     },
-    Ask {
-        message: String,
-        options: Vec<String>,
-        /// The direct child whose question this ask carries: a session that
-        /// surfaced a child's question waits with this block at the end of
-        /// its thread, and its model reads the name to know which child it
-        /// can message to answer, deny, or cancel the question. None for a
-        /// question the session asks on its own behalf.
-        /// Skipped when None, so an unbound ask serializes byte-identically
-        /// to the pre-binding transcript format.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        child_id: Option<String>,
-        answer: Option<String>,
-        /// The session whose own question this is: the asking session for
-        /// its own question, or the origin leaf of the pending-ask binding for
-        /// one it passes on. The loop stamps it, never the model. None on an
-        /// ask stored before the field existed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<String>,
-    },
+    /// A question the session asked, with its answers once given.
+    Ask(Ask),
     Summary {
         text: String,
     },
@@ -437,6 +426,11 @@ pub enum Event {
     Warning {
         text: String,
     },
+    /// A decision recorded or changed: the whole record as it stands now.
+    Decision {
+        at_ms: Option<u64>,
+        decision: Decision,
+    },
 }
 
 impl Event {
@@ -451,7 +445,8 @@ impl Event {
             | Event::Permission { at_ms, .. }
             | Event::Persona { at_ms, .. }
             | Event::ModelCall { at_ms, .. }
-            | Event::Todos { at_ms, .. } => *at_ms,
+            | Event::Todos { at_ms, .. }
+            | Event::Decision { at_ms, .. } => *at_ms,
             Event::Activity { at_ms, .. } => Some(*at_ms),
             Event::Warning { .. } => None,
         }
@@ -508,6 +503,8 @@ pub enum ActivityPhase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ask::Question;
+    use crate::ask::QuestionOption;
 
     #[test]
     fn a_session_events_frame_is_its_name_and_its_body() {
@@ -644,13 +641,10 @@ mod tests {
                 is_error: false,
                 content: serde_json::json!({"text": "fn main() {}"}),
             },
-            Block::Ask {
+            Block::Ask(Ask::new(vec![Question {
                 message: "continue?".into(),
-                options: vec!["yes".into(), "no".into()],
-                child_id: None,
-                answer: None,
-                origin: None,
-            },
+                options: vec![],
+            }])),
             Block::Summary {
                 text: "summarized".into(),
             },
@@ -688,13 +682,16 @@ mod tests {
 
     #[test]
     fn ask_block_round_trips_with_an_answer() {
-        let block = Block::Ask {
-            message: "continue?".into(),
-            options: vec!["yes".into()],
+        let block = Block::Ask(Ask {
             child_id: Some("child-1".into()),
             answer: Some("yes".into()),
+            answers: vec!["yes".into()],
             origin: Some("leaf-1".into()),
-        };
+            ..Ask::new(vec![Question {
+                message: "continue?".into(),
+                options: vec![],
+            }])
+        });
         assert_round_trips(&block);
     }
 
@@ -706,9 +703,9 @@ mod tests {
             r#"{"kind":"ask","message":"continue?","options":[],"answer":null}"#,
         )
         .unwrap();
-        let Block::Ask {
+        let Block::Ask(Ask {
             child_id, origin, ..
-        } = &ask
+        }) = &ask
         else {
             panic!("expected an ask block");
         };
@@ -717,17 +714,38 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_stored_with_one_message_and_plain_options_reads_as_one_question() {
+        let ask: Block = serde_json::from_str(
+            r#"{"kind":"ask","message":"continue?","options":["yes","no"],"answer":"yes"}"#,
+        )
+        .unwrap();
+        let Block::Ask(ask) = ask else {
+            panic!("expected an ask block");
+        };
+        let label = |label: &str| QuestionOption {
+            label: label.into(),
+            detail: None,
+            recommended: false,
+        };
+        assert_eq!(
+            ask.questions,
+            vec![Question {
+                message: "continue?".into(),
+                options: vec![label("yes"), label("no")],
+            }]
+        );
+        assert_eq!(ask.answer.as_deref(), Some("yes"));
+    }
+
+    #[test]
     fn an_unbound_ask_serializes_without_a_child_id_field() {
         // Asks written before the binding existed carry no child_id; an
         // unbound ask must serialize byte-identically, so a transcript the
         // current build writes stays indistinguishable from a pre-binding one.
-        let json = serde_json::to_value(Block::Ask {
+        let json = serde_json::to_value(Block::Ask(Ask::new(vec![Question {
             message: "continue?".into(),
             options: vec![],
-            child_id: None,
-            answer: None,
-            origin: None,
-        })
+        }])))
         .unwrap();
         assert_eq!(json["kind"], "ask");
         assert_eq!(json["answer"], serde_json::Value::Null);
@@ -736,13 +754,13 @@ mod tests {
             "an unbound ask carries no child_id field: {json}"
         );
 
-        let json = serde_json::to_value(Block::Ask {
-            message: "may I push?".into(),
-            options: vec![],
+        let json = serde_json::to_value(Block::Ask(Ask {
             child_id: Some("child-1".into()),
-            answer: None,
-            origin: None,
-        })
+            ..Ask::new(vec![Question {
+                message: "may I push?".into(),
+                options: vec![],
+            }])
+        }))
         .unwrap();
         assert_eq!(json["kind"], "ask");
         assert_eq!(json["child_id"], "child-1");
@@ -781,13 +799,13 @@ mod tests {
             "a completion's first call omits the flag"
         );
 
-        let json = serde_json::to_value(Block::Ask {
-            message: "continue?".into(),
-            options: vec![],
+        let json = serde_json::to_value(Block::Ask(Ask {
             child_id: Some("child-1".into()),
-            answer: None,
-            origin: None,
-        })
+            ..Ask::new(vec![Question {
+                message: "continue?".into(),
+                options: vec![],
+            }])
+        }))
         .unwrap();
         assert_eq!(json["kind"], "ask");
         assert_eq!(json["child_id"], "child-1");

@@ -927,14 +927,14 @@ fn form_encode(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use bosun_common::mcp::McpAuth;
     use serde_json::Value;
     use serde_json::json;
 
     use super::*;
 
-    fn test_server(url: &str) -> McpServerSecret {
+    pub(crate) fn test_server(url: &str) -> McpServerSecret {
         McpServerSecret {
             name: "srv".to_string(),
             url: url.to_string(),
@@ -1058,7 +1058,7 @@ mod tests {
     /// address, the issuer, the canned token response, every token request's
     /// form fields, and every token request's `Authorization` header (`None`
     /// when the client sent none).
-    async fn oauth_stub() -> (
+    pub(crate) async fn oauth_stub() -> (
         std::net::SocketAddr,
         String,
         Arc<std::sync::Mutex<Value>>,

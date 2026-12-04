@@ -3,20 +3,32 @@
 //! returns a future, so the store is usable from axum handlers and the agent
 //! loop.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::Context;
+use bosun_common::ask::Ask;
 use bosun_common::crew::FileChange;
 use bosun_common::crew::FileOp;
 use bosun_common::crew::MAX_FILES;
 use bosun_common::crew::record_file;
+use bosun_common::decision::Decision;
+use bosun_common::decision::DecisionMade;
+use bosun_common::decision::DecisionMoves;
+use bosun_common::decision::DecisionState;
+use bosun_common::decision::MAX_TITLE_CHARS;
+use bosun_common::decision::MAX_TREE_DECISIONS;
+use bosun_common::decision::NewDecision;
+use bosun_common::decision::change_message;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
 use bosun_common::mcp::McpServerSecret;
-use bosun_common::project::MergedLane;
+use bosun_common::secrets::Redactor;
+use bosun_common::secrets::SecretEnv;
+use bosun_common::secrets::SecretInfo;
 use bosun_common::session::ActivityAt;
 use bosun_common::session::Block;
 use bosun_common::session::Event;
@@ -57,6 +69,8 @@ pub enum StoreError {
     McpServerAlreadyExists { name: String },
     #[error("MCP server {name} was not found")]
     McpServerNotFound { name: String },
+    #[error("secret {name} was not found")]
+    SecretNotFound { name: String },
     #[error(
         "skill package {address} belongs to repo {package_repo}, not the repo being replaced ({repo})"
     )]
@@ -130,17 +144,6 @@ pub struct ForkSource {
 pub struct EventsPage {
     pub events: Vec<(i64, Event)>,
     pub more: bool,
-}
-
-/// A persona's avatar as the store holds it: the seed its generated robot is
-/// drawn from, and when an uploaded picture replaced the robot, if one did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersonaAvatar {
-    pub persona: String,
-    pub seed: String,
-    /// When the picture was stored, in unix seconds; None when the persona
-    /// has no picture and shows its robot.
-    pub picture_at_secs: Option<i64>,
 }
 
 /// A browser's push subscription: the push service's endpoint and the keys a
@@ -217,6 +220,17 @@ pub enum RouteAnswer {
     /// The origin leaf is gone; the stale binding was cleared and the answer
     /// was not routed.
     LeafGone { leaf_id: String },
+}
+
+/// What a request to move a decision to another state did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionStateChange {
+    NotFound,
+    /// The decision's state cannot become the one asked for.
+    Refused {
+        from: DecisionState,
+    },
+    Changed(Decision),
 }
 
 /// The sessions table is the source of truth for sessions; the node registry
@@ -321,22 +335,6 @@ CREATE TABLE IF NOT EXISTS skill_references (
   content TEXT NOT NULL,
   PRIMARY KEY (package, path)
 );
-CREATE TABLE IF NOT EXISTS persona_avatars (
-  persona TEXT PRIMARY KEY,
-  seed TEXT NOT NULL,
-  picture BLOB,
-  updated_at_secs INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS merged_lanes (
-  project TEXT NOT NULL,
-  branch TEXT NOT NULL,
-  head TEXT NOT NULL,
-  pr INTEGER,
-  title TEXT,
-  commits INTEGER NOT NULL,
-  merged_at_secs INTEGER NOT NULL,
-  PRIMARY KEY (project, branch, head)
-);
 CREATE TABLE IF NOT EXISTS push_subscriptions (
   endpoint TEXT PRIMARY KEY,
   p256dh TEXT NOT NULL,
@@ -377,6 +375,31 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   updated_at_secs INTEGER,
   last_error TEXT
 );
+CREATE TABLE IF NOT EXISTS secrets (
+  name TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  created_at_secs INTEGER NOT NULL,
+  updated_at_secs INTEGER NOT NULL,
+  last_used_at_secs INTEGER,
+  uses INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS reader (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  seen_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  root_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  why TEXT NOT NULL,
+  options_considered TEXT NOT NULL,
+  files TEXT NOT NULL,
+  made TEXT NOT NULL,
+  state TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_root ON decisions(root_id, id);
 ";
 
 impl Store {
@@ -476,6 +499,13 @@ impl Store {
             )
             .context("failed to add the cached_input_tokens column")?;
         }
+        // A database from an older release can hold tables that nothing
+        // reads.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS merged_lanes;
+             DROP TABLE IF EXISTS persona_avatars;",
+        )
+        .context("failed to drop the unused tables")?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -973,13 +1003,26 @@ impl Store {
         role: Role,
         block: &Block,
     ) -> Result<i64, StoreError> {
+        Ok(self
+            .append_message_as_stored(session_id, role, block)
+            .await?
+            .0)
+    }
+
+    /// `append_message`, returning the message as stored as well: a tool
+    /// result comes back with its secret values replaced.
+    pub async fn append_message_as_stored(
+        &self,
+        session_id: &str,
+        role: Role,
+        block: &Block,
+    ) -> Result<(i64, Message), StoreError> {
         let block = block.clone();
         self.with_session(session_id, move |conn, session_id| {
-            let message = Message { role, block };
             let tx = transaction(conn)?;
-            let message_id = insert_message(&tx, session_id, &message)?;
+            let stored = insert_stored_message(&tx, session_id, Message { role, block })?;
             tx.commit().context("failed to commit message")?;
-            Ok(message_id)
+            Ok(stored)
         })
         .await
     }
@@ -988,12 +1031,14 @@ impl Store {
     /// file list, in one transaction. The tree is the session's owner. A path
     /// written again gets a new row id, so the ids order the list newest
     /// first, and only the newest `MAX_FILES` paths of a tree are kept.
+    /// Returns the row's id and the message as stored, with its secret values
+    /// replaced.
     pub async fn append_tool_result(
         &self,
         session_id: &str,
         message: &Message,
         files: Vec<FileChange>,
-    ) -> Result<i64, StoreError> {
+    ) -> Result<(i64, Message), StoreError> {
         let message = message.clone();
         self.with_session(session_id, move |conn, session_id| {
             let tx = transaction(conn)?;
@@ -1015,9 +1060,9 @@ impl Store {
                 )
                 .context("failed to trim the tree's files")?;
             }
-            let message_id = insert_message(&tx, session_id, &message)?;
+            let stored = insert_stored_message(&tx, session_id, message)?;
             tx.commit().context("failed to commit the tool result")?;
-            Ok(message_id)
+            Ok(stored)
         })
         .await
     }
@@ -1371,8 +1416,9 @@ impl Store {
         is_error: bool,
     ) -> Result<(), StoreError> {
         let call_id = call_id.to_string();
-        let result = result.clone();
+        let mut result = result.clone();
         self.with_session(session_id, move |conn, session_id| {
+            stored_redactor(conn)?.redact_value(&mut result);
             conn.execute(
                 "UPDATE tool_calls SET result = ?1, is_error = ?2 WHERE session_id = ?3 AND call_id = ?4",
                 params![serde_json::to_string(&result)?, is_error, session_id, call_id],
@@ -1570,6 +1616,17 @@ impl Store {
                     }
                     _ => None,
                 };
+                let active_at_ms: Option<i64> = conn
+                    .query_row(
+                        "SELECT json_extract(payload, '$.at_ms') FROM events
+                     WHERE session_id = ?1 AND json_extract(payload, '$.kind') = 'activity'
+                       AND json_extract(payload, '$.phase') != 'wake_dropped'
+                     ORDER BY seq DESC LIMIT 1",
+                        [session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("failed to read the newest work")?;
                 let newest: Option<String> = conn
                     .query_row(
                         "SELECT block FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -1581,7 +1638,7 @@ impl Store {
                 let asking = match newest {
                     Some(block) => matches!(
                         serde_json::from_str(&block).context("failed to parse a block")?,
-                        Block::Ask { answer: None, .. }
+                        Block::Ask(Ask { answer: None, .. })
                     ),
                     None => false,
                 };
@@ -1603,6 +1660,7 @@ impl Store {
                 let overview = SessionOverview {
                     cost,
                     activity,
+                    active_at_ms: active_at_ms.map(|ms| ms as u64),
                     asking,
                     tasks: TaskCounts {
                         total: items.len(),
@@ -1624,105 +1682,6 @@ impl Store {
         Ok(overview)
     }
 
-    /// Every persona that has an avatar row: a seed someone shuffled, or a
-    /// picture someone uploaded. A persona without a row uses its own name as
-    /// its seed.
-    pub async fn persona_avatars(&self) -> Result<Vec<PersonaAvatar>, StoreError> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT persona, seed, CASE WHEN picture IS NULL THEN NULL ELSE updated_at_secs END
-                     FROM persona_avatars ORDER BY persona",
-                )
-                .context("failed to prepare the avatar query")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok(PersonaAvatar {
-                        persona: row.get(0)?,
-                        seed: row.get(1)?,
-                        picture_at_secs: row.get(2)?,
-                    })
-                })
-                .context("failed to query avatars")?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
-        .await
-    }
-
-    /// Records a branch merged into a project's main branch, at the head it
-    /// had when it merged. A second record of the same head keeps the first.
-    pub async fn record_merged_lane(
-        &self,
-        project: &str,
-        head: &str,
-        lane: &MergedLane,
-    ) -> Result<(), StoreError> {
-        let (project, head, lane) = (project.to_string(), head.to_string(), lane.clone());
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO merged_lanes
-                   (project, branch, head, pr, title, commits, merged_at_secs)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    project,
-                    lane.branch,
-                    head,
-                    lane.pr.map(|pr| pr as i64),
-                    lane.title,
-                    lane.commits,
-                    lane.merged_at_secs
-                ],
-            )
-            .context("failed to record the merged branch")?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// The project's branches merged at or after `since_secs`, newest first.
-    pub async fn merged_lanes(
-        &self,
-        project: &str,
-        since_secs: i64,
-    ) -> Result<Vec<MergedLane>, StoreError> {
-        let project = project.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT branch, pr, title, commits, merged_at_secs FROM merged_lanes
-                     WHERE project = ?1 AND merged_at_secs >= ?2
-                     ORDER BY merged_at_secs DESC, branch",
-                )
-                .context("failed to prepare the merged branch query")?;
-            let rows = stmt
-                .query_map(params![project, since_secs], |row| {
-                    Ok(MergedLane {
-                        branch: row.get(0)?,
-                        pr: row.get::<_, Option<i64>>(1)?.map(|pr| pr as u64),
-                        title: row.get(2)?,
-                        commits: row.get(3)?,
-                        merged_at_secs: row.get(4)?,
-                    })
-                })
-                .context("failed to query merged branches")?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
-        .await
-    }
-
-    /// Removes every project's merged-branch records older than `before_secs`.
-    pub async fn prune_merged_lanes(&self, before_secs: i64) -> Result<(), StoreError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "DELETE FROM merged_lanes WHERE merged_at_secs < ?1",
-                params![before_secs],
-            )
-            .context("failed to prune merged branches")?;
-            Ok(())
-        })
-        .await
-    }
-
     /// Stores `candidate` as the control plane's push signing key unless a key
     /// is stored already, and returns the stored key. Two callers racing on an
     /// empty store both get the key that won.
@@ -1737,6 +1696,205 @@ impl Store {
                 row.get(0)
             })
             .context("failed to read the push key")
+        })
+        .await
+    }
+
+    /// Records a decision session `session_id` made, in its tree, with the
+    /// event that carries it, in one transaction. A decision made alone starts
+    /// open.
+    pub async fn record_decision(
+        &self,
+        session_id: &str,
+        decision: &NewDecision,
+    ) -> Result<Decision, StoreError> {
+        let decision = decision.clone();
+        self.with_session(session_id, move |conn, session_id| {
+            let tx = transaction(conn)?;
+            let recorded = insert_decision(&tx, session_id, &decision)?;
+            tx.commit().context("failed to commit the decision")?;
+            Ok(recorded)
+        })
+        .await
+    }
+
+    /// The decisions of the tree rooted at `root_id`, newest first, at most
+    /// `MAX_TREE_DECISIONS`.
+    pub async fn tree_decisions(&self, root_id: &str) -> Result<Vec<Decision>, StoreError> {
+        let root_id = root_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {DECISION_COLUMNS} FROM decisions WHERE root_id = ?1
+                     ORDER BY id DESC LIMIT {MAX_TREE_DECISIONS}"
+                ))
+                .context("failed to prepare the decisions query")?;
+            let mut rows = stmt
+                .query([&root_id])
+                .context("failed to query the tree's decisions")?;
+            let mut decisions = Vec::new();
+            while let Some(row) = rows.next().context("failed to read a decision row")? {
+                decisions.push(decision_from_row(row)?);
+            }
+            Ok(decisions)
+        })
+        .await
+    }
+
+    pub async fn get_decision(&self, id: i64) -> Result<Option<Decision>, StoreError> {
+        self.with_conn(move |conn| read_decision(conn, id)).await
+    }
+
+    /// Moves decision `id` to `to` when its state allows it, and appends the
+    /// event that carries the changed decision, in one transaction.
+    pub async fn set_decision_state(
+        &self,
+        id: i64,
+        to: DecisionState,
+    ) -> Result<DecisionStateChange, StoreError> {
+        self.with_conn(move |conn| {
+            let tx = transaction(conn)?;
+            let Some(decision) = read_decision(&tx, id)? else {
+                return Ok(DecisionStateChange::NotFound);
+            };
+            if !decision.state.can_become(to) {
+                return Ok(DecisionStateChange::Refused {
+                    from: decision.state,
+                });
+            }
+            tx.execute(
+                "UPDATE decisions SET state = ?1 WHERE id = ?2",
+                params![to.as_str(), id],
+            )
+            .context("failed to store the decision's state")?;
+            let changed = decision.in_state(to);
+            append_decision_event(&tx, &changed)?;
+            tx.commit()
+                .context("failed to commit the decision's state")?;
+            Ok(DecisionStateChange::Changed(changed))
+        })
+        .await
+    }
+
+    /// Changes decision `id` for the reader, in one transaction: the
+    /// decision becomes changed, the event that carries it is appended, and
+    /// the tree's root receives `instruction` with the decision named, as a
+    /// message from the reader. Waking the root is the caller's to do.
+    pub async fn change_decision(
+        &self,
+        id: i64,
+        instruction: &str,
+    ) -> Result<DecisionStateChange, StoreError> {
+        let instruction = instruction.to_string();
+        self.with_conn(move |conn| {
+            let tx = transaction(conn)?;
+            let Some(decision) = read_decision(&tx, id)? else {
+                return Ok(DecisionStateChange::NotFound);
+            };
+            if !decision.state.can_become(DecisionState::Changed) {
+                return Ok(DecisionStateChange::Refused {
+                    from: decision.state,
+                });
+            }
+            tx.execute(
+                "UPDATE decisions SET state = ?1 WHERE id = ?2",
+                params![DecisionState::Changed.as_str(), id],
+            )
+            .context("failed to store the decision's state")?;
+            let changed = decision.in_state(DecisionState::Changed);
+            append_decision_event(&tx, &changed)?;
+            insert_message(
+                &tx,
+                &changed.root_id,
+                &Message {
+                    role: Role::User,
+                    block: Block::Text {
+                        text: change_message(&changed, &instruction),
+                    },
+                },
+            )?;
+            tx.commit()
+                .context("failed to commit the changed decision")?;
+            Ok(DecisionStateChange::Changed(changed))
+        })
+        .await
+    }
+
+    /// Every decision of every tree, newest first.
+    pub async fn all_decisions(&self) -> Result<Vec<Decision>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {DECISION_COLUMNS} FROM decisions ORDER BY id DESC"
+                ))
+                .context("failed to prepare the decisions query")?;
+            let mut rows = stmt.query([]).context("failed to query the decisions")?;
+            let mut decisions = Vec::new();
+            while let Some(row) = rows.next().context("failed to read a decision row")? {
+                decisions.push(decision_from_row(row)?);
+            }
+            Ok(decisions)
+        })
+        .await
+    }
+
+    /// How many decisions were made alone after `since_ms`.
+    pub async fn decisions_alone_since_ms(&self, since_ms: u64) -> Result<usize, StoreError> {
+        self.with_conn(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM decisions WHERE made = 'alone' AND created_at_ms > ?1",
+                    params![since_ms as i64],
+                    |row| row.get(0),
+                )
+                .context("failed to count the decisions made alone")?;
+            Ok(count as usize)
+        })
+        .await
+    }
+
+    /// Stores when the reader last left the Work list, in unix milliseconds.
+    pub async fn set_reader_seen_at_ms(&self, seen_at_ms: u64) -> Result<(), StoreError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO reader (id, seen_at_ms) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET seen_at_ms = ?1",
+                params![seen_at_ms as i64],
+            )
+            .context("failed to store when the reader left")?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// When the reader last left the Work list, in unix milliseconds. None
+    /// until it is first set.
+    pub async fn reader_seen_at_ms(&self) -> Result<Option<u64>, StoreError> {
+        self.with_conn(|conn| {
+            let seen: Option<i64> = conn
+                .query_row("SELECT seen_at_ms FROM reader WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .context("failed to read when the reader left")?;
+            Ok(seen.map(|ms| ms as u64))
+        })
+        .await
+    }
+
+    /// The summed cost of every model call recorded after `since_ms`. A
+    /// call's time is stored in whole seconds when its response is recorded,
+    /// so a call in the same second as `since_ms` counts only when that
+    /// second begins after it.
+    pub async fn cost_since_ms(&self, since_ms: u64) -> Result<f64, StoreError> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT COALESCE(SUM(cost), 0) FROM model_calls
+                 WHERE started_at_secs * 1000 > ?1",
+                params![since_ms as i64],
+                |row| row.get(0),
+            )
+            .context("failed to sum the cost since a time")
         })
         .await
     }
@@ -1802,77 +1960,6 @@ impl Store {
                 })
                 .context("failed to query push subscriptions")?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
-        })
-        .await
-    }
-
-    /// Gives the persona's robot a new seed, keeping any picture.
-    pub async fn set_avatar_seed(&self, persona: &str, seed: &str) -> Result<(), StoreError> {
-        let (persona, seed) = (persona.to_string(), seed.to_string());
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO persona_avatars (persona, seed, picture, updated_at_secs)
-                 VALUES (?1, ?2, NULL, ?3)
-                 ON CONFLICT(persona) DO UPDATE SET seed = excluded.seed",
-                params![
-                    persona,
-                    seed,
-                    bosun_common::time::unix_secs(SystemTime::now())
-                ],
-            )
-            .context("failed to store the avatar seed")?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// Stores `png` as the persona's picture. A persona with no row yet keeps
-    /// its name as its seed, so removing the picture brings back its robot.
-    pub async fn set_avatar_picture(&self, persona: &str, png: Vec<u8>) -> Result<(), StoreError> {
-        let persona = persona.to_string();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO persona_avatars (persona, seed, picture, updated_at_secs)
-                 VALUES (?1, ?1, ?2, ?3)
-                 ON CONFLICT(persona) DO UPDATE SET picture = excluded.picture,
-                   updated_at_secs = excluded.updated_at_secs",
-                params![
-                    persona,
-                    png,
-                    bosun_common::time::unix_secs(SystemTime::now())
-                ],
-            )
-            .context("failed to store the avatar picture")?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// Removes the persona's picture, so it shows its robot again.
-    pub async fn clear_avatar_picture(&self, persona: &str) -> Result<(), StoreError> {
-        let persona = persona.to_string();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE persona_avatars SET picture = NULL WHERE persona = ?1",
-                [persona],
-            )
-            .context("failed to remove the avatar picture")?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// The persona's stored picture, as PNG bytes.
-    pub async fn avatar_picture(&self, persona: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let persona = persona.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT picture FROM persona_avatars WHERE persona = ?1 AND picture IS NOT NULL",
-                [persona],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("failed to read the avatar picture")
         })
         .await
     }
@@ -1951,8 +2038,10 @@ impl Store {
         &self,
         session_id: &str,
         answer: &str,
+        answers: &[String],
     ) -> Result<RouteAnswer, StoreError> {
         let answer = answer.to_string();
+        let answers = answers.to_vec();
         self.with_session(session_id, move |conn, session_id| {
             let tx = transaction(conn)?;
             let Some(binding) = read_pending_ask(&tx, session_id)? else {
@@ -1986,28 +2075,11 @@ impl Store {
                     },
                 },
             )?;
-            if let Some(answered) =
-                record_ask_answer(&tx, session_id, binding.ask_message_id, &answer)?
-            {
-                // The answer resolves a raised ask on the raising session's own
-                // stream: the surfaced Ask block the user saw is now answered,
-                // so a client that replays from the start (or is connected and
-                // polls) sees the resolved form and stops offering the live
-                // question. The messages row was updated above; this is the
-                // matching durable event.
-                append_event(
-                    &tx,
-                    session_id,
-                    "answered ask",
-                    &Event::Message {
-                        at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
-                        message: Message {
-                            role: Role::Assistant,
-                            block: answered,
-                        },
-                    },
-                )?;
-            }
+            // The answer resolves a raised ask on the raising session's own
+            // stream: the surfaced Ask block the user saw is now answered, so a
+            // client that replays from the start (or is connected and polls)
+            // sees the resolved form and stops offering the live question.
+            record_ask_answer(&tx, session_id, binding.ask_message_id, &answer, &answers)?;
             tx.execute(
                 "DELETE FROM pending_asks WHERE session_id = ?1",
                 [session_id],
@@ -2015,6 +2087,48 @@ impl Store {
             .context("failed to clear the pending ask")?;
             tx.commit().context("failed to commit the routed answer")?;
             Ok(RouteAnswer::Routed { leaf_id })
+        })
+        .await
+    }
+
+    /// The ask the session's thread ends in, while it has no answer.
+    pub async fn open_ask(&self, session_id: &str) -> Result<Option<Ask>, StoreError> {
+        self.with_session(session_id, move |conn, session_id| {
+            Ok(read_open_ask(conn, session_id)?.map(|(_, ask)| ask))
+        })
+        .await
+    }
+
+    /// Answers the ask the session's thread ends in, in one transaction: the
+    /// answer's text is appended to the thread for the session's model to
+    /// read, and the answer to each question is recorded on the ask. Returns
+    /// false when the thread does not end in an unanswered ask.
+    pub async fn answer_open_ask(
+        &self,
+        session_id: &str,
+        answer: &str,
+        answers: &[String],
+    ) -> Result<bool, StoreError> {
+        let answer = answer.to_string();
+        let answers = answers.to_vec();
+        self.with_session(session_id, move |conn, session_id| {
+            let tx = transaction(conn)?;
+            let Some((ask_id, _)) = read_open_ask(&tx, session_id)? else {
+                return Ok(false);
+            };
+            insert_message(
+                &tx,
+                session_id,
+                &Message {
+                    role: Role::User,
+                    block: Block::Text {
+                        text: answer.clone(),
+                    },
+                },
+            )?;
+            record_ask_answer(&tx, session_id, ask_id, &answer, &answers)?;
+            tx.commit().context("failed to commit the answered ask")?;
+            Ok(true)
         })
         .await
     }
@@ -2032,21 +2146,7 @@ impl Store {
         let marker = marker.to_string();
         self.with_session(session_id, move |conn, session_id| {
             let tx = transaction(conn)?;
-            let last = tx.query_row(
-                "SELECT block FROM messages WHERE session_id = ?1 AND archived = 0
-                 ORDER BY id DESC LIMIT 1",
-                params![session_id],
-                |row| row.get::<_, String>(0),
-            );
-            let last = match last {
-                Ok(raw) => raw,
-                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
-            let last: Block =
-                serde_json::from_str(&last).context("failed to parse the last message block")?;
-            let is_unanswered_ask = matches!(&last, Block::Ask { answer: None, .. });
-            if !is_unanswered_ask {
+            if read_open_ask(&tx, session_id)?.is_none() {
                 return Ok(false);
             }
             // A raised question binds this session to its direct child; the
@@ -2092,6 +2192,11 @@ impl Store {
             .context("failed to delete the session's pending asks")?;
             tx.execute("DELETE FROM tree_files WHERE root_id = ?1", [&id])
                 .context("failed to delete the tree's files")?;
+            tx.execute(
+                "DELETE FROM decisions WHERE session_id = ?1 OR root_id = ?1",
+                [&id],
+            )
+            .context("failed to delete the session's decisions")?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", [&id])
                 .context("failed to delete session")?;
             tx.commit().context("failed to commit session removal")?;
@@ -2749,6 +2854,139 @@ impl Store {
     /// Runs `f` on the shared connection after checking the MCP server row
     /// exists, so writes fail with `McpServerNotFound` instead of silently
     /// succeeding.
+    /// Stores a secret's value, or replaces the value of one that exists.
+    /// A replaced secret keeps its creation time and its uses.
+    pub async fn set_secret(
+        &self,
+        name: &str,
+        value: &str,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        let name = name.to_string();
+        let value = value.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO secrets (name, value, created_at_secs, updated_at_secs)
+                 VALUES (?1, ?2, ?3, ?3)
+                 ON CONFLICT(name) DO UPDATE SET value = ?2, updated_at_secs = ?3",
+                params![name, value, now_secs],
+            )
+            .context("failed to store the secret")?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Every secret by name, without its value.
+    pub async fn list_secrets(&self) -> Result<Vec<SecretInfo>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, created_at_secs, updated_at_secs, last_used_at_secs, uses
+                     FROM secrets ORDER BY name",
+                )
+                .context("failed to prepare the secret list query")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(SecretInfo {
+                        name: row.get(0)?,
+                        created_at_secs: row.get(1)?,
+                        updated_at_secs: row.get(2)?,
+                        last_used_at_secs: row.get(3)?,
+                        uses: row.get(4)?,
+                    })
+                })
+                .context("failed to query the secrets")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .context("failed to read a secret row")
+        })
+        .await
+    }
+
+    pub async fn secret_names(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .list_secrets()
+            .await?
+            .into_iter()
+            .map(|secret| secret.name)
+            .collect())
+    }
+
+    pub async fn delete_secret(&self, name: &str) -> Result<(), StoreError> {
+        let name = name.to_string();
+        self.with_conn(move |conn| {
+            let deleted = conn
+                .execute("DELETE FROM secrets WHERE name = ?1", [&name])
+                .context("failed to delete the secret")?;
+            if deleted == 0 {
+                return Err(anyhow::Error::new(StoreError::SecretNotFound { name }));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The values of the named secrets, for one tool call, and a use counted
+    /// on each. An unknown name fails the whole call with `SecretNotFound`
+    /// and counts nothing.
+    /// The value of secret `name`, without counting a use: for a read the
+    /// control plane makes for the reader, such as a pull request's state.
+    pub async fn secret_value(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let name = name.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT value FROM secrets WHERE name = ?1",
+                [&name],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to read the secret")
+        })
+        .await
+    }
+
+    pub async fn use_secrets(
+        &self,
+        names: &[String],
+        now_secs: i64,
+    ) -> Result<SecretEnv, StoreError> {
+        let names: Vec<String> = names.to_vec();
+        self.with_conn(move |conn| {
+            let tx = transaction(conn)?;
+            let mut env = BTreeMap::new();
+            for name in names {
+                if env.contains_key(&name) {
+                    continue;
+                }
+                let value: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM secrets WHERE name = ?1",
+                        [&name],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("failed to read the secret")?;
+                let Some(value) = value else {
+                    return Err(anyhow::Error::new(StoreError::SecretNotFound { name }));
+                };
+                tx.execute(
+                    "UPDATE secrets SET uses = uses + 1, last_used_at_secs = ?1 WHERE name = ?2",
+                    params![now_secs, name],
+                )
+                .context("failed to count the secret's use")?;
+                env.insert(name, value);
+            }
+            tx.commit().context("failed to commit the secrets' use")?;
+            Ok(SecretEnv(env))
+        })
+        .await
+    }
+
+    /// A redactor over every stored value.
+    pub async fn redactor(&self) -> Result<Redactor, StoreError> {
+        self.with_conn(move |conn| stored_redactor(conn)).await
+    }
+
     async fn with_mcp_server<T, F>(&self, name: &str, f: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
@@ -2761,6 +2999,19 @@ impl Store {
         })
         .await
     }
+}
+
+fn stored_redactor(conn: &rusqlite::Connection) -> Result<Redactor, anyhow::Error> {
+    let mut stmt = conn
+        .prepare_cached("SELECT name, value FROM secrets")
+        .context("failed to prepare the secret values query")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .context("failed to query the secret values")?;
+    let secrets = rows
+        .collect::<Result<Vec<(String, String)>, _>>()
+        .context("failed to read a secret value")?;
+    Ok(Redactor::new(secrets))
 }
 
 fn transaction(
@@ -2781,6 +3032,151 @@ fn append_event(
     )
     .with_context(|| format!("failed to append {label} event"))?;
     Ok(conn.last_insert_rowid())
+}
+
+/// A decision's columns, in the order `decision_from_row` reads them.
+const DECISION_COLUMNS: &str =
+    "id, root_id, session_id, title, why, options_considered, files, made, state, created_at_ms";
+
+/// Inserts a decision of `session_id` in its session's tree, and appends the
+/// event that carries it. A decision made with the reader is settled when it
+/// is made, so it starts kept.
+fn insert_decision(
+    tx: &rusqlite::Transaction,
+    session_id: &str,
+    decision: &NewDecision,
+) -> Result<Decision, anyhow::Error> {
+    let root_id: String = tx
+        .query_row(
+            "SELECT owner_id FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .context("failed to read the decision's tree")?;
+    let state = match decision.made {
+        DecisionMade::Alone => DecisionState::Open,
+        DecisionMade::WithReader => DecisionState::Kept,
+    };
+    let created_at_ms = bosun_common::time::unix_ms(SystemTime::now());
+    tx.execute(
+        "INSERT INTO decisions (root_id, session_id, title, why, options_considered, files, made, state, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            root_id,
+            session_id,
+            decision.title,
+            decision.why,
+            serde_json::to_string(&decision.options_considered)?,
+            serde_json::to_string(&decision.files)?,
+            decision.made.as_str(),
+            state.as_str(),
+            created_at_ms as i64,
+        ],
+    )
+    .context("failed to insert the decision")?;
+    let recorded = Decision {
+        id: tx.last_insert_rowid(),
+        root_id,
+        session_id: session_id.to_string(),
+        title: decision.title.clone(),
+        why: decision.why.clone(),
+        options_considered: decision.options_considered.clone(),
+        files: decision.files.clone(),
+        made: decision.made,
+        state,
+        created_at_ms,
+        moves: DecisionMoves::of(decision.made, state),
+    };
+    append_decision_event(tx, &recorded)?;
+    Ok(recorded)
+}
+
+fn append_decision_event(
+    tx: &rusqlite::Transaction,
+    decision: &Decision,
+) -> Result<i64, anyhow::Error> {
+    append_event(
+        tx,
+        &decision.session_id,
+        "decision",
+        &Event::Decision {
+            at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
+            decision: decision.clone(),
+        },
+    )
+}
+
+/// The decisions the reader made by answering `questions`: one for each
+/// question when the reader answered them one by one, else one for the whole
+/// ask with the answer's text.
+fn answered_decisions(
+    questions: &[bosun_common::ask::Question],
+    answer: &str,
+    answers: &[String],
+) -> Vec<NewDecision> {
+    let decision = |questions: &[&bosun_common::ask::Question], why: &str| NewDecision {
+        title: bosun_common::crew::clip(
+            &questions
+                .iter()
+                .map(|question| question.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            MAX_TITLE_CHARS,
+        ),
+        why: why.to_string(),
+        options_considered: questions
+            .iter()
+            .flat_map(|question| question.options.iter().map(|option| option.label.clone()))
+            .collect(),
+        files: Vec::new(),
+        made: DecisionMade::WithReader,
+    };
+    if answers.len() == questions.len() {
+        questions
+            .iter()
+            .zip(answers)
+            .map(|(question, answer)| decision(&[question], answer))
+            .collect()
+    } else {
+        vec![decision(&questions.iter().collect::<Vec<_>>(), answer)]
+    }
+}
+
+fn read_decision(conn: &rusqlite::Connection, id: i64) -> Result<Option<Decision>, anyhow::Error> {
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT {DECISION_COLUMNS} FROM decisions WHERE id = ?1"
+        ))
+        .context("failed to prepare the decision query")?;
+    let mut rows = stmt.query([id]).context("failed to query the decision")?;
+    match rows.next().context("failed to read the decision row")? {
+        Some(row) => Ok(Some(decision_from_row(row)?)),
+        None => Ok(None),
+    }
+}
+
+fn decision_from_row(row: &rusqlite::Row) -> Result<Decision, anyhow::Error> {
+    let list = |index: usize| -> Result<Vec<String>, anyhow::Error> {
+        let text: String = row.get(index)?;
+        serde_json::from_str(&text).context("failed to parse a decision's list")
+    };
+    let made: DecisionMade = serde_json::from_value(Value::String(row.get(7)?))
+        .context("failed to parse a decision's maker")?;
+    let state: DecisionState = serde_json::from_value(Value::String(row.get(8)?))
+        .context("failed to parse a decision's state")?;
+    Ok(Decision {
+        id: row.get(0)?,
+        root_id: row.get(1)?,
+        session_id: row.get(2)?,
+        title: row.get(3)?,
+        why: row.get(4)?,
+        options_considered: list(5)?,
+        files: list(6)?,
+        made,
+        state,
+        created_at_ms: row.get::<_, i64>(9)? as u64,
+        moves: DecisionMoves::of(made, state),
+    })
 }
 
 /// A session's columns, in the order `session_from_row` reads them: one place
@@ -2831,6 +3227,21 @@ fn insert_message(
     session_id: &str,
     message: &Message,
 ) -> Result<i64, anyhow::Error> {
+    Ok(insert_stored_message(tx, session_id, message.clone())?.0)
+}
+
+/// Appends one message row and its event, and returns the row's id with the
+/// message as stored. A tool result is stored with each secret value
+/// replaced, so neither the transcript, its events nor the model's requests
+/// hold a value.
+fn insert_stored_message(
+    tx: &rusqlite::Transaction,
+    session_id: &str,
+    mut message: Message,
+) -> Result<(i64, Message), anyhow::Error> {
+    if let Block::ToolResult { content, .. } = &mut message.block {
+        stored_redactor(tx)?.redact_value(content);
+    }
     tx.execute(
         "INSERT INTO messages (session_id, role, block) VALUES (?1, ?2, ?3)",
         params![
@@ -2850,7 +3261,7 @@ fn insert_message(
             message: message.clone(),
         },
     )?;
-    Ok(message_id)
+    Ok((message_id, message))
 }
 
 /// The one clear cut both callers run in their transaction: the marker row, the
@@ -2999,50 +3410,41 @@ fn read_pending_ask(
     }
 }
 
-/// Records the user's answer on the surfaced Ask block the binding names.
-/// Compaction archives the block's row but never deletes it, so the update
-/// always finds it; a block that is no longer an ask, or one that already
-/// carries an answer, is left alone. Returns the answered block so the caller
-/// can append a durable answered-ask event, which replays as the ask's
-/// resolved form on the raising session's stream.
+/// Records the user's answer on the Ask block in row `message_id`, and appends
+/// the answered ask as a durable event, which replays as the ask's resolved
+/// form on the session's stream. Compaction archives the block's row but never
+/// deletes it, so the update always finds it; a block that is no longer an
+/// ask, or one that already carries an answer, is left alone.
 fn record_ask_answer(
-    conn: &rusqlite::Connection,
+    tx: &rusqlite::Transaction,
     session_id: &str,
     message_id: i64,
     answer: &str,
-) -> Result<Option<Block>, anyhow::Error> {
-    let row = conn.query_row(
+    answers: &[String],
+) -> Result<(), anyhow::Error> {
+    let row = tx.query_row(
         "SELECT block FROM messages WHERE id = ?1 AND session_id = ?2",
         params![message_id, session_id],
         |row| row.get::<_, String>(0),
     );
     let raw = match row {
         Ok(raw) => raw,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     let block: Block = serde_json::from_str(&raw).context("failed to parse message block")?;
-    let Block::Ask {
-        message,
-        options,
-        child_id,
-        answer: recorded,
-        origin,
-    } = block
-    else {
-        return Ok(None);
+    let Block::Ask(ask @ Ask { answer: None, .. }) = block else {
+        return Ok(());
     };
-    if recorded.is_some() {
-        return Ok(None);
+    for decision in answered_decisions(&ask.questions, answer, answers) {
+        insert_decision(tx, session_id, &decision)?;
     }
-    let answered = Block::Ask {
-        message,
-        options,
-        child_id,
+    let answered = Block::Ask(Ask {
         answer: Some(answer.to_string()),
-        origin,
-    };
-    conn.execute(
+        answers: answers.to_vec(),
+        ..ask
+    });
+    tx.execute(
         "UPDATE messages SET block = ?1 WHERE id = ?2 AND session_id = ?3",
         params![
             serde_json::to_string(&answered).context("failed to serialize the answered ask")?,
@@ -3051,7 +3453,44 @@ fn record_ask_answer(
         ],
     )
     .context("failed to record the ask answer")?;
-    Ok(Some(answered))
+    append_event(
+        tx,
+        session_id,
+        "answered ask",
+        &Event::Message {
+            at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
+            message: Message {
+                role: Role::Assistant,
+                block: answered,
+            },
+        },
+    )?;
+    Ok(())
+}
+
+/// The ask the session's thread ends in, with its row id, while it has no
+/// answer.
+fn read_open_ask(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Option<(i64, Ask)>, anyhow::Error> {
+    let last = conn.query_row(
+        "SELECT id, block FROM messages WHERE session_id = ?1 AND archived = 0
+         ORDER BY id DESC LIMIT 1",
+        params![session_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    );
+    let (id, raw) = match last {
+        Ok(last) => last,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let block: Block =
+        serde_json::from_str(&raw).context("failed to parse the last message block")?;
+    Ok(match block {
+        Block::Ask(ask @ Ask { answer: None, .. }) => Some((id, ask)),
+        _ => None,
+    })
 }
 
 /// Runs `f` against the shared connection on a blocking thread, converting the
@@ -3301,6 +3740,7 @@ fn mcp_server_secret_from_row(row: &rusqlite::Row) -> Result<McpServerSecret, an
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use bosun_common::ask::Question;
     use bosun_common::session::ActivityPhase;
     use serde_json::json;
     use tempfile::tempdir;
@@ -3421,15 +3861,16 @@ mod tests {
         assert_eq!(
             tables,
             [
+                "decisions",
                 "events",
                 "mcp_servers",
-                "merged_lanes",
                 "messages",
                 "model_calls",
                 "pending_asks",
-                "persona_avatars",
                 "push_key",
                 "push_subscriptions",
+                "reader",
+                "secrets",
                 "sessions",
                 "skill_packages",
                 "skill_references",
@@ -3502,46 +3943,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merged_lanes_keep_one_record_per_head_and_age_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let lane = |branch: &str, at: i64| MergedLane {
-            branch: branch.into(),
-            pr: Some(60),
-            title: Some("Back off".into()),
-            commits: 2,
-            merged_at_secs: at,
-        };
-        store
-            .record_merged_lane("p", "aaa", &lane("fix", 100))
-            .await
-            .unwrap();
-        store
-            .record_merged_lane("p", "aaa", &lane("fix", 150))
-            .await
-            .unwrap();
-        store
-            .record_merged_lane("p", "bbb", &lane("docs", 200))
-            .await
-            .unwrap();
-        store
-            .record_merged_lane("q", "ccc", &lane("other", 200))
-            .await
+    async fn open_drops_the_unused_tables_of_an_older_database() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE merged_lanes (project TEXT NOT NULL, branch TEXT NOT NULL);
+                 CREATE TABLE persona_avatars (persona TEXT PRIMARY KEY, seed TEXT NOT NULL);",
+            )
             .unwrap();
 
-        let merged = store.merged_lanes("p", 0).await.unwrap();
-        assert_eq!(merged, vec![lane("docs", 200), lane("fix", 100)]);
-        assert_eq!(
-            store.merged_lanes("p", 101).await.unwrap(),
-            vec![lane("docs", 200)]
-        );
+        let store = Store::open(&path).unwrap();
 
-        store.prune_merged_lanes(150).await.unwrap();
-        assert_eq!(
-            store.merged_lanes("p", 0).await.unwrap(),
-            vec![lane("docs", 200)]
-        );
-        assert_eq!(store.merged_lanes("q", 0).await.unwrap().len(), 1);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+                 AND name IN ('merged_lanes', 'persona_avatars')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(store);
     }
 
     #[tokio::test]
@@ -4116,6 +4541,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_overviews_active_time_skips_a_dropped_wake() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("s1")).await.unwrap();
+        for (at_ms, phase) in [
+            (1_000, ActivityPhase::WakeStarted),
+            (
+                2_000,
+                ActivityPhase::WakeDropped {
+                    reason: "blocked".into(),
+                },
+            ),
+        ] {
+            store
+                .append_event("s1", &Event::Activity { at_ms, phase })
+                .await
+                .unwrap();
+        }
+        let overview = store.session_overview("s1").await.unwrap();
+        assert_eq!(overview.active_at_ms, Some(1_000));
+        assert_eq!(
+            overview.activity.map(|activity| activity.at_ms),
+            Some(2_000)
+        );
+    }
+
+    #[tokio::test]
     async fn an_overview_says_what_a_session_is_doing() {
         let dir = tempdir().unwrap();
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
@@ -4170,13 +4622,12 @@ mod tests {
             .append_message(
                 "s1",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "which?".into(),
-                    options: vec![],
+                &Block::Ask(Ask {
                     child_id: None,
                     answer: None,
                     origin: None,
-                },
+                    ..Ask::new(vec![Question::plain("which?", vec![])])
+                }),
             )
             .await
             .unwrap();
@@ -4687,13 +5138,15 @@ mod tests {
             .append_message(
                 "original",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "which branch?".into(),
-                    options: vec!["main".into(), "pane".into()],
+                &Block::Ask(Ask {
                     child_id: None,
                     answer: None,
                     origin: None,
-                },
+                    ..Ask::new(vec![Question::plain(
+                        "which branch?",
+                        vec!["main".into(), "pane".into()],
+                    )])
+                }),
             )
             .await
             .unwrap();
@@ -4710,7 +5163,7 @@ mod tests {
         // The answer lands while the fork's clone runs, and the store rewrites
         // the block in place: the fork must carry the block the read saw, not
         // the row as it stands at copy time.
-        store.route_answer("original", "main").await.unwrap();
+        store.route_answer("original", "main", &[]).await.unwrap();
 
         let copied = store
             .fork_session(&session("fork"), "original", &source.window)
@@ -4727,7 +5180,7 @@ mod tests {
                     .unwrap()
                     .into_iter()
                     .find_map(|(_, message)| match message.block {
-                        Block::Ask { answer, .. } => Some(answer),
+                        Block::Ask(Ask { answer, .. }) => Some(answer),
                         _ => None,
                     })
                     .expect("the session holds the question")
@@ -5728,13 +6181,15 @@ mod tests {
     /// The surfaced Ask block a root records when it passes a child's
     /// question to the user.
     fn surfaced_ask(child_id: &str, question: &str) -> Block {
-        Block::Ask {
-            message: question.into(),
-            options: vec!["yes".into(), "no".into()],
+        Block::Ask(Ask {
             child_id: Some(child_id.into()),
             answer: None,
             origin: None,
-        }
+            ..Ask::new(vec![Question::plain(
+                question,
+                vec!["yes".into(), "no".into()],
+            )])
+        })
     }
 
     #[tokio::test]
@@ -5830,13 +6285,15 @@ mod tests {
             .append_message(
                 "root-1",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "may I push?".into(),
-                    options: vec!["yes".into(), "no".into()],
+                &Block::Ask(Ask {
                     child_id: Some("mid-1".into()),
                     answer: None,
                     origin: Some("leaf-1".into()),
-                },
+                    ..Ask::new(vec![Question::plain(
+                        "may I push?",
+                        vec!["yes".into(), "no".into()],
+                    )])
+                }),
             )
             .await
             .unwrap();
@@ -5846,7 +6303,7 @@ mod tests {
             .unwrap();
 
         let routed = store
-            .route_answer("root-1", "yes, push to main")
+            .route_answer("root-1", "yes, push to main", &[])
             .await
             .unwrap();
         assert_eq!(
@@ -5882,12 +6339,12 @@ mod tests {
         let ask = root_messages
             .iter()
             .find_map(|(_, message)| match &message.block {
-                Block::Ask {
+                Block::Ask(Ask {
                     child_id: Some(child_id),
                     answer,
                     origin,
                     ..
-                } if child_id == "mid-1" => Some((answer, origin)),
+                }) if child_id == "mid-1" => Some((answer, origin)),
                 _ => None,
             })
             .expect("the surfaced ask block exists");
@@ -5898,7 +6355,7 @@ mod tests {
         );
         assert!(store.get_pending_ask("root-1").await.unwrap().is_none());
         assert_eq!(
-            store.route_answer("root-1", "again").await.unwrap(),
+            store.route_answer("root-1", "again", &[]).await.unwrap(),
             RouteAnswer::NoBinding,
             "a second answer routes nowhere"
         );
@@ -5922,11 +6379,11 @@ mod tests {
             2,
             "the raised ask replays as its surface and its answered form"
         );
-        let Block::Ask {
+        let Block::Ask(Ask {
             answer: second,
             origin,
             ..
-        } = ask_events[1]
+        }) = ask_events[1]
         else {
             unreachable!("a filtered ask block");
         };
@@ -5950,10 +6407,406 @@ mod tests {
         store.create_session(&session("root-1")).await.unwrap();
 
         assert_eq!(
-            store.route_answer("root-1", "hello").await.unwrap(),
+            store.route_answer("root-1", "hello", &[]).await.unwrap(),
             RouteAnswer::NoBinding
         );
         assert!(store.messages("root-1", false).await.unwrap().is_empty());
+    }
+
+    fn two_questions() -> Vec<Question> {
+        vec![
+            Question::plain("Which database?", vec!["Postgres".into(), "SQLite".into()]),
+            Question::plain("Ship today?", vec!["Yes".into(), "No".into()]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn answering_an_open_ask_appends_its_text_and_records_each_answer() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        assert!(
+            !store.answer_open_ask("root-1", "x", &[]).await.unwrap(),
+            "a thread with no ask has nothing to answer"
+        );
+        store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Ask(Ask::new(two_questions())),
+            )
+            .await
+            .unwrap();
+        let open = store
+            .open_ask("root-1")
+            .await
+            .unwrap()
+            .expect("an open ask");
+        assert_eq!(open.questions, two_questions());
+
+        let answers = vec!["Postgres".to_string(), "No".to_string()];
+        assert!(
+            store
+                .answer_open_ask("root-1", "both answers", &answers)
+                .await
+                .unwrap()
+        );
+
+        assert!(store.open_ask("root-1").await.unwrap().is_none());
+        let messages = store.messages("root-1", false).await.unwrap();
+        let Block::Ask(ask) = &messages[0].1.block else {
+            panic!("the ask stays first");
+        };
+        assert_eq!(ask.answer.as_deref(), Some("both answers"));
+        assert_eq!(ask.answers, answers);
+        assert!(
+            matches!(&messages[1].1.block, Block::Text { text } if text == "both answers"),
+            "the session's model reads the answer as its next message"
+        );
+        let events = store.events_after("root-1", 0).await.unwrap();
+        let answered = events.iter().rev().find_map(|(_, event)| match event {
+            Event::Message { message, .. } => Some(&message.block),
+            _ => None,
+        });
+        assert!(
+            matches!(answered, Some(Block::Ask(ask)) if ask.answers == answers),
+            "the answered ask replays after the answer's text: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_routed_answer_records_each_answer_on_the_surfaced_ask() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .create_session(&child_session("leaf-1", "root-1"))
+            .await
+            .unwrap();
+        let ask_id = store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Ask(Ask {
+                    child_id: Some("leaf-1".into()),
+                    ..Ask::new(two_questions())
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .set_pending_ask("root-1", "leaf-1", "leaf-1", "Which database?", ask_id)
+            .await
+            .unwrap();
+        let answers = vec!["SQLite".to_string(), "Yes".to_string()];
+        store
+            .route_answer("root-1", "both answers", &answers)
+            .await
+            .unwrap();
+        let messages = store.messages("root-1", false).await.unwrap();
+        assert!(
+            matches!(&messages[0].1.block, Block::Ask(ask) if ask.answers == answers),
+            "{messages:?}"
+        );
+    }
+
+    fn alone(title: &str) -> NewDecision {
+        NewDecision {
+            title: title.into(),
+            why: "because".into(),
+            options_considered: vec!["the other way".into()],
+            files: vec!["src/lib.rs".into()],
+            made: DecisionMade::Alone,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decision_is_stored_in_its_tree_with_an_event_and_listed_newest_first() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .create_session(&child_session("leaf-1", "root-1"))
+            .await
+            .unwrap();
+        let first = store
+            .record_decision("leaf-1", &alone("first"))
+            .await
+            .unwrap();
+        assert_eq!(first.root_id, "root-1");
+        assert_eq!(first.session_id, "leaf-1");
+        assert_eq!(first.state, DecisionState::Open);
+        assert_eq!(first.files, ["src/lib.rs"]);
+        store
+            .record_decision("root-1", &alone("second"))
+            .await
+            .unwrap();
+
+        let titles: Vec<String> = store
+            .tree_decisions("root-1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|decision| decision.title)
+            .collect();
+        assert_eq!(titles, ["second", "first"]);
+        assert_eq!(
+            store.get_decision(first.id).await.unwrap(),
+            Some(first.clone())
+        );
+        let events = store.events_after("leaf-1", 0).await.unwrap();
+        assert!(
+            matches!(events.last(), Some((_, Event::Decision { decision, at_ms: Some(_) })) if *decision == first),
+            "{events:?}"
+        );
+        assert!(store.tree_decisions("leaf-1").await.unwrap().is_empty());
+        assert!(matches!(
+            store.record_decision("gone", &alone("x")).await,
+            Err(StoreError::SessionNotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_decisions_state_moves_only_where_its_state_allows() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        let decision = store
+            .record_decision("root-1", &alone("first"))
+            .await
+            .unwrap();
+        let kept = store
+            .set_decision_state(decision.id, DecisionState::Kept)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&kept, DecisionStateChange::Changed(d) if d.state == DecisionState::Kept),
+            "{kept:?}"
+        );
+        assert_eq!(
+            store
+                .set_decision_state(decision.id, DecisionState::Kept)
+                .await
+                .unwrap(),
+            DecisionStateChange::Refused {
+                from: DecisionState::Kept
+            }
+        );
+        assert!(matches!(
+            store
+                .set_decision_state(decision.id, DecisionState::Changed)
+                .await
+                .unwrap(),
+            DecisionStateChange::Changed(_)
+        ));
+        assert_eq!(
+            store
+                .get_decision(decision.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            DecisionState::Changed
+        );
+        let events = store.events_after("root-1", 0).await.unwrap();
+        assert!(
+            matches!(events.last(), Some((_, Event::Decision { decision, .. })) if decision.state == DecisionState::Changed),
+            "the change replays as an event: {events:?}"
+        );
+        assert_eq!(
+            store
+                .set_decision_state(9_999, DecisionState::Kept)
+                .await
+                .unwrap(),
+            DecisionStateChange::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_a_decision_writes_its_state_and_the_roots_message_together() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .create_session(&child_session("leaf-1", "root-1"))
+            .await
+            .unwrap();
+        let decision = store
+            .record_decision("leaf-1", &alone("first"))
+            .await
+            .unwrap();
+
+        let change = store
+            .change_decision(decision.id, "do the other way")
+            .await
+            .unwrap();
+        let DecisionStateChange::Changed(changed) = change else {
+            panic!("{change:?}");
+        };
+        assert_eq!(changed.state, DecisionState::Changed);
+        assert!(!changed.moves.can_change);
+        let messages = store.messages("root-1", true).await.unwrap();
+        assert!(
+            matches!(&messages.last().unwrap().1.block, Block::Text { text } if *text == change_message(&changed, "do the other way")),
+            "{messages:?}"
+        );
+        assert!(store.messages("leaf-1", true).await.unwrap().is_empty());
+
+        assert_eq!(
+            store.change_decision(decision.id, "again").await.unwrap(),
+            DecisionStateChange::Refused {
+                from: DecisionState::Changed
+            }
+        );
+        assert_eq!(
+            store.messages("root-1", true).await.unwrap().len(),
+            messages.len(),
+            "a refused change sends nothing"
+        );
+        assert_eq!(
+            store.change_decision(9_999, "x").await.unwrap(),
+            DecisionStateChange::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_question_is_cut_to_a_decisions_title() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Ask(Ask::new(vec![Question::plain(
+                    "q".repeat(MAX_TITLE_CHARS + 50),
+                    vec![],
+                )])),
+            )
+            .await
+            .unwrap();
+        store.answer_open_ask("root-1", "yes", &[]).await.unwrap();
+        let decisions = store.tree_decisions("root-1").await.unwrap();
+        assert_eq!(decisions[0].title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[tokio::test]
+    async fn every_decision_is_listed_and_those_made_alone_are_counted_since_a_time() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store.create_session(&session("root-2")).await.unwrap();
+        let before = bosun_common::time::unix_ms(SystemTime::now()) - 1;
+        let kept = store.record_decision("root-1", &alone("a")).await.unwrap();
+        store.record_decision("root-1", &alone("b")).await.unwrap();
+        store.record_decision("root-2", &alone("c")).await.unwrap();
+        store
+            .record_decision(
+                "root-2",
+                &NewDecision {
+                    made: DecisionMade::WithReader,
+                    ..alone("d")
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .set_decision_state(kept.id, DecisionState::Kept)
+            .await
+            .unwrap();
+        let all = store.all_decisions().await.unwrap();
+        let titles: Vec<&str> = all.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["d", "c", "b", "a"]);
+        assert!(
+            !all[3].moves.needs_reader,
+            "the kept decision reads back kept"
+        );
+        assert_eq!(store.decisions_alone_since_ms(before).await.unwrap(), 3);
+        assert_eq!(
+            store
+                .decisions_alone_since_ms(kept.created_at_ms + 60_000)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answered_question_is_a_decision_made_with_the_reader() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Ask(Ask::new(two_questions())),
+            )
+            .await
+            .unwrap();
+        let answers = vec!["Postgres".to_string(), "No".to_string()];
+        store
+            .answer_open_ask("root-1", "both answers", &answers)
+            .await
+            .unwrap();
+        let decisions = store.tree_decisions("root-1").await.unwrap();
+        let made: Vec<(&str, &str, DecisionMade, DecisionState)> = decisions
+            .iter()
+            .map(|d| (d.title.as_str(), d.why.as_str(), d.made, d.state))
+            .collect();
+        assert_eq!(
+            made,
+            [
+                (
+                    "Ship today?",
+                    "No",
+                    DecisionMade::WithReader,
+                    DecisionState::Kept
+                ),
+                (
+                    "Which database?",
+                    "Postgres",
+                    DecisionMade::WithReader,
+                    DecisionState::Kept
+                ),
+            ]
+        );
+        assert_eq!(decisions[1].options_considered, ["Postgres", "SQLite"]);
+    }
+
+    #[tokio::test]
+    async fn a_routed_answer_in_words_is_one_decision_made_with_the_reader() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-1")).await.unwrap();
+        store
+            .create_session(&child_session("leaf-1", "root-1"))
+            .await
+            .unwrap();
+        let ask_id = store
+            .append_message(
+                "root-1",
+                Role::Assistant,
+                &Block::Ask(Ask {
+                    child_id: Some("leaf-1".into()),
+                    ..Ask::new(two_questions())
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .set_pending_ask("root-1", "leaf-1", "leaf-1", "Which database?", ask_id)
+            .await
+            .unwrap();
+        store
+            .route_answer("root-1", "SQLite, and not today", &[])
+            .await
+            .unwrap();
+        let decisions = store.tree_decisions("root-1").await.unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].title, "Which database?\nShip today?");
+        assert_eq!(decisions[0].why, "SQLite, and not today");
+        assert_eq!(decisions[0].made, DecisionMade::WithReader);
     }
 
     #[tokio::test]
@@ -5982,7 +6835,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.route_answer("root-1", "yes").await.unwrap(),
+            store.route_answer("root-1", "yes", &[]).await.unwrap(),
             RouteAnswer::LeafGone {
                 leaf_id: "gone-leaf".into()
             }
@@ -5998,7 +6851,10 @@ mod tests {
             "the answer is not appended to the root: {root_messages:?}"
         );
         assert!(
-            matches!(&root_messages[0].1.block, Block::Ask { answer: None, .. }),
+            matches!(
+                &root_messages[0].1.block,
+                Block::Ask(Ask { answer: None, .. })
+            ),
             "the surfaced ask of a gone leaf keeps no answer"
         );
         assert!(
@@ -6055,7 +6911,7 @@ mod tests {
             "the rejection clears the raise so the next message is not routed"
         );
         assert_eq!(
-            store.route_answer("root-1", "yes").await.unwrap(),
+            store.route_answer("root-1", "yes", &[]).await.unwrap(),
             RouteAnswer::NoBinding,
             "after a rejection the next message is a new instruction, not an answer"
         );
@@ -6070,13 +6926,15 @@ mod tests {
             .append_message(
                 "root-1",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "which approach?".into(),
-                    options: vec!["a".into(), "b".into()],
+                &Block::Ask(Ask {
                     child_id: None,
                     answer: None,
                     origin: None,
-                },
+                    ..Ask::new(vec![Question::plain(
+                        "which approach?",
+                        vec!["a".into(), "b".into()],
+                    )])
+                }),
             )
             .await
             .unwrap();
@@ -6128,13 +6986,12 @@ mod tests {
             .append_message(
                 "root-1",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "done?".into(),
-                    options: vec![],
+                &Block::Ask(Ask {
                     child_id: None,
                     answer: Some("yes".into()),
                     origin: None,
-                },
+                    ..Ask::new(vec![Question::plain("done?", vec![])])
+                }),
             )
             .await
             .unwrap();
@@ -7460,5 +8317,249 @@ mod tests {
                 .as_deref(),
             Some("boom")
         );
+    }
+
+    fn shell_result(id: &str, content: Value) -> Message {
+        Message {
+            role: Role::User,
+            block: Block::ToolResult {
+                id: id.to_string(),
+                name: "shell".to_string(),
+                is_error: false,
+                content,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn the_readers_seen_time_is_none_until_set_and_then_replaced() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        assert_eq!(store.reader_seen_at_ms().await.unwrap(), None);
+        store.set_reader_seen_at_ms(1_000).await.unwrap();
+        store.set_reader_seen_at_ms(2_000).await.unwrap();
+        assert_eq!(store.reader_seen_at_ms().await.unwrap(), Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn the_cost_since_a_time_sums_only_the_calls_recorded_after_it() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
+        for (started_at_secs, cost) in [(9, 1.0), (10, 2.0), (11, 4.0), (12, 8.0)] {
+            conn.execute(
+                "INSERT INTO model_calls (session_id, model, provider, kind, cost, started_at_secs)
+                 VALUES ('a', 'm', 'p', 'completion', ?1, ?2)",
+                params![cost, started_at_secs],
+            )
+            .unwrap();
+        }
+        assert_eq!(store.cost_since_ms(10_000).await.unwrap(), 12.0);
+        assert_eq!(store.cost_since_ms(10_500).await.unwrap(), 12.0);
+        assert_eq!(store.cost_since_ms(99_000).await.unwrap(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_secret_is_set_listed_without_its_value_replaced_and_removed() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+
+        store
+            .set_secret("GITHUB_TOKEN", "ghp_first_value", 100)
+            .await
+            .unwrap();
+        store
+            .set_secret("CRATES_TOKEN", "cio_value_1234", 110)
+            .await
+            .unwrap();
+        let listed = store.list_secrets().await.unwrap();
+        assert_eq!(
+            listed,
+            [
+                SecretInfo {
+                    name: "CRATES_TOKEN".into(),
+                    created_at_secs: 110,
+                    updated_at_secs: 110,
+                    last_used_at_secs: None,
+                    uses: 0,
+                },
+                SecretInfo {
+                    name: "GITHUB_TOKEN".into(),
+                    created_at_secs: 100,
+                    updated_at_secs: 100,
+                    last_used_at_secs: None,
+                    uses: 0,
+                },
+            ]
+        );
+        let text = serde_json::to_string(&listed).unwrap();
+        assert!(!text.contains("ghp_first_value"));
+        assert!(!text.contains("cio_value_1234"));
+
+        store
+            .set_secret("GITHUB_TOKEN", "ghp_second_value", 200)
+            .await
+            .unwrap();
+        let replaced = store.list_secrets().await.unwrap();
+        assert_eq!(replaced[1].created_at_secs, 100);
+        assert_eq!(replaced[1].updated_at_secs, 200);
+        assert_eq!(
+            store
+                .use_secrets(&["GITHUB_TOKEN".to_string()], 300)
+                .await
+                .unwrap()
+                .0["GITHUB_TOKEN"],
+            "ghp_second_value"
+        );
+
+        store.delete_secret("GITHUB_TOKEN").await.unwrap();
+        assert_eq!(store.secret_names().await.unwrap(), ["CRATES_TOKEN"]);
+        let error = store.delete_secret("GITHUB_TOKEN").await.unwrap_err();
+        assert!(matches!(error, StoreError::SecretNotFound { name } if name == "GITHUB_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn using_secrets_returns_their_values_and_counts_each_use() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store
+            .set_secret("A_TOKEN", "value-aaaa", 100)
+            .await
+            .unwrap();
+        store
+            .set_secret("B_TOKEN", "value-bbbb", 100)
+            .await
+            .unwrap();
+
+        let env = store
+            .use_secrets(&["A_TOKEN".to_string(), "A_TOKEN".to_string()], 150)
+            .await
+            .unwrap();
+        assert_eq!(
+            env.0,
+            BTreeMap::from([("A_TOKEN".to_string(), "value-aaaa".to_string())])
+        );
+        store
+            .use_secrets(&["A_TOKEN".to_string()], 160)
+            .await
+            .unwrap();
+
+        let listed = store.list_secrets().await.unwrap();
+        assert_eq!(
+            (listed[0].uses, listed[0].last_used_at_secs),
+            (2, Some(160))
+        );
+        assert_eq!((listed[1].uses, listed[1].last_used_at_secs), (0, None));
+    }
+
+    #[tokio::test]
+    async fn reading_a_secret_value_counts_no_use() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store
+            .set_secret("A_TOKEN", "value-aaaa", 100)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.secret_value("A_TOKEN").await.unwrap().as_deref(),
+            Some("value-aaaa")
+        );
+        assert_eq!(store.secret_value("GHOST").await.unwrap(), None);
+        assert_eq!(store.list_secrets().await.unwrap()[0].uses, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_secret_fails_the_use_and_counts_nothing() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store
+            .set_secret("A_TOKEN", "value-aaaa", 100)
+            .await
+            .unwrap();
+
+        let error = store
+            .use_secrets(&["A_TOKEN".to_string(), "GHOST".to_string()], 150)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, StoreError::SecretNotFound { name } if name == "GHOST"));
+        assert_eq!(store.list_secrets().await.unwrap()[0].uses, 0);
+    }
+
+    #[tokio::test]
+    async fn a_tool_result_is_stored_with_each_secret_value_replaced() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("a")).await.unwrap();
+        store
+            .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
+            .await
+            .unwrap();
+        let output = json!({ "output": "token=ghp_value123\n", "exit_code": 0 });
+        let redacted = json!({ "output": "token=[secret GITHUB_TOKEN]\n", "exit_code": 0 });
+
+        store
+            .append_tool_call(
+                "a",
+                "c1",
+                "shell",
+                &json!({ "command": "echo $GITHUB_TOKEN" }),
+            )
+            .await
+            .unwrap();
+        store
+            .complete_tool_call("a", "c1", &output, false)
+            .await
+            .unwrap();
+        let (_, stored) = store
+            .append_tool_result("a", &shell_result("c1", output.clone()), Vec::new())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&stored.block, Block::ToolResult { content, .. } if content == &redacted),
+            "{stored:?}"
+        );
+        let (_, stored) = store
+            .append_message_as_stored("a", Role::User, &shell_result("c2", output.clone()).block)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&stored.block, Block::ToolResult { content, .. } if content == &redacted),
+            "{stored:?}"
+        );
+
+        assert_eq!(
+            store.tool_calls("a").await.unwrap()[0].result,
+            Some(redacted.clone())
+        );
+        let messages = store.messages("a", false).await.unwrap();
+        for (_, message) in &messages {
+            let Block::ToolResult { content, .. } = &message.block else {
+                panic!("only tool results were stored");
+            };
+            assert_eq!(content, &redacted);
+        }
+        let events = store.events_after("a", 0).await.unwrap();
+        let text = serde_json::to_string(&events).unwrap();
+        assert!(text.contains("[secret GITHUB_TOKEN]"));
+        assert!(
+            !text.contains("ghp_value123"),
+            "an event carries the value: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_redactor_holds_every_stored_value() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store
+            .set_secret("A_TOKEN", "value-aaaa", 100)
+            .await
+            .unwrap();
+
+        let redactor = store.redactor().await.unwrap();
+
+        assert_eq!(redactor.redact_text("x value-aaaa"), "x [secret A_TOKEN]");
     }
 }

@@ -3,6 +3,8 @@
 **Date:** 2026-09-21
 **Author:** Raghav
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane, the vendored mermaid bundle and `/ui/mermaid.min.js` are removed, and so are the terminal client and its `mermaid-text` rendering.
+
 ## Context
 
 A model answers in markdown, and the transcript carries that text to every client: the store and the event stream hold text, and each client renders it itself. Neither client renders anything but markdown. The terminal client draws into a ratatui frame (`cmd/bosun/src/markdown.rs`) and has no rasteriser, no image protocol and no terminal-capability detection. The web pane is one embedded HTML file (`crates/bosun-control/src/ui/index.html`) with no build step, no asset directory, no `Content-Security-Policy`, and no `innerHTML` anywhere: model text reaches the DOM as `textContent` and `createTextNode` only.

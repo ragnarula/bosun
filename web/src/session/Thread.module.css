@@ -1,0 +1,167 @@
+.thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.you {
+  align-self: flex-end;
+  max-width: 80%;
+  padding: 10px 14px;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--color-text);
+  color: var(--color-on-dark);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.post {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.avatar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 14px;
+  background: var(--color-text);
+  color: var(--color-on-dark);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.postBody {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.author {
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.fold {
+  min-width: 0;
+}
+
+.foldSummary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-muted);
+  font-size: var(--text-md);
+  text-align: left;
+  cursor: pointer;
+}
+
+.chevron {
+  flex: 0 0 auto;
+  width: 12px;
+}
+
+.foldText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.foldNote {
+  color: var(--color-faint);
+}
+
+.foldBody {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: var(--space-1) 0 var(--space-1) 6px;
+  padding-left: 14px;
+  border-left: 1px solid var(--color-border-soft);
+}
+
+.calls {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.target,
+.path {
+  color: var(--color-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.added {
+  color: var(--color-green);
+}
+
+.removed {
+  color: var(--color-red);
+}
+
+.diff {
+  margin: var(--space-1) 0;
+  padding: var(--space-2) var(--space-3);
+  overflow-x: auto;
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 18px;
+}
+
+.question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 14px var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+.questionHead {
+  color: var(--color-accent);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.part {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.options {
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+.answer {
+  color: var(--color-text-soft);
+  font-weight: 600;
+}
+
+.note {
+  margin: 0;
+  color: var(--color-faint);
+  font-size: var(--text-md);
+  text-align: center;
+}

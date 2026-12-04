@@ -2,7 +2,7 @@
 cp_url = "http://127.0.0.1:8090"
 node_name = "node-1"
 # work_dir = "work"
-# The launch directory; lets `bosun dev` browse this repository.
+# The launch directory; lets a session start in this repository.
 browse_roots = ["."]
 
 # The node auto-updates to the control plane's version when one is available.

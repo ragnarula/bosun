@@ -4,3 +4,8 @@
 /work
 /settings/local.toml
 /deploy/dev/.env
+/web/node_modules
+/web/dist
+/web/test-results
+/web/playwright-report
+/web/src/api/types.ts

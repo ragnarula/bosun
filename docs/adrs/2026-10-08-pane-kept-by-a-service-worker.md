@@ -5,6 +5,10 @@
 
 > Superseded in part by `2026-11-12-client-api.md`: the list the pane keeps in `localStorage` is the reply of `GET /api/v1/trees`, kept under `bosun.trees`, instead of `GET /sessions`.
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane, `/sw.js` and `/manifest.webmanifest` are removed. The push routes stay in the client API.
+
+> Superseded by `2026-12-04-front-end-kept-by-a-service-worker.md`: the React front end's worker keeps the same rules (the network answers first within 5 seconds, the worker answers only the front end's own paths, and it runs in a secure context only). It keeps the build's shell at install and other hashed files on their first load, and has no build check, because the build's file names carry their content's hash.
+
 ## Context
 
 The web pane is the control plane's browser client. `crates/bosun-control/src/ui.rs` embeds the page, its stylesheet, its modules, its fonts and the mermaid bundle, and serves the page and the modules `no-store` (see `2026-09-29-pane-as-embedded-modules.md`). Nothing of the pane is kept on the device between loads, so the browser shows its own error page when the control plane cannot be reached. Every response carries `X-Bosun-Version`.

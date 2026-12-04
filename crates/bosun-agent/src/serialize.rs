@@ -1,3 +1,5 @@
+use bosun_common::ask::Ask;
+use bosun_common::ask::render_questions;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
 use bosun_common::session::Message;
@@ -277,17 +279,9 @@ fn anthropic_message(message: &Message, ask_recipient: AskRecipient) -> Value {
             "name": name,
             "input": args,
         }),
-        (
-            _,
-            Block::Ask {
-                message: ask,
-                child_id,
-                answer,
-                ..
-            },
-        ) => json!({
+        (_, Block::Ask(ask)) => json!({
             "type": "text",
-            "text": ask_text(ask_recipient, child_id.as_deref(), ask, answer.as_deref())
+            "text": ask_text(ask_recipient, ask)
         }),
         (_, Block::Summary { text }) => json!({ "type": "text", "text": text }),
         (
@@ -351,17 +345,9 @@ fn openai_message(message: &Message, ask_recipient: AskRecipient) -> Value {
             "content": null,
             "tool_calls": [openai_tool_call(id, name, args)],
         }),
-        (
-            _,
-            Block::Ask {
-                message: ask,
-                child_id,
-                answer,
-                ..
-            },
-        ) => json!({
+        (_, Block::Ask(ask)) => json!({
             "role": message.role.as_str(),
-            "content": ask_text(ask_recipient, child_id.as_deref(), ask, answer.as_deref())
+            "content": ask_text(ask_recipient, ask)
         }),
         (_, Block::Summary { text }) => {
             json!({ "role": message.role.as_str(), "content": text })
@@ -437,12 +423,6 @@ fn authored_event_text(child_id: &str, kind: ChildEventKind, text: &str) -> Stri
     }
 }
 
-/// An ask as provider text. The recipient is who the question is for: the
-/// user when the thread belongs to a root session, the session's parent when
-/// it belongs to a child session. A raised ask names the direct child whose
-/// question it carries, so the session reading it knows which child it can
-/// message to answer, deny, or cancel the question; a recorded answer is
-/// included, so a later wake sees the question was resolved.
 /// The text a cleared-context marker carries. It names the reason and the
 /// fresh start, and not the instructions: those stand in the transcript as the
 /// row the session continues from, and repeating them would say the same thing
@@ -453,20 +433,24 @@ pub(crate) fn cleared_text(reason: &str) -> String {
     format!("context cleared: {reason} · continuing from a fresh prompt")
 }
 
-fn ask_text(
-    recipient: AskRecipient,
-    child_id: Option<&str>,
-    ask: &str,
-    answer: Option<&str>,
-) -> String {
-    let mut text = match child_id {
+/// An ask as provider text. The recipient is who the question is for: the
+/// user when the thread belongs to a root session, the session's parent when
+/// it belongs to a child session. A raised ask names the direct child whose
+/// question it carries, so the session reading it knows which child it can
+/// message to answer, deny, or cancel the question; its recorded answer is
+/// included, so a later wake sees the question was resolved.
+fn ask_text(recipient: AskRecipient, ask: &Ask) -> String {
+    let questions = render_questions(&ask.questions);
+    let mut text = match &ask.child_id {
         Some(child_id) => format!(
-            "[question to {}, from child {child_id}] {ask}",
+            "[question to {}, from child {child_id}] {questions}",
             recipient.as_str()
         ),
-        None => format!("[question to {}] {ask}", recipient.as_str()),
+        None => format!("[question to {}] {questions}", recipient.as_str()),
     };
-    if let Some(answer) = answer {
+    // The answer to the session's own question follows it as a user message,
+    // so only a passed-on question shows its answer here.
+    if let (Some(answer), Some(_)) = (&ask.answer, &ask.child_id) {
         text.push_str(&format!("\n[user answered: {answer}]"));
     }
     text
@@ -474,6 +458,8 @@ fn ask_text(
 
 #[cfg(test)]
 mod tests {
+    use bosun_common::ask::Question;
+
     use super::*;
 
     fn sample_messages() -> Vec<Message> {
@@ -517,13 +503,7 @@ mod tests {
             },
             Message {
                 role: Role::User,
-                block: Block::Ask {
-                    message: "continue?".into(),
-                    options: vec!["yes".into()],
-                    child_id: None,
-                    answer: None,
-                    origin: None,
-                },
+                block: Block::Ask(Ask::new(vec![Question::plain("continue?", vec![])])),
             },
             Message {
                 role: Role::Assistant,
@@ -764,13 +744,15 @@ mod tests {
     fn a_bound_ask_names_its_child_and_a_plain_ask_does_not() {
         let ask = |child_id: Option<&str>| Message {
             role: Role::Assistant,
-            block: Block::Ask {
-                message: "may I push?".into(),
-                options: vec!["yes".into(), "no".into()],
+            block: Block::Ask(Ask {
                 child_id: child_id.map(String::from),
                 answer: None,
                 origin: None,
-            },
+                ..Ask::new(vec![Question::plain(
+                    "may I push?",
+                    vec!["yes".into(), "no".into()],
+                )])
+            }),
         };
 
         let anthropic = |message: &Message| {
@@ -779,13 +761,13 @@ mod tests {
         assert_eq!(
             anthropic(&ask(Some("child-1"))),
             json!({ "messages": [
-                { "type": "text", "text": "[question to user, from child child-1] may I push?" }
+                { "type": "text", "text": "[question to user, from child child-1] may I push?\n- yes\n- no" }
             ] })
         );
         assert_eq!(
             anthropic(&ask(None)),
             json!({ "messages": [
-                { "type": "text", "text": "[question to user] may I push?" }
+                { "type": "text", "text": "[question to user] may I push?\n- yes\n- no" }
             ] })
         );
 
@@ -796,7 +778,7 @@ mod tests {
             openai(&ask(Some("child-1"))),
             json!([{
                 "role": "assistant",
-                "content": "[question to user, from child child-1] may I push?"
+                "content": "[question to user, from child child-1] may I push?\n- yes\n- no"
             }])
         );
     }
@@ -808,13 +790,12 @@ mod tests {
         // instead of dangling.
         let message = Message {
             role: Role::Assistant,
-            block: Block::Ask {
-                message: "may I push?".into(),
-                options: vec!["yes".into()],
+            block: Block::Ask(Ask {
                 child_id: Some("child-1".into()),
                 answer: Some("yes, push to main".into()),
                 origin: None,
-            },
+                ..Ask::new(vec![Question::plain("may I push?", vec!["yes".into()])])
+            }),
         };
 
         let anthropic = anthropic_messages("", std::slice::from_ref(&message), AskRecipient::User);
@@ -822,7 +803,7 @@ mod tests {
             anthropic,
             json!({ "messages": [{
                 "type": "text",
-                "text": "[question to user, from child child-1] may I push?\n[user answered: yes, push to main]"
+                "text": "[question to user, from child child-1] may I push?\n- yes\n[user answered: yes, push to main]"
             }] })
         );
         let openai = openai_messages("", std::slice::from_ref(&message), AskRecipient::User);
@@ -830,7 +811,7 @@ mod tests {
             openai,
             json!([{
                 "role": "assistant",
-                "content": "[question to user, from child child-1] may I push?\n[user answered: yes, push to main]"
+                "content": "[question to user, from child child-1] may I push?\n- yes\n[user answered: yes, push to main]"
             }])
         );
     }
@@ -841,20 +822,22 @@ mod tests {
         // resumed child reads its own question as addressed to the parent.
         let ask = Message {
             role: Role::Assistant,
-            block: Block::Ask {
-                message: "may I push?".into(),
-                options: vec!["yes".into(), "no".into()],
+            block: Block::Ask(Ask {
                 child_id: None,
                 answer: None,
                 origin: None,
-            },
+                ..Ask::new(vec![Question::plain(
+                    "may I push?",
+                    vec!["yes".into(), "no".into()],
+                )])
+            }),
         };
 
         let anthropic = anthropic_messages("", std::slice::from_ref(&ask), AskRecipient::Parent);
         assert_eq!(
             anthropic,
             json!({ "messages": [
-                { "type": "text", "text": "[question to parent] may I push?" }
+                { "type": "text", "text": "[question to parent] may I push?\n- yes\n- no" }
             ] })
         );
         let openai = openai_messages("", std::slice::from_ref(&ask), AskRecipient::Parent);
@@ -862,7 +845,7 @@ mod tests {
             openai,
             json!([{
                 "role": "assistant",
-                "content": "[question to parent] may I push?"
+                "content": "[question to parent] may I push?\n- yes\n- no"
             }])
         );
     }
@@ -1249,6 +1232,23 @@ mod tests {
         assert_eq!(
             plain[..plain.len() - 1],
             with_context[..with_context.len() - 1]
+        );
+    }
+
+    #[test]
+    fn the_answer_to_a_sessions_own_ask_is_not_repeated_on_the_ask() {
+        // The answer follows the ask as the next user message.
+        let message = Message {
+            role: Role::Assistant,
+            block: Block::Ask(Ask {
+                answer: Some("yes".into()),
+                ..Ask::new(vec![Question::plain("may I push?", vec![])])
+            }),
+        };
+        let anthropic = anthropic_messages("", std::slice::from_ref(&message), AskRecipient::User);
+        assert_eq!(
+            anthropic["messages"][0]["text"],
+            "[question to user] may I push?"
         );
     }
 }

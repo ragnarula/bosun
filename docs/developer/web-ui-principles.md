@@ -4,7 +4,7 @@ The rules the web pane must follow. They exist so the pane works on a phone, one
 
 ## Keep input low friction
 
-Easy data entry. Prefer choices over text: buttons, chips, selectors, recent items. Do not put a text field anywhere except the chat box.
+Easy data entry. Prefer choices over text: buttons, chips, selectors, recent items. Do not put a text field anywhere except the chat box. The one exception is a search box for finding work.
 
 ## Work one handed
 

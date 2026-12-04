@@ -1,0 +1,54 @@
+/* The design's colours, type, spacing and radii. Components read these
+   rather than literal values. */
+:root {
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --color-bg: #f5f6f8;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f9fafb;
+  --color-selected: #f1f2f5;
+  --color-text: #12161c;
+  --color-text-soft: #3b424d;
+  --color-muted: #555e6b;
+  --color-faint: #6b7280;
+  --color-border: #cdd2d9;
+  --color-border-soft: #e2e5ea;
+  --color-accent: #c2410c;
+  --color-accent-strong: #9a3412;
+  --color-on-dark: #ffffff;
+  --color-on-dark-soft: #e5e7eb;
+  --color-blue: #1d4ed8;
+  --color-green: #15803d;
+  --color-green-soft: #e7f5ec;
+  --color-red: #b91c1c;
+  --color-red-soft: #fdecec;
+
+  --color-state-needs-you: #f5a524;
+  --color-state-working: #14b8a6;
+  --color-state-idle: #9ca3af;
+  --color-state-stopped: #c4c9d0;
+  --color-state-down: #be123c;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-title: 28px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  --touch-target: 44px;
+  --sidebar-width: 272px;
+  --tab-bar-height: 64px;
+}

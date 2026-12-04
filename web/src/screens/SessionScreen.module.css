@@ -1,0 +1,23 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+.note {
+  margin: 0;
+  color: var(--color-faint);
+  font-size: var(--text-md);
+}

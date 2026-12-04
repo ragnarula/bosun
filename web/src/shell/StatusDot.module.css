@@ -1,0 +1,31 @@
+.dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+}
+
+.needs_you {
+  background: var(--color-state-needs-you);
+}
+
+.working {
+  background: var(--color-state-working);
+}
+
+.waiting {
+  border: 1.5px solid var(--color-state-working);
+}
+
+.idle {
+  border: 1.5px solid var(--color-state-idle);
+}
+
+.stopped {
+  background: var(--color-state-stopped);
+}
+
+.down {
+  border-radius: 2px;
+  background: var(--color-state-down);
+}

@@ -5,6 +5,10 @@ listen_addr = "127.0.0.1:8090"
 # nudge = true  # append the loop's [harness nudge] message when a turn ends
 #               # with prose and no tool call; false leaves that wake waiting
 #               # for the operator
+# cors_origins = ["tauri://localhost"]  # other origins that may call /api/v1;
+#                                       # empty allows the same origin only
+# parked_after_days = 3  # days a quiet tree stays "to review" before Work
+#                        # shows it as parked
 
 # Models are the provider entries personas bind to by name. The api_key may be
 # a literal or an `env:VAR` reference read at boot.

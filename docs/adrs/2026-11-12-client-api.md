@@ -3,6 +3,18 @@
 **Date:** 2026-11-12
 **Author:** Raghav
 
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane is removed, with `/ui`, `/ui/...`, `/manifest.webmanifest`, `/sw.js` and `POST /api/v1/viewport-report`. `RESERVED_PATH_PREFIXES` holds `/api/`, `/node/` and `/assets/`, and the OAuth callback also refuses `/`, the front end's built files and its client-side routes. A path outside `/api/` and `/node/` that no route serves belongs to the React front end, which serves its file or its page.
+
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the project map is removed, with `/api/v1/projects`, `/api/v1/projects/{id}`, `/api/v1/projects/{id}/events` and `ProjectFrame`. Those paths answer `not_found`.
+
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: persona avatars are removed. A `Member` and a spawn's `Party::Persona` have no `avatar`, the avatar routes answer `not_found`, and `ApiBytes` and `invalid_body` are removed with the avatar upload, the one route that read a raw body.
+
+> Extended under `2026-12-03-api-first-one-binary-react-front-end.md`, where the control plane holds every rule a client would otherwise compute: `CrewView` carries `cost`, the summed cost of every member from `tree_cost`, which `tree_cards` also uses. The crew stream sends a `cost` frame after each `members` frame that changes it.
+
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the terminal client is removed, with `bosun open` and `bosun list`. The crew stream and its frame rules stand for any client.
+
+> Extended under `2026-12-03-api-first-one-binary-react-front-end.md`: `CreateSessionRequest.node` is optional. With none, the control plane picks the up node with the fewest sessions that have not stopped, the first name on a tie, and answers `no_node_available` (409) when no node is up. A `dir` source names a folder on one node, so with no `node` it answers `folder_needs_node` (400).
+
 ## Context
 
 A session tree is a root session and the sessions it spawned, at any depth. Every member carries the root's id in `sessions.owner_id` and its parent's id in `parent_id`. The store keeps each session's durable events in the `events` table, ordered by one `seq` across all sessions, and serves each session row with an overview: cost, newest activity, `asking` and task counts (`2026-10-08-crew-state-for-clients.md`). The root's task list is `sessions.todos`. Each loop broadcasts its live output on `state.loops.subscribe(id)`.

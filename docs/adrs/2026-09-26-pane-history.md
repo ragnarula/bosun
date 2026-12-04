@@ -3,6 +3,8 @@
 **Date:** 2026-09-26
 **Author:** Raghav
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane and its `#s=` history entries are removed.
+
 ## Context
 
 The web pane (`crates/bosun-control/src/ui/index.html`) shows the session list and, over it, one open session. The pane is one embedded HTML file: `crates/bosun-control/src/ui.rs` serves it with `include_str!` at the two fixed paths `crates/bosun-control/src/api.rs` registers, `/` and `/ui`, with no build step and no client-side router. The session API is JSON under `/sessions`, with the id in the path.

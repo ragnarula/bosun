@@ -1,0 +1,40 @@
+.search {
+  display: flex;
+  flex: 1 1 240px;
+  align-items: center;
+  max-width: 320px;
+  height: var(--touch-target);
+  padding: 0 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface);
+}
+
+.search:focus-within {
+  outline: 2px solid var(--color-blue);
+  outline-offset: 1px;
+}
+
+.search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--color-text);
+  /* 16px keeps a phone from zooming in on focus. */
+  font-size: var(--text-lg);
+}
+
+/* The start box and the Since you left card share a row once both fit. */
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-4) var(--space-5);
+}
+
+.top > :first-child {
+  flex: 999 1 520px;
+  min-width: 0;
+}

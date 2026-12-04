@@ -215,6 +215,51 @@ impl GitHubClient {
             .with_context(|| format!("failed to read GitHub's answer for {path}"))
     }
 
+    /// The same client, sending `token` instead of its own.
+    pub fn with_token(&self, token: String) -> Self {
+        Self {
+            token: Some(token),
+            ..self.clone()
+        }
+    }
+
+    /// POSTs `body` to an API path and reads the JSON answer. A status other
+    /// than success is an error that carries GitHub's `message`, such as "A
+    /// pull request already exists".
+    pub async fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}{path}", self.api_base);
+        let request = self
+            .client
+            .post(&url)
+            .header("user-agent", GITHUB_USER_AGENT)
+            .json(body);
+        let request = match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        };
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("failed to reach GitHub for {path}"))?;
+        let status = response.status();
+        let answer: serde_json::Value = response
+            .json()
+            .await
+            .with_context(|| format!("failed to read GitHub's answer for {path}"))?;
+        if !status.is_success() {
+            let message = answer["errors"][0]["message"]
+                .as_str()
+                .or(answer["message"].as_str())
+                .unwrap_or_default();
+            anyhow::bail!("GitHub answered {status} for {path}: {message}");
+        }
+        Ok(answer)
+    }
+
     /// Sends a GET and returns the response, or a [`SkillsFetchError`] when
     /// the request itself failed to complete.
     async fn send(&self, url: &str) -> Result<reqwest::Response, SkillsFetchError> {

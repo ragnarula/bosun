@@ -34,42 +34,38 @@ cargo test -p bosun --test e2e -- --ignored --nocapture
 The test uses temp directories and cleans up after itself; it does not touch a
 real deployment.
 
-## Browser Tests
+## Component Tests
+
+Vitest and React Testing Library test the front end's modules and components.
+A component test names its DOM with `// @vitest-environment happy-dom` at its
+top. The tests sit beside the code in `web/src` as `*.test.ts` or `*.test.tsx`:
+
+```bash
+cd web
+npm test
+```
+
+## Browser Checks
 
 The browser test boots the real control-plane router on a temporary store
-seeded with sessions, then runs `crates/bosun-control/tests/browser/pane.py`,
-which drives the web pane with Playwright in a phone-sized Chromium. It needs
-`python3` with the `playwright` package and Playwright's Chromium, so it is
+seeded with sessions. The router serves the front end that `cargo build`
+embeds. The test then runs the pinned `playwright test` from
+`web/node_modules` with `BOSUN_BASE_URL` set to the router's address. Playwright Test runs each check
+in `web/e2e/` twice: in a phone-sized and in a laptop-sized Chromium. The test
+needs Playwright's Chromium, which `npm ci` does not download, so it is
 `#[ignore]`d and runs on demand:
 
 ```bash
-# Once per machine
-python3 -m pip install --user playwright
-python3 -m playwright install chromium
+# Once per machine, and after Playwright is upgraded
+cd web && npx playwright install chromium
 
 cargo test -p bosun-control --test browser -- --ignored --nocapture
 ```
 
-Each check prints `PASS` or `FAIL`, and the test fails when any check fails.
-When Chromium cannot be started, most often because Playwright or its Chromium
-is missing, the script prints the error and the install commands above, and
-the test fails saying so. The script expects the sessions
-`tests/browser.rs` seeds, so it runs only against the server that test starts.
-Run it after any change to the pane.
-
-Chromium differs from iOS Safari in three ways the pane handles itself, and the
-script makes Chromium behave like Safari so the checks can see the pane's own
-handling. It turns scroll anchoring off, so inserting older messages would
-move the lines on screen. It takes the hidden session list out of the document
-and puts it back, so the list loses its scroll while another screen shows. It
-replaces the visual viewport with a stub that reports a keyboard, a viewport
-offset and a document scroll, so the checks can see how the pane fits the
-screen to the keyboard. The stub is a model, not Safari. It does not model a
-second reveal scroll, events that arrive only at the end of the keyboard's
-movement, or a scale other than 1, and the checks do not cover the pane's zoom
-guard or its `100dvh` height. The viewport report in
-`docs/adrs/2026-09-29-one-screen-in-the-document.md` is how a phone's own
-numbers are read.
+Playwright prints each check, and the test fails when any check fails or when
+Chromium cannot start. The checks expect the sessions `tests/browser.rs`
+seeds, so they run only against the server that test starts. Run them after
+any change to the front end.
 
 ## Debugging a Failing Test
 

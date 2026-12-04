@@ -982,6 +982,7 @@ mod tests {
                 "run-1",
                 "shell",
                 &serde_json::json!({ "command": "sleep 30" }),
+                &bosun_common::secrets::SecretEnv::default(),
             )
             .await
             .expect("the shell should start");
@@ -1021,6 +1022,7 @@ mod tests {
             "run-1",
             "shell",
             &serde_json::json!({ "command": "sleep 30" }),
+            &bosun_common::secrets::SecretEnv::default(),
         )
         .await
         .expect("the shell should start");
@@ -1056,6 +1058,7 @@ mod tests {
             "run-2",
             "shell",
             &serde_json::json!({ "command": "echo late" }),
+            &bosun_common::secrets::SecretEnv::default(),
         )
         .await;
         assert!(
@@ -1164,6 +1167,7 @@ mod tests {
                 "run-1",
                 "shell",
                 &serde_json::json!({ "command": "sleep 51" }),
+                &bosun_common::secrets::SecretEnv::default(),
             )
             .await
             .expect("the shell should start");
@@ -1250,6 +1254,7 @@ mod tests {
                         run_id,
                         "shell",
                         &serde_json::json!({ "command": "sleep 72" }),
+                        &bosun_common::secrets::SecretEnv::default(),
                     )
                     .await
                 }

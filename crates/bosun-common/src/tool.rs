@@ -8,6 +8,12 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 
+use crate::ask::MAX_OPTIONS;
+use crate::ask::MAX_QUESTIONS;
+use crate::decision::MAX_DECISION_ENTRIES;
+use crate::decision::MAX_TITLE_CHARS;
+use crate::decision::MAX_WHY_CHARS;
+use crate::secrets::SecretEnv;
 use crate::session::Permission;
 
 /// A persona's `allowed_tools` value that allows every canonical tool.
@@ -30,11 +36,14 @@ pub struct ToolSpec {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ToolOp {
     /// Runs one tool: a JSON tool answers with one `Result`, the `shell` tool
-    /// streams `Event` frames and ends with `Done`.
+    /// streams `Event` frames and ends with `Done`. `env` holds the values
+    /// of the secrets a `shell` call named; no other tool reads it.
     Call {
         run_id: String,
         tool: String,
         args: Value,
+        #[serde(default, skip_serializing_if = "SecretEnv::is_empty")]
+        env: SecretEnv,
     },
     /// Kills the running `shell` named by `run_id`. Always answered with
     /// `Ack`, even for an unknown run id.
@@ -186,8 +195,8 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
     let all = vec![
         ToolSpec {
             name: "shell".into(),
-            description: "Run a command in the session's shell. Output streams until the command exits. Every run has a time limit and is killed when it passes: the default is 600 seconds, and `timeout_secs` raises or lowers it up to 3600. A killed run answers with exit code 124 and says it timed out. Raise the limit for a command you expect to be slow, such as a full build or test suite; do not disable a network call's own timeout and rely on this one.".into(),
-            schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600}},"required":["command"]}),
+            description: "Run a command in the session's shell. Output streams until the command exits. Every run has a time limit and is killed when it passes: the default is 600 seconds, and `timeout_secs` raises or lowers it up to 3600. A killed run answers with exit code 124 and says it timed out. Raise the limit for a command you expect to be slow, such as a full build or test suite; do not disable a network call's own timeout and rely on this one. To use a secret the reader stored, list its name in `secrets` and write `$NAME` in the command: the command gets the value as that environment variable, and you never see it. Any value a result contains comes back as `[secret NAME]`.".into(),
+            schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600},"secrets":{"type":"array","items":{"type":"string"}}},"required":["command"]}),
         },
         ToolSpec {
             name: "file_read".into(),
@@ -216,8 +225,15 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ask".into(),
-            description: "Ask a question with optional choices that ends the turn and waits for an answer. At the root the question reaches the user. In a child session it reaches your parent instead: the parent answers, denies with a reason, or passes the question up, and you wait for the parent's message. To pass one of your child sessions' questions upward, call ask with the child's id from your manifest as child_id and the question as message: the surfaced ask names that child — the session you can message to answer or cancel it — and the user's answer is routed automatically to the session that originally asked, so the answer is never paraphrased on its way back. While a question you raised awaits an answer you may ask nothing else: message the child whose question you raised to cancel it first.".into(),
-            schema: json!({"type":"object","properties":{"message":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"child_id":{"type":"string"}},"required":["message"]}),
+            description: format!("Ask one or more questions that end the turn and wait for the answers. Give each question its `message` and the `options` you offer: each option has a short `label`, a `detail` that says what it costs and gives, and `recommended: true` on the one option you would pick. Ask at most {MAX_QUESTIONS} questions, each with at most {MAX_OPTIONS} options; the reader may also answer in their own words. At the root the questions reach the user. In a child session they reach your parent instead: the parent answers, denies with a reason, or passes them up, and you wait for the parent's message. To pass one of your child sessions' questions upward, call ask with only the child's id from your manifest as child_id: the surfaced ask carries the child's questions and names that child — the session you can message to answer or cancel it — and the user's answer is routed automatically to the session that originally asked, so the answer is never paraphrased on its way back. While a question you raised awaits an answer you may ask nothing else: message the child whose question you raised to cancel it first."),
+            schema: json!({"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":MAX_QUESTIONS,"items":{"type":"object","properties":{"message":{"type":"string"},"options":{"type":"array","maxItems":MAX_OPTIONS,"items":{"type":"object","properties":{"label":{"type":"string"},"detail":{"type":"string"},"recommended":{"type":"boolean"}},"required":["label"]}}},"required":["message"]}},"child_id":{"type":"string"}}}),
+        },
+        // A read-only session keeps this one: the record is kept on the
+        // control plane and changes nothing on the node.
+        ToolSpec {
+            name: "decide".into(),
+            description: format!("Record a key decision you made without asking the reader, so the reader can review it later and keep it or ask for a change. Give the decision as a one-line `title` and the reason as `why`; list the other options you looked at in `options_considered` and the files the decision changes in `files`. The call does not end the turn and asks nothing: carry on with the work. Your instructions and skills say which decisions to record. A title is at most {MAX_TITLE_CHARS} characters, `why` at most {MAX_WHY_CHARS}, and each list at most {MAX_DECISION_ENTRIES} entries."),
+            schema: json!({"type":"object","properties":{"title":{"type":"string","maxLength":MAX_TITLE_CHARS},"why":{"type":"string","maxLength":MAX_WHY_CHARS},"options_considered":{"type":"array","maxItems":MAX_DECISION_ENTRIES,"items":{"type":"string"}},"files":{"type":"array","maxItems":MAX_DECISION_ENTRIES,"items":{"type":"string"}}},"required":["title","why"]}),
         },
         ToolSpec {
             name: "todowrite".into(),
@@ -282,6 +298,15 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
             })
             .collect(),
     }
+}
+
+/// Whether `name` is a canonical tool, one a model may call. The executor's
+/// other operations, such as `git_state`, `git_diff` and `git_push`, are the
+/// control plane's own, and the loop never forwards a model's call to them.
+pub fn is_canonical_tool(name: &str) -> bool {
+    canonical_tools(Permission::ReadWrite)
+        .iter()
+        .any(|tool| tool.name == name)
 }
 
 /// An `allowed_tools` value named tools that are not canonical. Carries the
@@ -382,6 +407,7 @@ mod tests {
                 "grep",
                 "glob",
                 "ask",
+                "decide",
                 "todowrite",
                 "clear_context",
                 "history_read",
@@ -409,6 +435,8 @@ mod tests {
                 "grep",
                 "glob",
                 "ask",
+                // `decide` keeps a record on the control plane only.
+                "decide",
                 "todowrite",
                 // `clear_context` stays: it changes the session's own context
                 // and nothing outside it.
@@ -514,10 +542,17 @@ mod tests {
     }
 
     #[test]
-    fn ask_schema_requires_message_and_makes_child_id_optional() {
+    fn ask_schema_takes_questions_with_options_and_an_optional_child_id() {
         let tools = canonical_tools(Permission::ReadWrite);
         let ask = tools.iter().find(|tool| tool.name == "ask").unwrap();
-        assert_eq!(ask.schema["required"], json!(["message"]));
+        // A pass-up names only the child, so nothing is required.
+        assert!(ask.schema.get("required").is_none());
+        let question = &ask.schema["properties"]["questions"]["items"];
+        assert_eq!(question["required"], json!(["message"]));
+        assert_eq!(
+            question["properties"]["options"]["items"]["required"],
+            json!(["label"])
+        );
         assert_eq!(
             ask.schema["properties"]["child_id"],
             json!({"type": "string"})
@@ -615,6 +650,30 @@ mod tests {
         );
     }
 
+    /// A node of an earlier release reads a call without `env`, and a call
+    /// with secrets carries their values to the node.
+    #[test]
+    fn a_call_carries_its_env_only_when_it_has_one() {
+        let plain = serde_json::to_value(ToolOp::Call {
+            run_id: "run-1".into(),
+            tool: "shell".into(),
+            args: json!({ "command": "true" }),
+            env: SecretEnv::default(),
+        })
+        .unwrap();
+        assert!(plain.get("env").is_none());
+
+        let call = ToolOp::Call {
+            run_id: "run-1".into(),
+            tool: "shell".into(),
+            args: json!({ "command": "echo $GITHUB_TOKEN" }),
+            env: SecretEnv([("GITHUB_TOKEN".to_string(), "ghp_value123".to_string())].into()),
+        };
+        let json = serde_json::to_value(&call).unwrap();
+        assert_eq!(json["env"], json!({ "GITHUB_TOKEN": "ghp_value123" }));
+        assert_eq!(serde_json::from_value::<ToolOp>(json).unwrap(), call);
+    }
+
     #[test]
     fn tool_ops_and_msgs_round_trip_snake_case() {
         for op in [
@@ -622,6 +681,7 @@ mod tests {
                 run_id: "run-1".into(),
                 tool: "file_read".into(),
                 args: json!({ "path": "a.txt" }),
+                env: SecretEnv::default(),
             },
             ToolOp::Cancel {
                 run_id: "run-2".into(),
@@ -639,6 +699,7 @@ mod tests {
             run_id: "run-1".into(),
             tool: "shell".into(),
             args: json!({}),
+            env: SecretEnv::default(),
         })
         .unwrap();
         assert_eq!(json["op"], "call");

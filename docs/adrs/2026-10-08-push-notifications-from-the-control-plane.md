@@ -5,6 +5,10 @@
 
 > Superseded in part by `2026-11-12-client-api.md`: the push routes are `GET /api/v1/push/key` and `POST` and `DELETE /api/v1/push/subscriptions`. `push::question` reads the root's question with `bosun_common::crew::open_question`, as the crew and the Home cards do. The pane sets the badge from the cards of `GET /api/v1/trees`.
 
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane and its service worker are removed, so no client subscribes. The control plane's keys, subscriptions, routes and sends stand.
+
+> Superseded in part by `2026-12-04-front-end-kept-by-a-service-worker.md`: the React front end subscribes from Setup's "Notifications on this device", its worker shows the notifications, and a notice's `url` is `/work/s/<root>`. A tap navigates an open window there. The badge counts the trees in the `needs_you` group.
+
 ## Context
 
 The reader learns that a session tree needs them only by opening the pane. Home groups trees by what needs the reader, from each session's overview: `asking` says the session's newest message is an unanswered question, and `tasks` counts its task list by status. A child's question reaches the reader through the root, so the root's `asking` is the tree's.

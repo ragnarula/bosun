@@ -1,0 +1,125 @@
+import type {
+  Decision,
+  Member,
+  NodeHealth,
+  TreeCard,
+  TreeDecisions,
+} from "../api/types";
+import type { Platform } from "../platform/platform";
+
+/** A platform that keeps nothing and calls `http://cp.test`. */
+export const testPlatform: Platform = {
+  apiBase: () => "http://cp.test",
+  storage: { get: () => null, set: () => {}, remove: () => {} },
+  notifications: {
+    state: async () => "unsupported",
+    subscribe: async () => "unsupported",
+    unsubscribe: async () => "unsupported",
+  },
+  confirm: () => true,
+  openUrl: () => {},
+  setBadge: () => {},
+};
+
+export function member(id: string, fields: Partial<Member> = {}): Member {
+  return {
+    id,
+    name: id,
+    cost: 0,
+    created_at_secs: 0,
+    dir: "/work/repo",
+    model: "test-model",
+    node: "node-1",
+    permission: "read_write",
+    persona: "coder",
+    session_state: "running",
+    status: { caption: "", state: "working", word: "working" },
+    ...fields,
+  };
+}
+
+/** A machine that is up, idle and on the control plane's version. */
+export function node(
+  name: string,
+  fields: Partial<NodeHealth> = {},
+): NodeHealth {
+  return {
+    name,
+    up: true,
+    last_seen_secs: 0,
+    version: "1.2.0",
+    control_plane_version: "1.2.0",
+    update_status: "up-to-date",
+    sessions: 0,
+    ...fields,
+  };
+}
+
+/** A tree of `root` and `others`, grouped by the root's state. */
+export function tree(
+  root: Member,
+  others: Member[] = [],
+  fields: Partial<TreeCard> = {},
+): TreeCard {
+  return {
+    cost: 0,
+    group: root.status.state === "needs_you" ? "needs_you" : "working",
+    members: [root, ...others],
+    root,
+    tasks: { done: 0, in_progress: 0, total: 0 },
+    node_up: true,
+    active_at_ms: 0,
+    open_decisions: 0,
+    ...fields,
+  };
+}
+
+/** A platform that keeps values in memory, so a test can remount a component
+ * and read back what it stored. */
+export function memoryPlatform(): Platform {
+  const values = new Map<string, string>();
+  return {
+    ...testPlatform,
+    storage: {
+      get: (key) => values.get(key) ?? null,
+      set: (key, value) => void values.set(key, value),
+      remove: (key) => void values.delete(key),
+    },
+  };
+}
+
+/** A tree with no decisions. */
+export const noDecisions: TreeDecisions = {
+  decisions: [],
+  need_you: 0,
+  made_alone: 0,
+};
+
+/** An open decision the lead made alone, with the moves the server gives
+ * that state. */
+export function decision(id: number, fields: Partial<Decision> = {}): Decision {
+  return {
+    id,
+    root_id: "root",
+    session_id: "root",
+    title: `Decision ${id}`,
+    why: `Reason ${id}`,
+    options_considered: [],
+    files: [],
+    made: "alone",
+    state: "open",
+    created_at_ms: Date.now(),
+    needs_reader: true,
+    can_keep: true,
+    can_change: true,
+    ...fields,
+  };
+}
+
+/** The moves the server gives a decision that is kept. */
+export const keptMoves = {
+  state: "kept",
+  needs_reader: false,
+  can_keep: false,
+  can_change: true,
+} as const;

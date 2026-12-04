@@ -1,0 +1,67 @@
+.markdown {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p,
+.markdown ul,
+.markdown ol {
+  margin: var(--space-2) 0;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-lg);
+  line-height: 22px;
+}
+
+.markdown code {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.markdown table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: var(--text-md);
+}
+
+.markdown th,
+.markdown td {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-soft);
+}
+
+.pre {
+  margin: var(--space-2) 0;
+  padding: 10px var(--space-3);
+  overflow-x: auto;
+  border-radius: var(--radius-md);
+  background: var(--color-text);
+  color: var(--color-on-dark-soft);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 18px;
+  white-space: pre;
+}
+
+.pre code {
+  font-size: inherit;
+}
+
+.diagram {
+  margin: var(--space-2) 0;
+  overflow-x: auto;
+}

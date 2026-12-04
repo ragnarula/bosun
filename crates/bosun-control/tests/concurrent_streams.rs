@@ -35,7 +35,6 @@ use bosun_control::api::AppState;
 use bosun_control::api::router;
 use bosun_control::commands::CommandQueue;
 use bosun_control::loops::AgentRegistry;
-use bosun_control::projects::ProjectHub;
 use bosun_control::registry::NodeRegistry;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
@@ -89,6 +88,8 @@ async fn control_plane() -> (SocketAddr, Store, Arc<TunnelRegistry>, tempfile::T
         personas: HashMap::new(),
         default_persona: None,
         oauth_redirect_uri: None,
+        cors_origins: Vec::new(),
+        parked_after_days: 3,
         mcp: Arc::new(bosun_control::mcp_manager::McpManager::new(
             store.clone(),
             bosun_control::mcp_oauth::McpOAuthContext::new(
@@ -103,7 +104,6 @@ async fn control_plane() -> (SocketAddr, Store, Arc<TunnelRegistry>, tempfile::T
             store.clone(),
             None,
         ),
-        projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
     });
     let app = router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -203,6 +203,7 @@ async fn tunnel_read(
             run_id: "run-1".into(),
             tool: "file_read".into(),
             args,
+            env: bosun_common::secrets::SecretEnv::default(),
         },
     )
     .await

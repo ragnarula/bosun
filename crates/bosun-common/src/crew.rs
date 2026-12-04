@@ -5,12 +5,18 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::ask::Ask;
+use crate::ask::Question;
+use crate::decision::Decision;
+use crate::decision::TreeDecisions;
+use crate::decision::tree_decisions;
 use crate::session::ActivityAt;
 use crate::session::ActivityPhase;
 use crate::session::Block;
@@ -26,10 +32,8 @@ use crate::session::SessionState;
 use crate::session::SessionView;
 use crate::session::TaskCounts;
 
-/// The durable line a rejected question leaves in the transcript. Styled as a
-/// user action note by both clients (mirror the literal in
-/// `crates/bosun-control/src/ui/composer.js`); it is read by the session's
-/// model, so the words stay literal and stable.
+/// The durable line a rejected question leaves in the transcript. It is read
+/// by the session's model, so the words stay literal and stable.
 pub const USER_REJECTED_TEXT: &str = "user rejected the question";
 
 /// Thread items kept in memory across the whole tree; the oldest drop when
@@ -61,64 +65,6 @@ pub fn display_name(persona: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
-}
-
-/// What the crew needs of a persona to draw a member's face.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct PersonaLook {
-    pub name: String,
-    pub avatar_seed: String,
-    /// When the persona's uploaded picture was stored, in unix seconds.
-    pub picture_at_secs: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Avatar {
-    /// What the robot is drawn from: the root's persona seed, or a child's
-    /// session id, so two members of one persona look different.
-    pub seed: String,
-    pub picture_url: Option<String>,
-}
-
-fn avatar(session: &Session, persona: &str, personas: &[PersonaLook]) -> Avatar {
-    let look = persona_avatar(persona, personas);
-    match session.parent_id {
-        Some(_) => Avatar {
-            seed: session.id.clone(),
-            ..look
-        },
-        None => look,
-    }
-}
-
-/// The face of persona `persona`: its stored seed, or its name when the
-/// catalog does not list it, and its uploaded picture.
-pub fn persona_avatar(persona: &str, personas: &[PersonaLook]) -> Avatar {
-    let look = personas.iter().find(|look| look.name == persona);
-    Avatar {
-        seed: look.map_or_else(|| persona.to_string(), |look| look.avatar_seed.clone()),
-        picture_url: look.and_then(|look| {
-            look.picture_at_secs.map(|at| {
-                format!(
-                    "/api/v1/personas/{}/avatar?v={at}",
-                    encode_uri_component(&look.name)
-                )
-            })
-        }),
-    }
-}
-
-/// Percent-encodes `text` as JavaScript's `encodeURIComponent` does.
-fn encode_uri_component(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 /// Which ring and colour a member shows.
@@ -355,7 +301,6 @@ pub struct Member {
     /// The persona's name, numbered when the crew has more than one member
     /// of that persona.
     pub name: String,
-    pub avatar: Avatar,
     pub node: String,
     pub dir: String,
     pub model: String,
@@ -425,7 +370,6 @@ pub fn crew_members(
     root_id: &str,
     sessions: &[SessionView],
     default_persona: Option<&str>,
-    personas: &[PersonaLook],
 ) -> Vec<Member> {
     let mut tree: Vec<&SessionView> = sessions
         .iter()
@@ -480,7 +424,6 @@ pub fn crew_members(
                 parent_id: session.parent_id.clone(),
                 persona: persona.clone(),
                 name: name.clone(),
-                avatar: avatar(session, persona, personas),
                 node: session.node.clone(),
                 dir: session.dir.clone(),
                 model: session.model.clone(),
@@ -540,19 +483,20 @@ pub fn open_question(event: &Event, root: &str) -> Option<RootQuestion> {
     let Event::Message { message, .. } = event else {
         return None;
     };
-    let Block::Ask {
-        message,
-        answer: None,
-        origin,
-        child_id,
-        ..
-    } = &message.block
+    let Block::Ask(
+        ask @ Ask {
+            answer: None,
+            origin,
+            child_id,
+            ..
+        },
+    ) = &message.block
     else {
         return None;
     };
     Some(RootQuestion {
         origin: ask_origin(origin.as_deref(), child_id.as_deref(), root).to_string(),
-        message: message.clone(),
+        message: ask.first_message().to_string(),
     })
 }
 
@@ -580,10 +524,9 @@ fn tree_members(
     root_id: &str,
     views: &[SessionView],
     default_persona: Option<&str>,
-    personas: &[PersonaLook],
     question: Option<&RootQuestion>,
 ) -> Vec<Member> {
-    let mut members = crew_members(root_id, views, default_persona, personas);
+    let mut members = crew_members(root_id, views, default_persona);
     let Some(route) =
         question.and_then(|question| question_route(&members, root_id, &question.origin))
     else {
@@ -616,7 +559,7 @@ pub fn sessions_with_status(
     for view in &views {
         let root = view.session.owner_id.as_str();
         if !trees.contains_key(root) {
-            let members = tree_members(root, &views, default_persona, &[], questions.get(root));
+            let members = tree_members(root, &views, default_persona, questions.get(root));
             trees.insert(root, members);
         }
     }
@@ -647,7 +590,11 @@ pub enum TreeGroup {
     NeedsYou,
     /// A member is running or being created.
     Working,
-    Idle,
+    /// Quiet for less than the parked threshold: the reader has work to look
+    /// at.
+    ToReview,
+    /// Quiet for the parked threshold or longer.
+    Parked,
 }
 
 /// The reader's open question in a tree, as a Home card names it.
@@ -671,15 +618,29 @@ pub struct TreeCard {
     pub tasks: TaskCounts,
     /// The summed cost of every member.
     pub cost: f64,
+    /// Whether the root's node is connected and sending heartbeats.
+    pub node_up: bool,
+    /// When the tree last did any work, in unix milliseconds: the newest
+    /// `active_at_ms` of any member, else the root's creation.
+    pub active_at_ms: u64,
+    /// The decisions agents of the tree made without the reader that the
+    /// reader has not yet kept or changed.
+    pub open_decisions: usize,
 }
 
 /// One card per tree whose root `views` holds, newest first. `questions`
-/// holds, by root id, each root's open question.
+/// holds, by root id, each root's open question, `open_decisions` each
+/// root's count of open decisions, and `nodes_up` the names of the nodes that
+/// are up. A quiet tree whose newest activity is
+/// `parked_after_ms` or more before `now_ms` is parked.
 pub fn tree_cards(
     views: &[SessionView],
     default_persona: Option<&str>,
-    personas: &[PersonaLook],
     questions: &HashMap<String, RootQuestion>,
+    open_decisions: &HashMap<String, usize>,
+    nodes_up: &HashSet<String>,
+    now_ms: u64,
+    parked_after_ms: u64,
 ) -> Vec<TreeCard> {
     let mut roots: Vec<&SessionView> = views
         .iter()
@@ -693,7 +654,13 @@ pub fn tree_cards(
         .map(|root| {
             let id = root.session.id.as_str();
             let question = questions.get(id);
-            let members = tree_members(id, views, default_persona, personas, question);
+            let members = tree_members(id, views, default_persona, question);
+            let active_at_ms = views
+                .iter()
+                .filter(|view| view.session.owner_id == id || view.session.id == id)
+                .filter_map(|view| view.overview.active_at_ms)
+                .max()
+                .unwrap_or(root.session.created_at_secs.max(0) as u64 * 1000);
             let group = if root.overview.asking {
                 TreeGroup::NeedsYou
             } else if members.iter().any(|member| {
@@ -703,22 +670,94 @@ pub fn tree_cards(
                 )
             }) {
                 TreeGroup::Working
+            } else if now_ms.saturating_sub(active_at_ms) >= parked_after_ms {
+                TreeGroup::Parked
             } else {
-                TreeGroup::Idle
+                TreeGroup::ToReview
             };
             TreeCard {
                 root: members[0].clone(),
-                cost: members.iter().map(|member| member.cost).sum(),
+                cost: tree_cost(&members),
                 group,
                 question: question.map(|question| TreeQuestion {
                     origin: question.origin.clone(),
                     caption: question_caption(&question.message),
                 }),
                 tasks: root.overview.tasks,
+                node_up: nodes_up.contains(&root.session.node),
+                active_at_ms,
+                open_decisions: open_decisions.get(id).copied().unwrap_or(0),
                 members,
             }
         })
         .collect()
+}
+
+/// Whether `session` matches the reader's search: its summary or prompt
+/// contains `query`, ignoring case. The prompt's first line is the member's
+/// brief, so the brief matches too. A blank query matches every session. A
+/// tree matches when any of its sessions does.
+pub fn session_matches(session: &Session, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    [session.summary.as_deref(), session.prompt.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|text| text.to_lowercase().contains(&needle))
+}
+
+/// What changed since the reader last left the Work list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SinceYouLeft {
+    /// When the reader last left the Work list, in unix milliseconds. None
+    /// until the reader has left it once; the counts then cover all time.
+    pub seen_at_ms: Option<u64>,
+    /// Trees that went quiet since then: to review or parked now, with their
+    /// newest activity after `seen_at_ms`.
+    pub finished: usize,
+    /// Trees that need the reader now.
+    pub need_you: usize,
+    /// Decisions agents made without the reader since then.
+    pub decisions_alone: usize,
+    /// The cost of the model calls recorded since then.
+    pub cost: f64,
+    /// How many quiet days park a tree, so a client can name the rule.
+    pub parked_after_days: u64,
+}
+
+/// What changed since `seen_at_ms` among `cards`. `cost` is the cost of the
+/// model calls recorded since then, and `decisions_alone` the count of
+/// decisions made without the reader since then.
+pub fn since_you_left(
+    cards: &[TreeCard],
+    seen_at_ms: Option<u64>,
+    cost: f64,
+    decisions_alone: usize,
+    parked_after_days: u64,
+) -> SinceYouLeft {
+    let since = seen_at_ms.unwrap_or(0);
+    SinceYouLeft {
+        parked_after_days,
+        seen_at_ms,
+        finished: cards
+            .iter()
+            .filter(|card| matches!(card.group, TreeGroup::ToReview | TreeGroup::Parked))
+            .filter(|card| card.active_at_ms > since)
+            .count(),
+        need_you: cards
+            .iter()
+            .filter(|card| card.group == TreeGroup::NeedsYou)
+            .count(),
+        decisions_alone,
+        cost,
+    }
+}
+
+/// The summed cost of every member of a tree.
+pub fn tree_cost(members: &[Member]) -> f64 {
+    members.iter().map(|member| member.cost).sum()
 }
 
 /// One side of an exchange between the reader and the agents of a tree.
@@ -732,7 +771,6 @@ pub enum Party {
     /// A persona a spawn starts, before the result names the child.
     Persona {
         name: String,
-        avatar: Avatar,
     },
 }
 
@@ -860,12 +898,15 @@ pub enum ItemBody {
     /// question it passes on, and `origin` the leaf that first asked it.
     /// `path` lists the members from the origin to the root.
     Question {
-        message: String,
-        options: Vec<String>,
+        questions: Vec<Question>,
         raised_from: Option<String>,
         origin: Option<String>,
         path: Vec<String>,
+        /// The answer as the asking member received it.
         answer: Option<String>,
+        /// The reader's answer to each question, in order, when the reader
+        /// answered them one by one. Empty otherwise.
+        answers: Vec<String>,
     },
     /// A child's report, question or failure to its parent.
     Report {
@@ -885,6 +926,10 @@ pub enum ItemBody {
     /// The member cleared its context, for the reason it gave.
     Cleared {
         reason: String,
+    },
+    /// A decision of the member, as it stands now.
+    Decision {
+        decision: Decision,
     },
 }
 
@@ -1124,6 +1169,7 @@ pub struct CrewChange {
     pub now: bool,
     pub tasks: bool,
     pub question: bool,
+    pub decisions: bool,
     /// Whether any member's status or session state changed.
     pub members: bool,
 }
@@ -1142,15 +1188,15 @@ pub struct Crew {
     /// Newest change first, from the store: the reducer does not build it.
     pub files: Vec<FileChange>,
     pub now: Option<NowEdit>,
+    /// Read from the store when the crew is built, then kept current by the
+    /// decision events.
+    pub decisions: TreeDecisions,
     /// The tree's session rows, which events keep current between polls.
     #[serde(skip)]
     sessions: Vec<SessionView>,
     /// The members' names, kept in step with `members` by `set_sessions`.
     #[serde(skip)]
     names: Vec<MemberName>,
-    /// The persona catalog's faces, for the persona a spawn names.
-    #[serde(skip)]
-    personas: Vec<PersonaLook>,
     #[serde(skip)]
     question: Option<OpenQuestion>,
     #[serde(skip)]
@@ -1171,6 +1217,7 @@ pub struct CrewQuestion {
     pub path: Vec<String>,
     /// The question's first line, for a one-line notice.
     pub caption: String,
+    pub questions: Vec<Question>,
 }
 
 /// A crew as the client API serves it.
@@ -1185,6 +1232,11 @@ pub struct CrewView {
     pub files: Vec<FileChange>,
     pub now: Option<NowEdit>,
     pub question: Option<CrewQuestion>,
+    /// The tree's decisions with their counts. The open question is not one
+    /// of them: `question` holds it.
+    pub decisions: TreeDecisions,
+    /// The summed cost of every member.
+    pub cost: f64,
 }
 
 /// Live output a member's loop broadcast, which a client adds to the
@@ -1208,6 +1260,9 @@ pub enum CrewFrame<'a> {
     Snapshot(Cow<'a, CrewView>),
     /// Every member of the tree.
     Members(Cow<'a, [Member]>),
+    /// The summed cost of every member, after a `members` frame that
+    /// changed it.
+    Cost(f64),
     /// An item added, or an item an event changed.
     Item(Cow<'a, Item>),
     /// The root's task list.
@@ -1218,6 +1273,8 @@ pub enum CrewFrame<'a> {
     Now(Cow<'a, Option<NowEdit>>),
     /// The reader's open question.
     Question(Option<CrewQuestion>),
+    /// The tree's decisions with their counts.
+    Decisions(Cow<'a, TreeDecisions>),
     Delta(CrewDelta),
     /// The root's session is gone, and the server closes the stream.
     Ended(CrewEnded),
@@ -1229,11 +1286,13 @@ impl CrewFrame<'_> {
         match self {
             CrewFrame::Snapshot(_) => "snapshot",
             CrewFrame::Members(_) => "members",
+            CrewFrame::Cost(_) => "cost",
             CrewFrame::Item(_) => "item",
             CrewFrame::Tasks(_) => "tasks",
             CrewFrame::File(_) => "file",
             CrewFrame::Now(_) => "now",
             CrewFrame::Question(_) => "question",
+            CrewFrame::Decisions(_) => "decisions",
             CrewFrame::Delta(_) => "delta",
             CrewFrame::Ended(_) => "ended",
         }
@@ -1247,11 +1306,13 @@ impl CrewFrame<'static> {
         Some(match event {
             "snapshot" => CrewFrame::Snapshot(Cow::Owned(frame_body(data)?)),
             "members" => CrewFrame::Members(Cow::Owned(frame_body(data)?)),
+            "cost" => CrewFrame::Cost(frame_body(data)?),
             "item" => CrewFrame::Item(Cow::Owned(frame_body(data)?)),
             "tasks" => CrewFrame::Tasks(Cow::Owned(frame_body(data)?)),
             "file" => CrewFrame::File(Cow::Owned(frame_body(data)?)),
             "now" => CrewFrame::Now(Cow::Owned(frame_body(data)?)),
             "question" => CrewFrame::Question(frame_body(data)?),
+            "decisions" => CrewFrame::Decisions(Cow::Owned(frame_body(data)?)),
             "delta" => CrewFrame::Delta(frame_body(data)?),
             "ended" => CrewFrame::Ended(frame_body(data)?),
             _ => return None,
@@ -1282,7 +1343,6 @@ impl Crew {
         &mut self,
         sessions: &[SessionView],
         default_persona: Option<&str>,
-        personas: &[PersonaLook],
     ) -> bool {
         let mut tree: Vec<SessionView> = sessions
             .iter()
@@ -1302,8 +1362,7 @@ impl Crew {
                 view.overview.activity = Some(earlier.clone());
             }
         }
-        let mut members = crew_members(&self.root_id, &tree, default_persona, personas);
-        self.personas = personas.to_vec();
+        let mut members = crew_members(&self.root_id, &tree, default_persona);
         for member in &mut members {
             member.latest = newest_exchange(self, &member.id);
         }
@@ -1319,6 +1378,11 @@ impl Crew {
     }
 
     /// Takes the tree's changed files, newest first, as the store keeps them.
+    /// Takes the tree's decisions from the store.
+    pub fn set_decisions(&mut self, decisions: Vec<Decision>) {
+        self.decisions = tree_decisions(decisions);
+    }
+
     pub fn set_files(&mut self, files: Vec<FileChange>) {
         self.files = files;
     }
@@ -1335,15 +1399,20 @@ impl Crew {
 
     pub fn open_question(&self) -> Option<CrewQuestion> {
         let question = self.question.as_ref()?;
-        let message = match self.item(&question.item_id).map(|item| &item.body) {
-            Some(ItemBody::Question { message, .. }) => message.as_str(),
-            _ => "",
+        let questions = match self.item(&question.item_id).map(|item| &item.body) {
+            Some(ItemBody::Question { questions, .. }) => questions.as_slice(),
+            _ => &[],
         };
+        let message = questions
+            .first()
+            .map(|question| question.message.as_str())
+            .unwrap_or_default();
         Some(CrewQuestion {
             item_id: question.item_id.clone(),
             origin: question.origin.clone(),
             path: path_to_root(&self.members, &question.origin),
             caption: question_caption(message),
+            questions: questions.to_vec(),
         })
     }
 
@@ -1356,6 +1425,8 @@ impl Crew {
             files: self.files.clone(),
             now: self.now.clone(),
             question: self.open_question(),
+            decisions: self.decisions.clone(),
+            cost: tree_cost(&self.members),
         }
     }
 
@@ -1428,7 +1499,8 @@ impl Crew {
         match event {
             Event::Message { message, at_ms } => {
                 if let Some(view) = self.view_mut(session_id) {
-                    view.overview.asking = matches!(message.block, Block::Ask { answer: None, .. });
+                    view.overview.asking =
+                        matches!(message.block, Block::Ask(Ask { answer: None, .. }));
                 }
                 // Any message of the root closes its open question; an open
                 // ask sets it again below.
@@ -1467,6 +1539,9 @@ impl Crew {
                 if let Some(view) = self.view_mut(session_id) {
                     view.session.permission = *permission;
                 }
+            }
+            Event::Decision { decision, at_ms } => {
+                self.apply_decision(&seq.to_string(), session_id, decision, *at_ms);
             }
             _ => {}
         }
@@ -1547,20 +1622,9 @@ impl Crew {
                     content,
                 },
             ) => self.apply_result(session_id, call, name, *is_error, content),
-            (
-                _,
-                Block::Ask {
-                    message,
-                    options,
-                    child_id,
-                    answer,
-                    origin,
-                },
-            ) => {
-                let origin = ask_origin(origin.as_deref(), child_id.as_deref(), session_id);
-                self.apply_ask(
-                    id, session_id, message, options, child_id, origin, answer, at_ms,
-                )
+            (_, Block::Ask(ask)) => {
+                let origin = ask_origin(ask.origin.as_deref(), ask.child_id.as_deref(), session_id);
+                self.apply_ask(id, session_id, ask, origin, at_ms)
             }
             (
                 _,
@@ -1621,6 +1685,41 @@ impl Crew {
         }
     }
 
+    /// Adds the decision's item, or replaces the decision in the item that
+    /// already holds it: a later event carries the same decision with its new
+    /// state.
+    fn apply_decision(
+        &mut self,
+        id: &str,
+        session_id: &str,
+        decision: &Decision,
+        at_ms: Option<u64>,
+    ) {
+        let mut decisions = std::mem::take(&mut self.decisions.decisions);
+        decisions.retain(|held| held.id != decision.id);
+        decisions.push(decision.clone());
+        self.decisions = tree_decisions(decisions);
+        self.change.decisions = true;
+        let held = self.items.iter_mut().find(|item| {
+            matches!(&item.body, ItemBody::Decision { decision: held } if held.id == decision.id)
+        });
+        if let Some(item) = held {
+            item.body = ItemBody::Decision {
+                decision: decision.clone(),
+            };
+            self.change.items.push(item.id.clone());
+            return;
+        }
+        self.push(
+            id,
+            session_id,
+            at_ms,
+            ItemBody::Decision {
+                decision: decision.clone(),
+            },
+        );
+    }
+
     /// Fills the thread's open question with `text` when the question is the
     /// thread's newest item and the member asked it itself. A passed-on
     /// question is answered by the store, not by a text in this thread.
@@ -1649,37 +1748,35 @@ impl Crew {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_ask(
-        &mut self,
-        id: &str,
-        thread: &str,
-        message: &str,
-        options: &[String],
-        child_id: &Option<String>,
-        origin: &str,
-        answer: &Option<String>,
-        at_ms: Option<u64>,
-    ) {
+    fn apply_ask(&mut self, id: &str, thread: &str, ask: &Ask, origin: &str, at_ms: Option<u64>) {
         let is_root = thread == self.root_id;
-        if let Some(answer) = answer {
-            // The store records a routed answer by appending the answered ask
-            // again; it fills the open one.
+        if let Some(answer) = &ask.answer {
+            // The store records an answer by appending the answered ask again;
+            // it fills the ask it answers. An ask the answer's text already
+            // filled takes the reader's answer to each question from it.
             let open = self.items.iter_mut().rev().find_map(|item| {
                 let written = item.written_by(thread);
                 match &mut item.body {
                     ItemBody::Question {
-                        message: asked,
-                        answer: slot @ None,
+                        questions,
+                        answer: slot,
+                        answers,
                         ..
-                    } if written && asked == message => Some((&item.id, slot)),
+                    } if written
+                        && *questions == ask.questions
+                        && (slot.is_none() || answers.is_empty() && !ask.answers.is_empty()) =>
+                    {
+                        Some((&item.id, slot, answers))
+                    }
                     _ => None,
                 }
             });
-            if let Some((item_id, slot)) = open {
-                *slot = Some(answer.clone());
+            if let Some((item_id, slot, answers)) = open {
+                let delivered = slot.is_some();
+                slot.get_or_insert_with(|| answer.clone());
+                answers.clone_from(&ask.answers);
                 self.change.items.push(item_id.clone());
-                if is_root {
+                if is_root && !delivered {
                     self.push_flow(
                         id,
                         thread,
@@ -1693,19 +1790,19 @@ impl Crew {
                 return;
             }
         }
-        if is_root && answer.is_none() {
+        if is_root && ask.answer.is_none() {
             self.question = Some(OpenQuestion {
                 item_id: id.to_string(),
                 origin: origin.to_string(),
             });
         }
         let question = ItemBody::Question {
-            message: message.to_string(),
-            options: options.to_vec(),
-            raised_from: child_id.clone(),
+            questions: ask.questions.clone(),
+            raised_from: ask.child_id.clone(),
             origin: Some(origin.to_string()),
             path: path_to_root(&self.members, origin),
-            answer: answer.clone(),
+            answer: ask.answer.clone(),
+            answers: ask.answers.clone(),
         };
         // A child's question to its parent is in the flow as the parent's
         // report of kind ask.
@@ -1736,7 +1833,6 @@ impl Crew {
                     Party::member(session_id),
                     Party::Persona {
                         name: text("persona"),
-                        avatar: persona_avatar(&text("persona"), &self.personas),
                     },
                 ),
                 ItemBody::Order(Order {
@@ -2240,6 +2336,8 @@ pub mod fixtures {
     use serde_json::Value;
 
     use super::Crew;
+    use crate::ask::Ask;
+    use crate::ask::Question;
     use crate::session::Block;
     use crate::session::ChildEventKind;
     use crate::session::Event;
@@ -2333,13 +2431,15 @@ pub mod fixtures {
     pub fn ask(text: &str, child_id: Option<&str>, origin: &str, answer: Option<&str>) -> Event {
         message(
             Role::Assistant,
-            Block::Ask {
-                message: text.into(),
-                options: vec!["yes".into(), "no".into()],
+            Block::Ask(Ask {
                 child_id: child_id.map(str::to_string),
                 answer: answer.map(str::to_string),
                 origin: Some(origin.into()),
-            },
+                ..Ask::new(vec![Question {
+                    message: text.into(),
+                    options: vec![],
+                }])
+            }),
         )
     }
 
@@ -2352,7 +2452,6 @@ pub mod fixtures {
                 view("child", "root", Some("root"), "builder"),
             ],
             None,
-            &[],
         );
         crew
     }
@@ -2365,7 +2464,7 @@ pub mod fixtures {
         let mut leaf = view("leaf", "root", Some("mid"), "researcher");
         leaf.session.created_at_secs = 2;
         let mut crew = Crew::new("root");
-        crew.set_sessions(&[view("root", "root", None, "lead"), mid, leaf], None, &[]);
+        crew.set_sessions(&[view("root", "root", None, "lead"), mid, leaf], None);
         crew
     }
 }
@@ -2398,11 +2497,13 @@ mod tests {
         vec![
             CrewFrame::Snapshot(Cow::Owned(Crew::new("root").view())),
             CrewFrame::Members(Cow::Owned(Vec::new())),
+            CrewFrame::Cost(1.5),
             CrewFrame::Item(Cow::Owned(item)),
             CrewFrame::Tasks(Cow::Owned(Vec::new())),
             CrewFrame::File(Cow::Owned(file)),
             CrewFrame::Now(Cow::Owned(None)),
             CrewFrame::Question(None),
+            CrewFrame::Decisions(Cow::Owned(TreeDecisions::default())),
             CrewFrame::Delta(CrewDelta {
                 member: "root".into(),
                 text: "he".into(),
@@ -2474,7 +2575,6 @@ mod tests {
             "root",
             &[second, view("other", "other", None, "lead"), first, root],
             None,
-            &[],
         );
         let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["Lead", "Builder 1", "Builder 2"]);
@@ -2487,7 +2587,7 @@ mod tests {
         root.session.prompt = Some(format!("\n  \n  look around {}\nthen fix", "x".repeat(80)));
         let mut child = view("child", "root", Some("root"), "builder");
         child.session.prompt = Some("  \n".into());
-        let members = crew_members("root", &[root, child], None, &[]);
+        let members = crew_members("root", &[root, child], None);
         let brief = members[0].brief.as_deref().unwrap();
         assert!(brief.starts_with("look around x"), "{brief}");
         assert!(brief.chars().count() <= MEMBER_BRIEF_CHARS, "{brief}");
@@ -2498,10 +2598,21 @@ mod tests {
     fn a_session_without_a_persona_takes_the_default() {
         let mut root = view("root", "root", None, "x");
         root.session.persona = None;
-        let members = crew_members("root", std::slice::from_ref(&root), Some("architect"), &[]);
+        let members = crew_members("root", std::slice::from_ref(&root), Some("architect"));
         assert_eq!(members[0].persona, "architect");
-        let members = crew_members("root", &[root], None, &[]);
+        let members = crew_members("root", &[root], None);
         assert_eq!(members[0].persona, "lead");
+    }
+
+    #[test]
+    fn a_crews_cost_sums_its_members() {
+        let mut root = view("root", "root", None, "lead");
+        root.overview.cost = 1.25;
+        let mut child = view("child", "root", Some("root"), "builder");
+        child.overview.cost = 0.5;
+        let mut crew = Crew::new("root");
+        crew.set_sessions(&[root, child], None);
+        assert_eq!(crew.view().cost, 1.75);
     }
 
     #[test]
@@ -2510,7 +2621,7 @@ mod tests {
         root.session.summary = Some("ports the parser".into());
         root.session.created_at_secs = 9;
         root.overview.cost = 1.5;
-        let member = &crew_members("root", &[root], None, &[])[0];
+        let member = &crew_members("root", &[root], None)[0];
         assert_eq!(
             (
                 member.node.as_str(),
@@ -2536,35 +2647,10 @@ mod tests {
     }
 
     #[test]
-    fn a_root_draws_its_personas_seed_and_a_child_its_own_id() {
-        let personas = [PersonaLook {
-            name: "lead".into(),
-            avatar_seed: "shuffled".into(),
-            picture_at_secs: Some(42),
-        }];
-        let members = crew_members(
-            "root",
-            &[
-                view("root", "root", None, "lead"),
-                view("child", "root", Some("root"), "lead"),
-                view("other", "root", Some("root"), "builder"),
-            ],
-            None,
-            &personas,
-        );
-        let avatars: Vec<(&str, Option<&str>)> = members
-            .iter()
-            .map(|m| (m.avatar.seed.as_str(), m.avatar.picture_url.as_deref()))
-            .collect();
-        assert_eq!(
-            avatars,
-            vec![
-                ("shuffled", Some("/api/v1/personas/lead/avatar?v=42")),
-                ("child", Some("/api/v1/personas/lead/avatar?v=42")),
-                ("other", None),
-            ]
-        );
-        assert_eq!(encode_uri_component("a b/é"), "a%20b%2F%C3%A9");
+    fn a_member_is_sent_without_an_avatar() {
+        let members = crew_members("root", &[view("root", "root", None, "lead")], None);
+        let wire = serde_json::to_value(&members[0]).unwrap();
+        assert!(wire.get("avatar").is_none(), "{wire}");
     }
 
     fn status_of(view: &SessionView, live_children: usize) -> MemberStatus {
@@ -2603,7 +2689,7 @@ mod tests {
             },
         });
         child.session.created_at_secs = 1;
-        let members = crew_members("root", &[root, child], None, &[]);
+        let members = crew_members("root", &[root, child], None);
         assert_eq!(members[0].status.caption, "messaging Builder");
     }
 
@@ -2613,7 +2699,7 @@ mod tests {
         let mut child = view("child", "root", Some("root"), "builder");
         child.session.state = SessionState::Interrupted;
         child.session.interrupt_cause = Some(InterruptCause::Crash);
-        crew.set_sessions(&[view("root", "root", None, "lead"), child], None, &[]);
+        crew.set_sessions(&[view("root", "root", None, "lead"), child], None);
         assert_eq!(crew.members[1].interrupt_cause, Some(InterruptCause::Crash));
         assert_eq!(crew.members[1].status.word, StateWord::Stopped);
 
@@ -2826,7 +2912,7 @@ mod tests {
             at_ms: 1,
             phase: ActivityPhase::WakeStarted,
         });
-        crew.set_sessions(&[view("root", "root", None, "lead"), child], None, &[]);
+        crew.set_sessions(&[view("root", "root", None, "lead"), child], None);
         assert_eq!(crew.members[1].status.caption, "editing a.rs");
     }
 
@@ -2892,10 +2978,6 @@ mod tests {
                 Party::member("root"),
                 Party::Persona {
                     name: "builder".into(),
-                    avatar: Avatar {
-                        seed: "builder".into(),
-                        picture_url: None
-                    },
                 }
             ))
         );
@@ -3167,13 +3249,13 @@ mod tests {
             "root",
             &message(
                 Role::Assistant,
-                Block::Ask {
-                    message: "push?".into(),
-                    options: Vec::new(),
+                Block::Ask(Ask {
                     child_id: Some("child".into()),
-                    answer: None,
-                    origin: None,
-                },
+                    ..Ask::new(vec![Question {
+                        message: "push?".into(),
+                        options: vec![],
+                    }])
+                }),
             ),
         );
         assert_eq!(question_path(&crew), vec!["child", "root"]);
@@ -3416,6 +3498,133 @@ mod tests {
         view
     }
 
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    const THREE_DAYS_MS: u64 = 3 * DAY_MS;
+
+    /// The cards of `views` at `now_ms`, parked after three days.
+    fn cards_at(views: &[SessionView], now_ms: u64) -> Vec<TreeCard> {
+        tree_cards(
+            views,
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            now_ms,
+            THREE_DAYS_MS,
+        )
+    }
+
+    /// An idle root whose newest work is at `at_ms`.
+    fn quiet_at(id: &str, at_ms: u64) -> SessionView {
+        let mut view = waiting(id, id, None, 0);
+        view.overview.active_at_ms = Some(at_ms);
+        view
+    }
+
+    #[test]
+    fn a_quiet_tree_is_to_review_until_it_has_been_quiet_for_the_parked_days() {
+        let now = 10 * DAY_MS;
+        let cards = cards_at(
+            &[
+                quiet_at("one-day", now - DAY_MS),
+                quiet_at("four-days", now - 4 * DAY_MS),
+                quiet_at("three-days", now - THREE_DAYS_MS),
+            ],
+            now,
+        );
+        let mut groups = groups(&cards);
+        groups.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            groups,
+            vec![
+                ("four-days", TreeGroup::Parked),
+                ("one-day", TreeGroup::ToReview),
+                ("three-days", TreeGroup::Parked),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tree_is_active_at_its_newest_member_work_else_its_roots_creation() {
+        let mut root = quiet_at("root", 5_000);
+        root.session.created_at_secs = 1;
+        let mut child = waiting("child", "root", Some("root"), 2);
+        child.overview.active_at_ms = Some(9_000);
+        let new = waiting("new", "new", None, 7);
+        let cards = cards_at(&[root, child, new], 0);
+        let active: Vec<(&str, u64)> = cards
+            .iter()
+            .map(|card| (card.root.id.as_str(), card.active_at_ms))
+            .collect();
+        assert_eq!(active, vec![("new", 7_000), ("root", 9_000)]);
+    }
+
+    #[test]
+    fn a_tree_that_needs_the_reader_or_works_is_never_parked() {
+        let now = 10 * DAY_MS;
+        let mut asks = quiet_at("asks", 0);
+        asks.overview.asking = true;
+        let mut busy = quiet_at("busy", 0);
+        busy.session.state = SessionState::Running;
+        let cards = cards_at(&[asks, busy], now);
+        let mut groups = groups(&cards);
+        groups.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            groups,
+            vec![("asks", TreeGroup::NeedsYou), ("busy", TreeGroup::Working)]
+        );
+    }
+
+    #[test]
+    fn the_search_matches_a_sessions_summary_or_prompt_ignoring_case() {
+        let mut root = view("root", "root", None, "lead").session;
+        root.summary = Some("Fix the Flaky heartbeat test".into());
+        root.prompt = Some("Look at tree_poll\nThen the retry WINDOW".into());
+        for query in ["flaky", "TREE_POLL", "retry window", "  ", ""] {
+            assert!(session_matches(&root, query), "{query:?} should match");
+        }
+        assert!(!session_matches(&root, "vault"));
+        root.summary = None;
+        root.prompt = None;
+        assert!(!session_matches(&root, "flaky"));
+    }
+
+    #[test]
+    fn since_you_left_counts_only_what_happened_after_seen_at() {
+        let now = 10 * DAY_MS;
+        let seen = now - 2 * 60 * 60 * 1000;
+        let mut asks = quiet_at("asks", seen - 1_000);
+        asks.overview.asking = true;
+        let mut busy = quiet_at("busy", now);
+        busy.session.state = SessionState::Running;
+        let cards = cards_at(
+            &[
+                asks,
+                busy,
+                quiet_at("finished", seen + 1_000),
+                quiet_at("before", seen - 1_000),
+                quiet_at("at-seen", seen),
+            ],
+            now,
+        );
+        assert_eq!(
+            since_you_left(&cards, Some(seen), 1.5, 2, 3),
+            SinceYouLeft {
+                seen_at_ms: Some(seen),
+                finished: 1,
+                need_you: 1,
+                decisions_alone: 2,
+                cost: 1.5,
+                parked_after_days: 3,
+            }
+        );
+        assert_eq!(
+            since_you_left(&cards, None, 0.0, 0, 3).finished,
+            3,
+            "with no time seen every quiet tree counts"
+        );
+    }
+
     fn groups(cards: &[TreeCard]) -> Vec<(&str, TreeGroup)> {
         cards
             .iter()
@@ -3442,15 +3651,18 @@ mod tests {
         let cards = tree_cards(
             &[asks_leaf, busy_child, quiet, asks, busy],
             None,
-            &[],
             &questions,
+            &HashMap::new(),
+            &HashSet::new(),
+            0,
+            THREE_DAYS_MS,
         );
         assert_eq!(
             groups(&cards),
             vec![
                 ("busy", TreeGroup::Working),
                 ("asks", TreeGroup::NeedsYou),
-                ("quiet", TreeGroup::Idle),
+                ("quiet", TreeGroup::ToReview),
             ],
             "newest first, a child has no card of its own"
         );
@@ -3473,10 +3685,33 @@ mod tests {
     }
 
     #[test]
+    fn a_card_says_whether_its_roots_node_is_up() {
+        let mut on_up = waiting("on-up", "on-up", None, 1);
+        on_up.session.node = "up".into();
+        let mut on_down = waiting("on-down", "on-down", None, 0);
+        on_down.session.node = "down".into();
+        let nodes_up = HashSet::from(["up".to_string()]);
+        let cards = tree_cards(
+            &[on_up, on_down],
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+            &nodes_up,
+            0,
+            THREE_DAYS_MS,
+        );
+        let up: Vec<(&str, bool)> = cards
+            .iter()
+            .map(|card| (card.root.id.as_str(), card.node_up))
+            .collect();
+        assert_eq!(up, vec![("on-up", true), ("on-down", false)]);
+    }
+
+    #[test]
     fn a_tree_still_being_created_is_working() {
         let mut root = waiting("root", "root", None, 0);
         root.session.state = SessionState::Creating;
-        let cards = tree_cards(&[root], None, &[], &HashMap::new());
+        let cards = cards_at(&[root], 0);
         assert_eq!(groups(&cards), vec![("root", TreeGroup::Working)]);
     }
 
@@ -3496,7 +3731,7 @@ mod tests {
             done: 9,
             in_progress: 0,
         };
-        let cards = tree_cards(&[root, child], None, &[], &HashMap::new());
+        let cards = cards_at(&[root, child], 0);
         assert_eq!(cards[0].cost, 1.75);
         assert_eq!(
             cards[0].tasks,
@@ -3513,13 +3748,15 @@ mod tests {
         let ask = |origin: Option<&str>, child: Option<&str>, answer: Option<&str>| {
             message(
                 Role::Assistant,
-                Block::Ask {
-                    message: "Merge?".into(),
-                    options: vec![],
+                Block::Ask(Ask {
                     child_id: child.map(str::to_string),
                     answer: answer.map(str::to_string),
                     origin: origin.map(str::to_string),
-                },
+                    ..Ask::new(vec![Question {
+                        message: "Merge?".into(),
+                        options: vec![],
+                    }])
+                }),
             )
         };
         let open = |event: &Event| open_question(event, "root").map(|q| q.origin);
@@ -3615,6 +3852,78 @@ mod tests {
         );
     }
 
+    fn two_part_ask(answer: Option<&str>, answers: &[&str]) -> Event {
+        let option = |label: &str, recommended: bool| crate::ask::QuestionOption {
+            label: label.into(),
+            detail: recommended.then(|| "the agent's pick".to_string()),
+            recommended,
+        };
+        message(
+            Role::Assistant,
+            Block::Ask(Ask {
+                answer: answer.map(str::to_string),
+                answers: answers.iter().map(|answer| answer.to_string()).collect(),
+                origin: Some("root".into()),
+                ..Ask::new(vec![
+                    Question {
+                        message: "Which database?".into(),
+                        options: vec![option("Postgres", true), option("SQLite", false)],
+                    },
+                    Question {
+                        message: "Ship today?".into(),
+                        options: vec![option("Yes", false), option("No", false)],
+                    },
+                ])
+            }),
+        )
+    }
+
+    #[test]
+    fn a_question_item_and_the_open_question_carry_every_part() {
+        let mut crew = crew();
+        crew.apply(1, "root", &two_part_ask(None, &[]));
+        let Some(ItemBody::Question { questions, .. }) = crew.item("1").map(|item| &item.body)
+        else {
+            panic!("a question item");
+        };
+        assert_eq!(questions.len(), 2);
+        assert!(questions[0].options[0].recommended);
+        assert_eq!(
+            questions[0].options[0].detail.as_deref(),
+            Some("the agent's pick")
+        );
+        let open = crew.open_question().expect("an open question");
+        assert_eq!(&open.questions, questions);
+        assert_eq!(open.caption, "Which database?");
+    }
+
+    #[test]
+    fn the_readers_answers_fill_each_part_once() {
+        let mut crew = crew();
+        crew.apply(1, "root", &two_part_ask(None, &[]));
+        // The store appends the answer's text, then the answered ask.
+        let delivered = "1. Which database?\nAnswer: Postgres\n\n2. Ship today?\nAnswer: No";
+        crew.apply(2, "root", &text(Role::User, delivered));
+        let change = crew.apply(
+            3,
+            "root",
+            &two_part_ask(Some(delivered), &["Postgres", "No"]),
+        );
+        assert_eq!(change.items, vec!["1"]);
+        assert!(crew.open_question().is_none());
+        let thread = bodies(thread_items(&crew.items, "root"));
+        assert_eq!(thread.len(), 2, "the question and one answer: {thread:?}");
+        assert!(
+            matches!(
+                thread[0],
+                ItemBody::Question { answer: Some(answer), answers, .. }
+                    if answer == delivered && answers == &["Postgres", "No"]
+            ),
+            "{thread:?}"
+        );
+        assert!(matches!(thread[1], ItemBody::Answer { .. }));
+    }
+
     #[test]
     fn a_rejection_and_a_clear_are_items() {
         let mut crew = crew();
@@ -3639,6 +3948,80 @@ mod tests {
                 }
             ]
         );
+    }
+
+    fn decision_of(id: i64, session_id: &str, state: crate::decision::DecisionState) -> Decision {
+        Decision {
+            id,
+            root_id: "root".into(),
+            session_id: session_id.into(),
+            title: "Retry in the sender".into(),
+            why: "The receiver cannot tell".into(),
+            options_considered: vec!["retry in the receiver".into()],
+            files: vec!["node/health.rs".into()],
+            made: crate::decision::DecisionMade::Alone,
+            state,
+            created_at_ms: 5,
+            moves: crate::decision::DecisionMoves::of(crate::decision::DecisionMade::Alone, state),
+        }
+    }
+
+    #[test]
+    fn a_decision_is_an_item_of_its_author_that_a_later_event_updates() {
+        use crate::decision::DecisionState;
+        let mut crew = crew();
+        let open = decision_of(7, "child", DecisionState::Open);
+        let change = crew.apply(
+            3,
+            "child",
+            &Event::Decision {
+                at_ms: Some(10),
+                decision: open.clone(),
+            },
+        );
+        assert_eq!(change.items, vec!["3".to_string()]);
+        let item = crew.item("3").unwrap();
+        assert_eq!(item.author, "child");
+        assert_eq!(item.threads, vec!["child".to_string()]);
+        assert_eq!(item.body, ItemBody::Decision { decision: open });
+
+        let kept = decision_of(7, "child", DecisionState::Kept);
+        let change = crew.apply(
+            9,
+            "child",
+            &Event::Decision {
+                at_ms: Some(20),
+                decision: kept.clone(),
+            },
+        );
+        assert_eq!(
+            change.items,
+            vec!["3".to_string()],
+            "the item is replaced, not added"
+        );
+        assert_eq!(crew.items.len(), 1);
+        assert_eq!(
+            crew.item("3").unwrap().body,
+            ItemBody::Decision { decision: kept }
+        );
+    }
+
+    #[test]
+    fn a_card_counts_its_trees_open_decisions() {
+        let cards = tree_cards(
+            &[waiting("a", "a", None, 1), waiting("b", "b", None, 0)],
+            None,
+            &HashMap::new(),
+            &HashMap::from([("a".to_string(), 2)]),
+            &HashSet::new(),
+            0,
+            THREE_DAYS_MS,
+        );
+        let counts: Vec<(&str, usize)> = cards
+            .iter()
+            .map(|card| (card.root.id.as_str(), card.open_decisions))
+            .collect();
+        assert_eq!(counts, vec![("a", 2), ("b", 0)]);
     }
 
     #[test]
@@ -4112,6 +4495,10 @@ mod tests {
                 origin: "leaf".into(),
                 path: vec!["leaf".into(), "mid".into(), "root".into()],
                 caption: "which db?".into(),
+                questions: vec![Question {
+                    message: "which db?\nsee notes".into(),
+                    options: vec![],
+                }],
             })
         );
         assert_eq!(view.tasks[0].status, TodoStatus::InProgress);

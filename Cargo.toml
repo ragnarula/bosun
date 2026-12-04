@@ -28,9 +28,7 @@ bosun-executor = { path = "crates/bosun-executor" }
 bosun-node = { path = "crates/bosun-node" }
 bosun-store = { path = "crates/bosun-store" }
 bosun-test-support = { path = "crates/bosun-test-support" }
-chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
 bytes = "1"
 futures-util = "0.3"
 glob = "0.3"
@@ -38,17 +36,14 @@ http-body-util = "0.1"
 hyper = "1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "tls12", "http1", "rustls-platform-verifier"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+include_dir = "0.7"
 libc = "0.2"
-dialoguer = { version = "0.11", default-features = false, features = ["fuzzy-select"] }
 lzma-rs = "0.3"
-mermaid-text = "0.57"
 rcgen = "0.13"
 regex = "1"
 ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-ratatui = "0.29"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 schemars = "1.2"
@@ -63,6 +58,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal", "fs", "process"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "0.8"
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 tower-service = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,7 +1,8 @@
-//! Reads a working copy's git state for the project map: the branch, its
+//! Reads a working copy's git state: the branch, its
 //! commits since the main branch, what is not committed, and the main
-//! branch's newest commits. Every command is a read, and every argument is
-//! passed to git separately, never through a shell.
+//! branch's newest commits; and one file's diff against the fork point.
+//! Every command is a read, and every argument is passed to git separately,
+//! never through a shell.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -9,15 +10,23 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context;
-use bosun_common::project::CommitInfo;
-use bosun_common::project::DirtyFile;
-use bosun_common::project::FileOp;
-use bosun_common::project::GitState;
-use bosun_common::project::MAX_CHANGED_PATHS;
-use bosun_common::project::MAX_DIRTY_FILES;
-use bosun_common::project::MAX_LANE_COMMITS;
-use bosun_common::project::MAX_MAIN_COMMITS;
-use bosun_common::project::MAX_REMOTE_BRANCHES;
+use bosun_common::crew::FileOp;
+use bosun_common::crew::MAX_DIFF_LINE_CHARS;
+use bosun_common::crew::clip;
+use bosun_common::git_state::ChangedFile;
+use bosun_common::git_state::CommitInfo;
+use bosun_common::git_state::DiffLineKind;
+use bosun_common::git_state::DirtyFile;
+use bosun_common::git_state::FileDiff;
+use bosun_common::git_state::FileDiffLine;
+use bosun_common::git_state::GitState;
+use bosun_common::git_state::MAX_CHANGED_FILES;
+use bosun_common::git_state::MAX_DIRTY_FILES;
+use bosun_common::git_state::MAX_LANE_COMMITS;
+use bosun_common::git_state::MAX_MAIN_COMMITS;
+use bosun_common::git_state::MAX_REMOTE_BRANCHES;
+use bosun_common::git_state::working_copy_path_is_valid;
+use tokio::io::AsyncBufReadExt;
 
 use crate::tools::ToolError;
 
@@ -96,7 +105,7 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
     }
 
     let head = status.head.clone();
-    let (fork, ahead, behind, commits, mut changed) = match (&head, &main_ref) {
+    let (fork, ahead, behind, commits) = match (&head, &main_ref) {
         (Some(_), Some(main_ref)) => {
             let fork = git(&root, &["merge-base", "HEAD", main_ref])
                 .await?
@@ -113,23 +122,19 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
             .await?
             .map(|out| parse_counts(&out))
             .unwrap_or((0, 0));
-            let (commits, changed) = match &fork {
-                Some(fork) => (
+            let commits = match &fork {
+                Some(fork) => {
                     log(
                         &root,
                         &[&format!("-{MAX_LANE_COMMITS}"), &format!("{fork}..HEAD")],
                     )
-                    .await?,
-                    git(&root, &["diff", "--name-only", "-z", fork, "HEAD"])
-                        .await?
-                        .map(|out| split_z(&out))
-                        .unwrap_or_default(),
-                ),
-                None => (Vec::new(), Vec::new()),
+                    .await?
+                }
+                None => Vec::new(),
             };
-            (fork, ahead, behind, commits, changed)
+            (fork, ahead, behind, commits)
         }
-        _ => (None, 0, 0, Vec::new(), Vec::new()),
+        _ => (None, 0, 0, Vec::new()),
     };
     let commits = if origin.is_some() && !commits.is_empty() {
         let unpushed: HashSet<String> = git(
@@ -155,12 +160,8 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
     } else {
         commits
     };
-    for file in &dirty {
-        if !changed.contains(&file.path) {
-            changed.push(file.path.clone());
-        }
-    }
-    changed.truncate(MAX_CHANGED_PATHS);
+    let base = fork.as_deref().or(head.as_deref());
+    let files = changed_files(&root, base, &dirty).await?;
 
     let remote_branches = if origin.is_some() {
         git(
@@ -184,6 +185,21 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
         Vec::new()
     };
 
+    let branch_on_origin = match (&origin, &status.branch) {
+        (Some(_), Some(branch)) => git(
+            &root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+        )
+        .await?
+        .is_some(),
+        _ => false,
+    };
+
     Ok(Some(GitState {
         root: root.to_string_lossy().into_owned(),
         common_dir: common_dir.to_string_lossy().into_owned(),
@@ -191,15 +207,261 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
         main_ref,
         main,
         branch: status.branch,
+        branch_on_origin,
         head,
         fork,
         ahead,
         behind,
         commits,
-        changed,
+        files,
         dirty,
         remote_branches,
     }))
+}
+
+/// The diff of `path`, relative to the top of the working copy `dir` belongs
+/// to, against the fork point with the main branch, uncommitted changes
+/// included, at most `max_lines` lines. Without a fork point the diff is
+/// against `HEAD`, and an untracked file is all added. None when `dir` is not
+/// in a git working copy.
+pub async fn read_file_diff(
+    dir: &Path,
+    path: &str,
+    max_lines: usize,
+) -> Result<Option<FileDiff>, ToolError> {
+    if !working_copy_path_is_valid(path) {
+        return Err(ToolError::PathOutsideRoot {
+            path: path.to_string(),
+        });
+    }
+    let Some(top) = git(dir, &["rev-parse", "--show-toplevel"]).await? else {
+        return Ok(None);
+    };
+    let root = PathBuf::from(top.trim());
+    let head = git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await?
+        .map(|sha| sha.trim().to_string());
+    let has_origin = git(&root, &["config", "--get", "remote.origin.url"])
+        .await?
+        .is_some();
+    let fork = match (&head, main_ref(&root, has_origin).await?) {
+        (Some(_), Some(main_ref)) => git(&root, &["merge-base", "HEAD", &main_ref])
+            .await?
+            .map(|sha| sha.trim().to_string()),
+        _ => None,
+    };
+    // `git diff` reads the file in the working tree, so a path through a link
+    // that leaves the working copy is refused before it runs. A deleted file
+    // has nothing to follow.
+    let target = root.join(path);
+    if target.exists() {
+        let resolved = crate::tools::resolve_path(&root, path)?;
+        if resolved.is_dir() {
+            return Err(ToolError::NotAFile {
+                path: path.to_string(),
+            });
+        }
+    }
+    let untracked = git(
+        &root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            path,
+        ],
+    )
+    .await?
+    .is_some_and(|out| !out.is_empty());
+
+    let diff_args = ["diff", "--no-color", "--no-ext-diff", "--no-renames"];
+    let mut args: Vec<&str> = diff_args.to_vec();
+    match fork.as_deref().or(head.as_deref()) {
+        Some(base) if !untracked => args.extend([base, "--", path]),
+        _ => args.extend(["--no-index", "--", "/dev/null", path]),
+    }
+
+    let mut child = tokio::process::Command::new("git")
+        .args(&args)
+        .current_dir(&root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("failed to run git diff in {}", root.display()))?;
+    let stdout = child.stdout.take().context("git diff has no stdout")?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut diff = DiffReader::new(path, max_lines);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .await
+            .context("failed to read git diff")?;
+        if read == 0 || !diff.push(&String::from_utf8_lossy(&line)) {
+            break;
+        }
+    }
+    let diff = diff.finish();
+    if diff.truncated {
+        let _ = child.kill().await;
+    } else {
+        let _ = child.wait().await;
+    }
+    Ok(Some(diff))
+}
+
+/// Reads `git diff` output one line at a time into a [`FileDiff`], keeping
+/// the line numbers each hunk header starts.
+struct DiffReader {
+    diff: FileDiff,
+    max_lines: usize,
+    old_line: u32,
+    new_line: u32,
+    in_hunk: bool,
+}
+
+impl DiffReader {
+    fn new(path: &str, max_lines: usize) -> Self {
+        Self {
+            diff: FileDiff {
+                path: path.to_string(),
+                lines: Vec::new(),
+                truncated: false,
+                binary: false,
+            },
+            max_lines,
+            old_line: 0,
+            new_line: 0,
+            in_hunk: false,
+        }
+    }
+
+    /// Takes one line. False once the diff is full and reading can stop.
+    fn push(&mut self, raw: &str) -> bool {
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let line = if let Some(header) = raw.strip_prefix("@@") {
+            let Some((old_line, new_line)) = parse_hunk_header(header) else {
+                return true;
+            };
+            self.old_line = old_line;
+            self.new_line = new_line;
+            self.in_hunk = true;
+            FileDiffLine {
+                kind: DiffLineKind::Hunk,
+                old_line: None,
+                new_line: None,
+                text: raw.to_string(),
+            }
+        } else if !self.in_hunk {
+            if raw.starts_with("Binary files ") {
+                self.diff.binary = true;
+            }
+            return true;
+        } else if let Some(text) = raw.strip_prefix('+') {
+            self.new_line += 1;
+            FileDiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(self.new_line - 1),
+                text: text.to_string(),
+            }
+        } else if let Some(text) = raw.strip_prefix('-') {
+            self.old_line += 1;
+            FileDiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(self.old_line - 1),
+                new_line: None,
+                text: text.to_string(),
+            }
+        } else if let Some(text) = raw.strip_prefix(' ') {
+            self.old_line += 1;
+            self.new_line += 1;
+            FileDiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(self.old_line - 1),
+                new_line: Some(self.new_line - 1),
+                text: text.to_string(),
+            }
+        } else {
+            // `\ No newline at end of file`, or the next file's header.
+            return true;
+        };
+        if self.diff.lines.len() == self.max_lines {
+            self.diff.truncated = true;
+            return false;
+        }
+        self.diff.lines.push(FileDiffLine {
+            text: clip(&line.text, MAX_DIFF_LINE_CHARS),
+            ..line
+        });
+        true
+    }
+
+    fn finish(self) -> FileDiff {
+        self.diff
+    }
+}
+
+/// The first old and new line numbers of a hunk header after its `@@`:
+/// ` -40,7 +40,17 @@ fn heartbeat_loop`.
+fn parse_hunk_header(header: &str) -> Option<(u32, u32)> {
+    let mut ranges = header.split_whitespace();
+    let old = ranges.next()?.strip_prefix('-')?;
+    let new = ranges.next()?.strip_prefix('+')?;
+    let start = |range: &str| range.split(',').next()?.parse().ok();
+    Some((start(old)?, start(new)?))
+}
+
+/// Each file that differs from `base`, in the working tree or in a commit,
+/// with its line counts against `base`. Untracked files come from `dirty`.
+/// With no `base`, a repository with no commits, only `dirty` counts.
+async fn changed_files(
+    root: &Path,
+    base: Option<&str>,
+    dirty: &[DirtyFile],
+) -> Result<Vec<ChangedFile>, ToolError> {
+    let mut files: BTreeMap<String, ChangedFile> = BTreeMap::new();
+    if let Some(base) = base {
+        let counts = git(root, &["diff", "--no-renames", "--numstat", "-z", base])
+            .await?
+            .map(|out| parse_numstat(&out))
+            .unwrap_or_default();
+        let ops = git(root, &["diff", "--no-renames", "--name-status", "-z", base])
+            .await?
+            .map(|out| parse_name_status(&out))
+            .unwrap_or_default();
+        for (path, op) in ops {
+            let (added, removed) = counts.get(&path).copied().unwrap_or((0, 0));
+            files.insert(
+                path.clone(),
+                ChangedFile {
+                    path,
+                    op,
+                    added,
+                    removed,
+                    uncommitted: false,
+                },
+            );
+        }
+    }
+    for file in dirty {
+        files
+            .entry(file.path.clone())
+            .and_modify(|changed| changed.uncommitted = true)
+            .or_insert_with(|| ChangedFile {
+                path: file.path.clone(),
+                op: file.op,
+                added: file.added,
+                removed: file.removed,
+                uncommitted: true,
+            });
+    }
+    Ok(files.into_values().take(MAX_CHANGED_FILES).collect())
 }
 
 /// The ref the main branch is read from: `origin`'s default branch, else
@@ -275,11 +537,21 @@ fn parse_counts(out: &str) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
-fn split_z(out: &str) -> Vec<String> {
-    out.split('\0')
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect()
+/// `git diff --name-status --no-renames -z`: `status<NUL>path<NUL>` for each
+/// file.
+fn parse_name_status(out: &str) -> Vec<(String, FileOp)> {
+    let mut files = Vec::new();
+    let mut fields = out.split('\0');
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        let op = match status.chars().next() {
+            Some('A') => FileOp::Created,
+            Some('D') => FileOp::Deleted,
+            Some(_) => FileOp::Edited,
+            None => continue,
+        };
+        files.push((path.to_string(), op));
+    }
+    files
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -504,6 +776,7 @@ u UU N... 100644 100644 100644 100644 f1 f2 f3 both.rs\0\
             ["Third on main", "Second", "First"]
         );
         assert_eq!(state.branch.as_deref(), Some("feature"));
+        assert!(state.branch_on_origin);
         assert_eq!(state.fork.as_deref(), Some(state.main[1].sha.as_str()));
         assert_eq!((state.ahead, state.behind), (2, 1));
         assert_eq!(
@@ -531,10 +804,160 @@ u UU N... 100644 100644 100644 100644 f1 f2 f3 both.rs\0\
                 },
             ]
         );
-        let mut changed = state.changed.clone();
-        changed.sort();
-        assert_eq!(changed, ["a.txt", "b.txt", "c.txt", "sub/new.txt"]);
+        let file = |path: &str, op, added, uncommitted| ChangedFile {
+            path: path.into(),
+            op,
+            added,
+            removed: 0,
+            uncommitted,
+        };
+        assert_eq!(
+            state.files,
+            [
+                file("a.txt", FileOp::Edited, 1, false),
+                file("b.txt", FileOp::Edited, 2, true),
+                file("c.txt", FileOp::Created, 1, false),
+                file("sub/new.txt", FileOp::Created, 2, true),
+            ]
+        );
         assert_eq!(state.remote_branches, ["feature", "main"]);
+    }
+
+    /// A clone on a branch whose fork point holds `one`, with `two` committed
+    /// on the branch and `three` not committed.
+    fn branch_with_an_edit(base: &Path) -> PathBuf {
+        let upstream = base.join("upstream");
+        std::fs::create_dir(&upstream).unwrap();
+        run(&upstream, &["init", "-q", "-b", "main"]);
+        commit(&upstream, "a.txt", "one\n", "First");
+        let clone = base.join("clone");
+        run(
+            base,
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        run(&clone, &["checkout", "-q", "-b", "feature"]);
+        commit(&clone, "a.txt", "one\ntwo\n", "Two");
+        std::fs::write(clone.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        clone
+    }
+
+    fn kinds_and_text(diff: &FileDiff) -> Vec<(DiffLineKind, Option<u32>, Option<u32>, &str)> {
+        diff.lines
+            .iter()
+            .map(|line| (line.kind, line.old_line, line.new_line, line.text.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_diff_is_against_the_fork_point_with_uncommitted_changes() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+
+        let diff = read_file_diff(&clone, "a.txt", 100).await.unwrap().unwrap();
+
+        assert_eq!(
+            kinds_and_text(&diff),
+            [
+                (DiffLineKind::Hunk, None, None, "@@ -1 +1,3 @@"),
+                (DiffLineKind::Context, Some(1), Some(1), "one"),
+                (DiffLineKind::Added, None, Some(2), "two"),
+                (DiffLineKind::Added, None, Some(3), "three"),
+            ]
+        );
+        assert!(!diff.truncated && !diff.binary);
+    }
+
+    #[tokio::test]
+    async fn an_untracked_file_is_all_added() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+        std::fs::create_dir(clone.join("sub")).unwrap();
+        std::fs::write(clone.join("sub/new.txt"), "x\ny\n").unwrap();
+
+        let diff = read_file_diff(&clone.join("sub"), "sub/new.txt", 100)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            kinds_and_text(&diff)[1..],
+            [
+                (DiffLineKind::Added, None, Some(1), "x"),
+                (DiffLineKind::Added, None, Some(2), "y"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_diff_is_cut() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+        let long: String = (0..50).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(clone.join("a.txt"), long).unwrap();
+
+        let diff = read_file_diff(&clone, "a.txt", 5).await.unwrap().unwrap();
+
+        assert_eq!(diff.lines.len(), 5);
+        assert!(diff.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_path_that_leaves_the_working_copy_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+        std::fs::write(base.path().join("outside.txt"), "secret\n").unwrap();
+        std::os::unix::fs::symlink(base.path(), clone.join("link")).unwrap();
+
+        for path in ["../outside.txt", "/etc/hosts", "", "link/outside.txt"] {
+            assert!(
+                matches!(
+                    read_file_diff(&clone, path, 100).await,
+                    Err(ToolError::PathOutsideRoot { .. })
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_has_no_diff() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+        std::fs::create_dir(clone.join("sub")).unwrap();
+
+        assert!(matches!(
+            read_file_diff(&clone, "sub", 100).await,
+            Err(ToolError::NotAFile { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_folder_outside_git_has_no_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_file_diff(dir.path(), "a.txt", 100).await.unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_binary_diff_is_marked_and_has_no_lines() {
+        let mut reader = DiffReader::new("image.png", 10);
+        for line in [
+            "diff --git a/image.png b/image.png",
+            "index 1..2 100644",
+            "Binary files a/image.png and b/image.png differ",
+        ] {
+            assert!(reader.push(line));
+        }
+        let diff = reader.finish();
+        assert!(diff.binary);
+        assert!(diff.lines.is_empty());
     }
 
     /// A linked worktree shares its repository's common directory.

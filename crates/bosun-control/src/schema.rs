@@ -6,11 +6,19 @@
 use bosun_common::crew::CrewFrame;
 use bosun_common::crew::CrewView;
 use bosun_common::crew::SessionWithStatus;
+use bosun_common::crew::SinceYouLeft;
 use bosun_common::crew::TreeCard;
+use bosun_common::decision::TreeDecisions;
+use bosun_common::edits::BranchPullRequest;
+use bosun_common::edits::DiffQuery;
+use bosun_common::edits::EditMessageRequest;
+use bosun_common::edits::OpenPullRequestRequest;
+use bosun_common::edits::PullRequest;
+use bosun_common::edits::PushResult;
+use bosun_common::edits::SessionChanges;
+use bosun_common::git_state::FileDiff;
 use bosun_common::mcp::McpServer;
-use bosun_common::project::ProjectFrame;
-use bosun_common::project::ProjectSummary;
-use bosun_common::project::ProjectView;
+use bosun_common::secrets::SecretInfo;
 use bosun_common::session::Session;
 use bosun_common::session::SessionEventsFrame;
 use bosun_common::session::SessionView;
@@ -26,6 +34,8 @@ use serde_json::json;
 use crate::api::AddMcpServerRequest;
 use crate::api::AddMessageRequest;
 use crate::api::AddSkillRepoRequest;
+use crate::api::ChangeDecisionRequest;
+use crate::api::DecisionMessageRequest;
 use crate::api::DirsQuery;
 use crate::api::EventsQuery;
 use crate::api::HistoryPage;
@@ -36,12 +46,14 @@ use crate::api::PatchSkillRepoRequest;
 use crate::api::PersonaSummary;
 use crate::api::PushEndpoint;
 use crate::api::PushPublicKey;
-use crate::api::ShuffledAvatar;
+use crate::api::Reader;
+use crate::api::SetSecretRequest;
+use crate::api::TreesQuery;
+use crate::api::UpdateDecisionRequest;
 use crate::api::UpdateMcpServerRequest;
 use crate::api::UpdateSessionRequest;
 use crate::push::SubscriptionBody;
 use crate::registry::NodeHealth;
-use crate::ui::ViewportReport;
 
 pub fn client_api_schema() -> Value {
     let settings = SchemaSettings::draft2020_12();
@@ -56,12 +68,20 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<PatchSkillRepoRequest>();
     generator.subschema_for::<AddMcpServerRequest>();
     generator.subschema_for::<UpdateMcpServerRequest>();
+    generator.subschema_for::<SetSecretRequest>();
     generator.subschema_for::<SubscriptionBody>();
     generator.subschema_for::<PushEndpoint>();
-    generator.subschema_for::<ViewportReport>();
     generator.subschema_for::<DirsQuery>();
     generator.subschema_for::<HistoryQuery>();
     generator.subschema_for::<EventsQuery>();
+    generator.subschema_for::<TreesQuery>();
+    generator.subschema_for::<Reader>();
+    generator.subschema_for::<UpdateDecisionRequest>();
+    generator.subschema_for::<ChangeDecisionRequest>();
+    generator.subschema_for::<DecisionMessageRequest>();
+    generator.subschema_for::<DiffQuery>();
+    generator.subschema_for::<EditMessageRequest>();
+    generator.subschema_for::<OpenPullRequestRequest>();
 
     generator.subschema_for::<SessionWithStatus>();
     generator.subschema_for::<SessionView>();
@@ -70,26 +90,30 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<HistoryPage>();
     generator.subschema_for::<CrewView>();
     generator.subschema_for::<TreeCard>();
+    generator.subschema_for::<SinceYouLeft>();
+    generator.subschema_for::<TreeDecisions>();
+    generator.subschema_for::<SessionChanges>();
+    generator.subschema_for::<FileDiff>();
+    generator.subschema_for::<BranchPullRequest>();
+    generator.subschema_for::<PullRequest>();
+    generator.subschema_for::<PushResult>();
     generator.subschema_for::<NodeHealth>();
     generator.subschema_for::<DirListing>();
     generator.subschema_for::<PersonaSummary>();
-    generator.subschema_for::<ShuffledAvatar>();
-    generator.subschema_for::<ProjectSummary>();
-    generator.subschema_for::<ProjectView>();
     generator.subschema_for::<SkillRepo>();
     generator.subschema_for::<McpServer>();
     generator.subschema_for::<McpAuthorization>();
+    generator.subschema_for::<SecretInfo>();
     generator.subschema_for::<PushPublicKey>();
     generator.subschema_for::<ErrorBody>();
 
     generator.subschema_for::<CrewFrame<'static>>();
     generator.subschema_for::<SessionEventsFrame>();
-    generator.subschema_for::<ProjectFrame>();
 
     json!({
         "$schema": meta_schema,
         "title": "Bosun client API",
-        "description": "Every type the client routes under /api/v1 take or send, each under its name in $defs. A frame type (CrewFrame, SessionEventsFrame, ProjectFrame) describes one Server-Sent Events frame as {event, data}: event is the frame's SSE event: field, not a JSON field, and data is the frame's JSON body, the whole of the SSE data: field.",
+        "description": "Every type the client routes under /api/v1 take or send, each under its name in $defs. A frame type (CrewFrame, SessionEventsFrame) describes one Server-Sent Events frame as {event, data}: event is the frame's SSE event: field, not a JSON field, and data is the frame's JSON body, the whole of the SSE data: field.",
         "$defs": generator.take_definitions(true),
     })
 }
@@ -120,14 +144,23 @@ mod tests {
         assert_eq!(
             frame_names(&schema, "CrewFrame"),
             [
-                "snapshot", "members", "item", "tasks", "file", "now", "question", "delta", "ended"
+                "snapshot",
+                "members",
+                "cost",
+                "item",
+                "tasks",
+                "file",
+                "now",
+                "question",
+                "decisions",
+                "delta",
+                "ended"
             ]
         );
         assert_eq!(
             frame_names(&schema, "SessionEventsFrame"),
             ["event", "delta", "history"]
         );
-        assert_eq!(frame_names(&schema, "ProjectFrame"), ["project", "gone"]);
         assert!(
             schema["description"]
                 .as_str()
@@ -148,11 +181,34 @@ mod tests {
             "Event",
             "LiveDelta",
             "HistoryMarker",
-            "ProjectView",
-            "ProjectGone",
         ] {
             assert!(schema["$defs"][body].is_object(), "{body} is not named");
         }
+    }
+
+    /// `EventSource` fires its own `open` and `error` events, so a frame of
+    /// either name would reach the client's connection handlers instead.
+    #[test]
+    fn no_frame_takes_a_name_event_source_uses() {
+        let schema = client_api_schema();
+        for frame_type in ["CrewFrame", "SessionEventsFrame"] {
+            let names = frame_names(&schema, frame_type);
+            for reserved in ["open", "error", "message"] {
+                assert!(
+                    !names.iter().any(|name| name == reserved),
+                    "{frame_type} names a frame {reserved}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_schema_names_no_avatar() {
+        let schema = client_api_schema();
+        for name in ["Avatar", "ShuffledAvatar", "PersonaLook"] {
+            assert!(schema["$defs"].get(name).is_none(), "{name} is named");
+        }
+        assert!(!schema.to_string().contains("avatar"));
     }
 
     #[test]
@@ -161,6 +217,9 @@ mod tests {
         let defs = schema["$defs"].as_object().unwrap();
         assert!(defs.contains_key("ErrorBody"));
         assert!(defs.contains_key("CreateSessionRequest"));
+        for gone in ["ProjectView", "ProjectFrame", "ProjectSummary"] {
+            assert!(!defs.contains_key(gone), "{gone} is still named");
+        }
         // schemars gives a second type of a name taken already a numbered
         // name, which a client cannot tell from the type's own.
         let numbered: Vec<&String> = defs
@@ -168,5 +227,27 @@ mod tests {
             .filter(|name| name.ends_with(|c: char| c.is_ascii_digit()))
             .collect();
         assert!(numbered.is_empty(), "{numbered:?}");
+    }
+
+    /// The front end generates its API types from this file, so a type that
+    /// changes here must change there in the same commit.
+    #[test]
+    fn the_front_end_schema_file_is_current() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/src/api/schema.json");
+        let mut current = serde_json::to_string_pretty(&client_api_schema()).unwrap();
+        current.push('\n');
+        if std::env::var_os("BOSUN_WRITE_SCHEMA").is_some_and(|value| value == "1") {
+            std::fs::write(&path, &current).unwrap();
+            return;
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            committed == current,
+            "{} differs from client_api_schema(); update it with \
+             `BOSUN_SKIP_WEB_BUILD=1 BOSUN_WRITE_SCHEMA=1 cargo test -p bosun-control \
+             the_front_end_schema_file_is_current`",
+            path.display()
+        );
     }
 }

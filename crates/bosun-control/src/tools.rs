@@ -6,11 +6,13 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::Context;
 use bosun_agent::agent_loop::ToolError;
 use bosun_agent::agent_loop::ToolExecutor;
 use bosun_agent::agent_loop::ToolOutcome;
+use bosun_common::secrets::SecretEnv;
 use bosun_common::session::Permission;
 use bosun_common::tool::ToolDelta;
 use bosun_common::tool::ToolMsg;
@@ -19,13 +21,13 @@ use bosun_common::tool::read_tool_frame;
 use bosun_common::tool::write_tool_frame;
 use bosun_common::tunnel::LogicalStream;
 use bosun_store::store::Store;
+use bosun_store::store::StoreError;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tracing::debug;
 use tracing::warn;
 
-use crate::projects::ToolActivity;
 use crate::tunnel::TunnelError;
 use crate::tunnel::TunnelRegistry;
 
@@ -36,9 +38,6 @@ use crate::tunnel::TunnelRegistry;
 pub struct TunnelToolExecutor {
     pub tunnels: Arc<TunnelRegistry>,
     pub store: Store,
-    /// Told when each call starts and finishes, so the project map reads a
-    /// working copy again after a call that can change it. None tells nobody.
-    pub activity: Option<mpsc::UnboundedSender<ToolActivity>>,
 }
 
 impl ToolExecutor for TunnelToolExecutor {
@@ -52,22 +51,18 @@ impl ToolExecutor for TunnelToolExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ToolOutcome, ToolError>> + Send>> {
         let tunnels = self.tunnels.clone();
         let store = self.store.clone();
-        let activity = self.activity.clone();
         Box::pin(async move {
-            let report = |finished: bool| {
-                if let Some(activity) = &activity {
-                    let _ = activity.send(ToolActivity {
-                        session_id: session_id.clone(),
-                        tool: name.clone(),
-                        finished,
-                    });
-                }
-            };
-            report(false);
-            let outcome =
-                call_tool(&tunnels, &store, &session_id, &run_id, &name, &args, &delta).await;
-            report(true);
-            Ok(outcome?)
+            Ok(call_tool(
+                &tunnels,
+                &store,
+                &session_id,
+                &run_id,
+                &name,
+                &args,
+                &delta,
+                MODEL_SECRET_TOOLS,
+            )
+            .await?)
         })
     }
 
@@ -92,8 +87,8 @@ impl ToolExecutor for TunnelToolExecutor {
     }
 }
 
-/// Runs one executor operation for a session outside its loop, such as the
-/// project map's `git_state`. A shell run's output is dropped.
+/// Runs one executor operation for a session outside its loop, such as
+/// `git_state`. A shell run's output is dropped.
 pub async fn call_executor(
     tunnels: &TunnelRegistry,
     store: &Store,
@@ -103,9 +98,27 @@ pub async fn call_executor(
 ) -> anyhow::Result<ToolOutcome> {
     let (delta, _) = mpsc::unbounded_channel();
     let run_id = uuid::Uuid::new_v4().to_string();
-    call_tool(tunnels, store, session_id, &run_id, name, args, &delta).await
+    call_tool(
+        tunnels,
+        store,
+        session_id,
+        &run_id,
+        name,
+        args,
+        &delta,
+        CONTROL_PLANE_SECRET_TOOLS,
+    )
+    .await
 }
 
+/// The tools whose `secrets` argument a model's call may use.
+const MODEL_SECRET_TOOLS: &[&str] = &["shell"];
+/// The same for the control plane's own calls, such as the reader's push.
+/// `git_push` is not here for a model: the loop never forwards a name that is
+/// not a canonical tool, and this list keeps a secret off it if one came.
+const CONTROL_PLANE_SECRET_TOOLS: &[&str] = &["shell", "git_push"];
+
+#[allow(clippy::too_many_arguments)] // `secret_tools` says which caller this is
 async fn call_tool(
     tunnels: &TunnelRegistry,
     store: &Store,
@@ -114,6 +127,7 @@ async fn call_tool(
     name: &str,
     args: &Value,
     delta: &mpsc::UnboundedSender<ToolDelta>,
+    secret_tools: &[&str],
 ) -> anyhow::Result<ToolOutcome> {
     debug!(
         msg = "dispatching tool call to the executor",
@@ -121,6 +135,25 @@ async fn call_tool(
         tool = %name,
         run_id = %run_id
     );
+    let env = if secret_tools.contains(&name) {
+        match resolve_secrets(store, args).await? {
+            Ok(env) => env,
+            Err(refusal) => {
+                warn!(
+                    msg = "call refused: its secrets argument does not resolve",
+                    session_id = %session_id,
+                    run_id = %run_id,
+                    error = %refusal
+                );
+                return Ok(ToolOutcome {
+                    content: json!({ "error": refusal }),
+                    is_error: true,
+                });
+            }
+        }
+    } else {
+        SecretEnv::default()
+    };
     let node = resolve_session_node(store, session_id).await?;
     let mut conn = open_connection(tunnels, &node, session_id).await?;
     write_tool_frame(
@@ -129,6 +162,7 @@ async fn call_tool(
             run_id: run_id.to_string(),
             tool: name.to_string(),
             args: args.clone(),
+            env,
         },
     )
     .await
@@ -143,6 +177,9 @@ async fn call_tool(
             .with_context(|| format!("the node closed the connection while {name} was running"))?;
         match message {
             ToolMsg::Error { message } => {
+                // The store redacts the stored result; the log line is
+                // written before that, so it is redacted here.
+                let message = store.redactor().await?.redact_text(&message);
                 warn!(
                     msg = "executor refused the tool call",
                     session_id = %session_id,
@@ -212,6 +249,37 @@ async fn call_tool(
                 );
             }
         }
+    }
+}
+
+/// The values of the secrets a call names in `secrets`, each use
+/// counted, or the reason the call is refused: the argument is not a list of
+/// names, or a name has no stored secret.
+async fn resolve_secrets(store: &Store, args: &Value) -> anyhow::Result<Result<SecretEnv, String>> {
+    let names: Vec<String> = match args.get("secrets") {
+        None | Some(Value::Null) => return Ok(Ok(SecretEnv::default())),
+        Some(Value::Array(items)) => {
+            match items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect()
+            {
+                Some(names) => names,
+                None => return Ok(Err("secrets must be a list of secret names".to_string())),
+            }
+        }
+        Some(_) => return Ok(Err("secrets must be a list of secret names".to_string())),
+    };
+    if names.is_empty() {
+        return Ok(Ok(SecretEnv::default()));
+    }
+    let now_secs = bosun_common::time::unix_secs(SystemTime::now());
+    match store.use_secrets(&names, now_secs).await {
+        Ok(env) => Ok(Ok(env)),
+        Err(StoreError::SecretNotFound { name }) => Ok(Err(format!(
+            "no secret is named {name}; the reader adds secrets in Setup"
+        ))),
+        Err(error) => Err(anyhow::Error::new(error).context("failed to read the call's secrets")),
     }
 }
 
@@ -370,7 +438,9 @@ mod tests {
                         _ => return,
                     };
                     let reply = match op {
-                        ToolOp::Call { tool, args, .. } => match tool.as_str() {
+                        ToolOp::Call {
+                            tool, args, env, ..
+                        } => match tool.as_str() {
                             "echo" => Some(ToolMsg::Result {
                                 content: json!({ "echo": "hi" }),
                             }),
@@ -379,6 +449,15 @@ mod tests {
                             }),
                             "shell" => {
                                 let exit_code = args["exit_code"].as_i64().unwrap_or(0) as i32;
+                                if !env.is_empty() {
+                                    let _ = write_tool_frame(
+                                        &mut conn,
+                                        &ToolMsg::Event {
+                                            text: serde_json::to_string(&env).unwrap(),
+                                        },
+                                    )
+                                    .await;
+                                }
                                 let _ = write_tool_frame(
                                     &mut conn,
                                     &ToolMsg::Event {
@@ -395,6 +474,9 @@ mod tests {
                                 .await;
                                 Some(ToolMsg::Done { exit_code })
                             }
+                            "git_push" => Some(ToolMsg::Result {
+                                content: json!({ "env": env.0.keys().collect::<Vec<_>>() }),
+                            }),
                             "spill" => Some(ToolMsg::Spilled {
                                 file: "tool-output/run-big-file-read.txt".into(),
                                 preview: "head".into(),
@@ -426,7 +508,6 @@ mod tests {
             TunnelToolExecutor {
                 tunnels: Arc::new(tunnels),
                 store,
-                activity: None,
             },
             session_id,
             node,
@@ -481,6 +562,127 @@ mod tests {
             json!({ "output": "building...finished", "exit_code": 0 })
         );
         assert!(!outcome.is_error);
+    }
+
+    #[tokio::test]
+    async fn a_shell_call_sends_the_values_of_the_secrets_it_names() {
+        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        executor
+            .store
+            .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
+            .await
+            .unwrap();
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+
+        let outcome = executor
+            .call(
+                session_id,
+                "run-s".into(),
+                "shell".into(),
+                json!({ "command": "git push", "secrets": ["GITHUB_TOKEN"] }),
+                delta_tx,
+            )
+            .await
+            .unwrap();
+
+        assert!(!outcome.is_error);
+        let output = outcome.content["output"].as_str().unwrap();
+        assert!(
+            output.starts_with(r#"{"GITHUB_TOKEN":"ghp_value123"}"#),
+            "the node never received the value: {output}"
+        );
+        assert_eq!(executor.store.list_secrets().await.unwrap()[0].uses, 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_control_planes_push_gets_the_secrets_it_names() {
+        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        executor
+            .store
+            .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
+            .await
+            .unwrap();
+        let args = json!({ "secrets": ["GITHUB_TOKEN"] });
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+
+        let from_model = executor
+            .call(
+                session_id.clone(),
+                "run-p".into(),
+                "git_push".into(),
+                args.clone(),
+                delta_tx,
+            )
+            .await
+            .unwrap();
+        let from_reader = call_executor(
+            &executor.tunnels,
+            &executor.store,
+            &session_id,
+            "git_push",
+            &args,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(from_model.content["env"], json!([]));
+        assert_eq!(from_reader.content["env"], json!(["GITHUB_TOKEN"]));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_secret_fails_the_call_before_it_reaches_the_node() {
+        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+
+        let outcome = executor
+            .call(
+                session_id,
+                "run-u".into(),
+                "shell".into(),
+                json!({ "command": "git push", "secrets": ["GHOST_TOKEN"] }),
+                delta_tx,
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.is_error);
+        assert!(
+            outcome.content.get("output").is_none(),
+            "the node ran the call"
+        );
+        assert!(
+            outcome.content["error"]
+                .as_str()
+                .unwrap()
+                .contains("GHOST_TOKEN"),
+            "the error names the secret: {}",
+            outcome.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secrets_argument_that_is_not_a_list_of_names_fails_the_call() {
+        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+
+        for secrets in [json!("GITHUB_TOKEN"), json!([1])] {
+            let outcome = executor
+                .call(
+                    session_id.clone(),
+                    "run-b".into(),
+                    "shell".into(),
+                    json!({ "command": "git push", "secrets": secrets }),
+                    delta_tx.clone(),
+                )
+                .await
+                .unwrap();
+
+            assert!(outcome.is_error);
+            assert!(
+                outcome.content.get("output").is_none(),
+                "the node ran the call"
+            );
+        }
     }
 
     #[tokio::test]
@@ -660,7 +862,6 @@ mod tests {
         let executor = TunnelToolExecutor {
             tunnels: Arc::new(TunnelRegistry::new()),
             store,
-            activity: None,
         };
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 

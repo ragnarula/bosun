@@ -5,6 +5,8 @@
 
 > Superseded in part by `2026-11-12-client-api.md`: `/ui/` is a reserved prefix, so the OAuth callback check refuses every path below `/ui/`, and an `oauth_redirect_uri` such as `/ui/oauth/callback` fails boot.
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane, its modules, its source checks and its routes `/`, `/ui` and `/ui/` are removed. The web front end is a React app built with Vite, and the control plane embeds its build.
+
 ## Context
 
 The web pane is the control plane's browser client. `crates/bosun-control/src/ui.rs` embeds it in the binary with `include_str!` and serves it at `/` and `/ui`, which `crates/bosun-control/src/api.rs` registers. The page is served `no-store`, with the build's version written into a `bosun-version` meta tag. The vendored mermaid bundle is a separate embedded file at `/ui/mermaid.min.js`, cached for a day.

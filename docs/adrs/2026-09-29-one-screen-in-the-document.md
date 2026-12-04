@@ -3,6 +3,8 @@
 **Date:** 2026-09-29
 **Author:** Raghav
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane and `POST /api/v1/viewport-report` are removed.
+
 ## Context
 
 The web pane (`crates/bosun-control/src/ui/`) has five screens: the home column with the session list (`#home`), an open session (`#session-view`), and the machines, skills and MCP tabs (`#machines-tab`, `#skills-tab`, `#mcp-tab`). It also has sheets: the new-session sheet, the session's ⋯ sheet (`#view-sheet`), the ask sheet inside the composer, and the child panel, which covers the session on a phone.

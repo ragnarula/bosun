@@ -3,6 +3,8 @@
 **Date:** 2026-09-27
 **Author:** Raghav
 
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane and the terminal client that drew the row are removed. `Block::ContextSize` and the row in the model's thread stand.
+
 ## Context
 
 Every completion reports its input tokens, and the loop keeps them: `last_input_tokens` is what `maybe_compact` compares against the compaction threshold, and each count is recorded as a `ModelCall` event, which both clients draw as a row — `claude-test completion (12 in, 60 out, $0.0000)`. The model's own thread holds nothing of the kind. An agent working a long session therefore cannot see how full its context is, how close it is to compaction, or that the thread it is reading is about to be replaced by a summary, so it cannot decide to clear its context, to write something down, or to stop going deeper.

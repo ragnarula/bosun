@@ -3,6 +3,8 @@
 **Date:** 2026-10-08
 **Author:** Pete
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the project map is removed, with `bosun_control::projects`, `/api/v1/projects`, its stream, the `merged_lanes` table, `merged_branch_hours`, the pull request polling and `bosun map`. The executor's `git_state` operation and `GitState` stay, for the Edits view.
+
 ## Context
 
 The project map shows every branch that Bosun sessions work on in one repository: where each is checked out, what is not committed, which commits are pushed, how far each branch is from main, its pull request, and the files two branches both change. The facts live in each session's working copy on its node. A session's folder is `sessions.node` and `sessions.dir`; the control plane reaches the node only through the tool tunnel, by session id, and the executor already runs read-only commands in the session's folder for tools such as `repo_standards`.

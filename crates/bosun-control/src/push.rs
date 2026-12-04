@@ -38,7 +38,6 @@ use tracing::instrument;
 use tracing::warn;
 
 /// How often the loop reads the trees' state while a browser is subscribed.
-/// The pane reads the session list as often.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The record size written into each message's header. A push message is one
@@ -57,8 +56,8 @@ const TTL_SECS: u32 = 24 * 3600;
 /// How long a VAPID signature is valid. RFC 8292 allows at most 24 hours.
 const SIGNATURE_SECS: i64 = 12 * 3600;
 
-/// The `sub` claim for a pane that subscribed from an origin that is not an
-/// https URL, such as a pane on `http://localhost`. RFC 8292 asks for a
+/// The `sub` claim for a front end that subscribed from an origin that is
+/// not an https URL, such as one on `http://localhost`. RFC 8292 asks for a
 /// `mailto:` or `https:` contact.
 const FALLBACK_SUBJECT: &str = "mailto:bosun@localhost";
 
@@ -109,7 +108,7 @@ impl PushKey {
     }
 }
 
-/// A subscription the pane posts, in the shape `PushSubscription.toJSON()`
+/// A subscription the front end posts, in the shape `PushSubscription.toJSON()`
 /// gives it.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SubscriptionBody {
@@ -165,7 +164,7 @@ pub struct Notice {
     /// The tree's root id. A notification with the same tag replaces the
     /// last one, so a tree has one notification at a time.
     pub tag: String,
-    /// The pane address that opens the tree.
+    /// The front end's path that opens the tree.
     pub url: String,
 }
 
@@ -257,7 +256,7 @@ pub fn notice(root: &Session, trigger: Trigger, question: Option<&str>) -> Notic
         title,
         body: truncate(body),
         tag: root.id.clone(),
-        url: format!("/#s={}", url_component(&root.id)),
+        url: format!("{}/s/{}", crate::ui::work_path(), url_component(&root.id)),
     }
 }
 
@@ -796,7 +795,7 @@ mod tests {
         assert_eq!(asked.title, "lead asks");
         assert_eq!(asked.body, "Merge now?");
         assert_eq!(asked.tag, "s 1");
-        assert_eq!(asked.url, "/#s=s%201");
+        assert_eq!(asked.url, "/work/s/s%201");
 
         root.summary = Some("Fixing the build".into());
         let done = notice(&root, Trigger::TasksComplete, None);

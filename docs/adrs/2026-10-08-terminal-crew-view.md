@@ -7,6 +7,8 @@
 
 > Superseded in part by `2026-11-12-client-api.md`: the reducer moves to `bosun_common::crew` and runs on the control plane, and `bosun open` draws the crew stream's frames. It uses the pane's words, members arrive on the stream instead of from the session poll, and the Log opens the session's `/api/v1/sessions/{id}/events` while it is shown, the option this ADR rejected. Chat and Crew hold the newest 500 messages of the tree. The flags, the tags, `bosun list` and the wide layout stand.
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: the terminal client is removed, with `bosun open`, `bosun list` and their drawing code. The crew rules stay in `bosun_common::crew`, and the control plane serves the crew stream.
+
 ## Context
 
 `bosun open` attaches to one session: it replays and follows `GET /sessions/{id}/events`, draws the session's transcript, and polls `GET /sessions` every two seconds to count the session's live children. `bosun list` prints one table row per session, children indented under their root. Neither says who in a tree is working, on what, which files changed, how far the task list has got, or which tree needs the user.

@@ -1,8 +1,12 @@
+pub mod ask;
 pub mod config;
 pub mod crew;
+pub mod decision;
+pub mod edits;
 pub mod error;
+pub mod git_state;
 pub mod mcp;
-pub mod project;
+pub mod secrets;
 pub mod session;
 pub mod skills;
 pub mod target;

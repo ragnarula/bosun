@@ -194,7 +194,11 @@ impl CommandResult {
 /// what `source` names.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CreateSessionRequest {
-    pub node: String,
+    /// The node the session runs on. With none, the control plane picks the
+    /// up node with the fewest sessions that have not stopped. A `dir`
+    /// source names a folder on one node, so it needs a node.
+    #[serde(default)]
+    pub node: Option<String>,
     pub source: SessionSource,
     /// Persona the session runs under; the control plane's `default_persona`
     /// is used when none is given.
@@ -309,6 +313,14 @@ mod tests {
         assert_eq!(request.persona, None);
         assert_eq!(request.prompt, None);
         assert!(request.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn a_create_request_needs_no_node() {
+        let request: CreateSessionRequest =
+            serde_json::from_str(r#"{"source":{"clone":{"repo_url":"https://example.com/repo"}}}"#)
+                .unwrap();
+        assert_eq!(request.node, None);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 **Date:** 2026-09-12
 **Author:** Raghav
 
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane and the terminal client are removed, and the `bosun` binary no longer depends on `chrono`. The `at_ms` stamps stand.
+
 ## Context
 
 Sessions run a per-session agent loop on the control plane. Both clients — the terminal client and the web pane — watch a session over one SSE stream that replays the store's durable events, polls for new ones, and streams live text deltas. The transcript therefore says what happened and never when: the only times on screen are the activity console's durations, which are deltas between `Event::Activity` stamps. A reader cannot tell whether a turn took two seconds or two minutes, so a session that moves quickly reads like one that has stalled.

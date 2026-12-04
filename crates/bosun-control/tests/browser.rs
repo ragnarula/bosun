@@ -1,11 +1,11 @@
-//! The web pane's browser tests. The real control-plane router serves the pane
-//! and the session API from a temporary store seeded with sessions, and
-//! `tests/browser/pane.py` drives the pane in a phone-sized Chromium through
-//! Playwright. No loop or node runs: the pane reads everything it draws from
-//! the store.
+//! The web front end's browser checks. The real control-plane router serves
+//! the front end and the client API from a temporary store seeded with
+//! sessions, and Playwright Test in `web/` drives the front end in a
+//! phone-sized and a laptop-sized Chromium. No loop or node runs: the front
+//! end reads everything it draws from the store.
 //!
-//! The test needs `python3` with the `playwright` package and its Chromium on
-//! the machine, so it is `#[ignore]`d and runs on demand. See
+//! The test needs `npm ci` in `web/` and Playwright's Chromium, so it is
+//! `#[ignore]`d and runs on demand. See
 //! `docs/developer/workflows/running-tests.md`.
 
 use std::collections::HashMap;
@@ -13,11 +13,15 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use bosun_common::project::CommitInfo;
-use bosun_common::project::DirtyFile;
-use bosun_common::project::FileOp;
-use bosun_common::project::GitState;
+use bosun_common::ask::Ask;
+use bosun_common::ask::Question;
+use bosun_common::ask::QuestionOption;
+use bosun_common::config::PersonaConfig;
+use bosun_common::decision::DecisionMade;
+use bosun_common::decision::DecisionState;
+use bosun_common::decision::NewDecision;
 use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
@@ -27,13 +31,13 @@ use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_common::session::Session;
 use bosun_common::session::SessionState;
+use bosun_common::types::UpdateStatus;
 use bosun_control::api::AppState;
 use bosun_control::api::router;
 use bosun_control::commands::CommandQueue;
 use bosun_control::loops::AgentRegistry;
 use bosun_control::mcp_manager::McpManager;
 use bosun_control::mcp_oauth::McpOAuthContext;
-use bosun_control::projects::ProjectHub;
 use bosun_control::registry::NodeRegistry;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
@@ -41,20 +45,18 @@ use bosun_store::store::RouteAnswer;
 use bosun_store::store::Store;
 use serde_json::json;
 
-/// A session in a worktree of the seeded sessions' repository, so the project
-/// map has two lanes.
-const MAP: &str = "map-session";
-/// The session with a long transcript. `pane.py` names the same ids.
+/// The node every seeded session works on.
+const NODE: &str = "node-1";
+/// The session with a long transcript.
 const LONG: &str = "long-session";
-/// The long session's child, whose screen its watch control opens.
+/// The long session's child, which the long session spawns.
 const CHILD: &str = "child-session";
 /// A session whose question and its answered copy sit on either side of the
 /// first page boundary.
 const ASK: &str = "ask-session";
 /// The child whose question the ask session surfaced.
 const ASK_CHILD: &str = "ask-child";
-/// A running session whose newest event is loop activity, so its header
-/// counts the seconds since that activity.
+/// A running session whose newest event is loop activity.
 const RUNNING: &str = "running-session";
 /// A session whose last message is a question nobody has answered.
 const PENDING_ASK: &str = "pending-ask-session";
@@ -80,60 +82,73 @@ const CHAIN_RESEARCHER: &str = "chain-researcher";
 /// holds a folded line, a write's card and a failed card, and its Files view
 /// holds the written file.
 const FILES: &str = "files-session";
+/// A session that last did anything six days ago, so Work shows it parked.
+const PARKED: &str = "parked-session";
+/// A session whose lead asks the reader two questions, each option with its
+/// reasons and one recommended.
+const QUESTIONS: &str = "questions-session";
+/// A session whose agents made decisions: one open, one kept, one with the
+/// reader, while the lead asks the reader a question.
+const DECISIONS: &str = "decisions-session";
+/// How long before the run the reader last left the Work list.
+const SEEN_AGO_MS: u64 = 3 * 60 * 60 * 1000;
 /// The call id the kinds session leaves unanswered and the reuse session
 /// answers.
 const UNANSWERED_CALL: &str = "message-child-open";
 /// How many turns the long session holds. Each turn is four messages, so the
 /// transcript is many pages long.
 const TURNS: usize = 300;
-/// How long the whole script may run. It takes about 70 seconds; a hung
-/// browser must not hold the test forever.
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
-/// The exit status `pane.py` returns when it cannot start Chromium, most often
-/// because Playwright or its Chromium is not installed.
-const NO_BROWSER: i32 = 2;
 /// Root sessions beyond the seeded ones, so the home list scrolls.
 const FILLER_SESSIONS: usize = 40;
+/// How long the whole Playwright run may take. A hung browser must not hold
+/// the test forever.
+const PLAYWRIGHT_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[tokio::test]
-#[ignore = "needs python3 with playwright and its chromium"]
-async fn the_pane_works_on_a_phone() {
+#[ignore = "needs playwright and its chromium"]
+async fn the_front_end_passes_its_browser_checks() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("sessions.db")).unwrap();
     seed(&store).await;
-    let projects = Arc::new(ProjectHub::new(Duration::from_secs(86_400), false));
-    seed_project(&store, &projects).await;
-    let addr = serve(store, projects).await;
+    let addr = serve(store).await;
 
-    // `BOSUN_PANE_SCRIPT` runs another script against the same seeded server,
-    // such as one that takes screenshots while the pane is being designed.
-    let script = std::env::var_os("BOSUN_PANE_SCRIPT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/browser/pane.py"));
-    let mut checks = tokio::process::Command::new("python3")
-        .arg(&script)
-        .arg(format!("http://{addr}"))
+    let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    // The pinned binary runs directly, so `kill_on_drop` stops Playwright
+    // itself. Windows installs it as a batch file.
+    let name = if cfg!(windows) {
+        "playwright.cmd"
+    } else {
+        "playwright"
+    };
+    let playwright = web.join("node_modules/.bin").join(name);
+    let mut checks = tokio::process::Command::new(&playwright)
+        .arg("test")
+        .current_dir(&web)
+        .env("BOSUN_BASE_URL", format!("http://{addr}"))
         .kill_on_drop(true)
         .spawn()
-        .expect("python3 should be on PATH: see docs/developer/workflows/running-tests.md");
-    let status = tokio::time::timeout(SCRIPT_TIMEOUT, checks.wait())
+        .expect("web/node_modules should hold Playwright: run `npm ci` in web/, and see docs/developer/workflows/running-tests.md");
+    let status = tokio::time::timeout(PLAYWRIGHT_TIMEOUT, checks.wait())
         .await
-        .expect("pane.py should finish within its timeout")
+        .expect("Playwright should finish within its timeout")
         .unwrap();
-    assert_ne!(
-        status.code(),
-        Some(NO_BROWSER),
-        "pane.py could not start Chromium; its error is printed above. If Playwright or its Chromium is not installed, see docs/developer/workflows/running-tests.md"
+    assert!(
+        status.success(),
+        "Playwright reported failed checks; its output is printed above. If Chromium is not installed, see docs/developer/workflows/running-tests.md"
     );
-    assert!(status.success(), "pane.py reported failed checks");
 }
 
-/// The real router over `store`, on a free port. Nothing is configured, so the
-/// routes that start work answer with an error; the pane only reads here.
-async fn serve(store: Store, projects: Arc<ProjectHub>) -> SocketAddr {
+/// The real router over `store`, on a free port. The seeded sessions' node is
+/// up and two personas are configured, so the start box has choices, but no
+/// node answers commands, so the routes that start work never finish.
+async fn serve(store: Store) -> SocketAddr {
     let oauth = McpOAuthContext::new(reqwest::Client::new(), store.clone(), None);
+    // No heartbeat follows, so the node stays up only for the timeout, which
+    // outlasts the whole run.
+    let registry = NodeRegistry::new(PLAYWRIGHT_TIMEOUT);
+    registry.upsert(NODE, "test", UpdateStatus::default(), SystemTime::now());
     let state = Arc::new(AppState {
-        registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
+        registry: Arc::new(registry),
         commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
         tunnels: Arc::new(TunnelRegistry::new()),
         store: store.clone(),
@@ -144,16 +159,17 @@ async fn serve(store: Store, projects: Arc<ProjectHub>) -> SocketAddr {
             HashMap::new(),
         )),
         providers: HashMap::new(),
-        personas: HashMap::new(),
-        default_persona: None,
+        personas: HashMap::from([persona("coder"), persona("reviewer")]),
+        default_persona: Some("coder".into()),
         oauth_redirect_uri: None,
+        cors_origins: Vec::new(),
+        parked_after_days: 3,
         mcp: Arc::new(McpManager::new(
             store.clone(),
             oauth.clone(),
             reqwest::Client::new(),
         )),
         mcp_oauth: oauth,
-        projects,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -161,6 +177,17 @@ async fn serve(store: Store, projects: Arc<ProjectHub>) -> SocketAddr {
         axum::serve(listener, router(state)).await.unwrap();
     });
     addr
+}
+
+fn persona(name: &str) -> (String, PersonaConfig) {
+    let config = PersonaConfig {
+        model: "test-model".into(),
+        permission: Permission::ReadWrite,
+        allowed_tools: "*".into(),
+        description: format!("the {name}"),
+        system_prompt: None,
+    };
+    (name.into(), config)
 }
 
 async fn seed(store: &Store) {
@@ -176,6 +203,13 @@ async fn seed(store: &Store) {
     seed_open_ask_session(store).await;
     seed_chain_session(store).await;
     seed_files_session(store).await;
+    seed_parked_session(store).await;
+    seed_questions_session(store).await;
+    seed_decisions_session(store).await;
+    store
+        .set_reader_seen_at_ms(now_ms() - SEEN_AGO_MS)
+        .await
+        .unwrap();
     for i in 0..FILLER_SESSIONS {
         // A summary with no break in it is what a model writes for a path or
         // an identifier, and the list row must still fit the screen.
@@ -258,8 +292,7 @@ async fn seed_long_session(store: &Store) {
             .unwrap();
         text(store, LONG, Role::Assistant, &format!("reply {i}{wide}")).await;
     }
-    // The spawn sits in the newest page, so its result's watch control is on
-    // screen when the session opens.
+    // The spawn sits in the newest page of the transcript.
     message(
         store,
         LONG,
@@ -299,8 +332,8 @@ async fn seed_child(store: &Store) {
 /// is routed back to the child, as the loop and the answer route record it.
 /// Routing appends the answered copy of the question as an event, so the
 /// question and its copy are two message events. The session is seeded so the
-/// pane's first page opens with the copy and the question is the last message
-/// of the page before it; `pane.py` checks that the boundary falls there.
+/// first page of its history opens with the copy and the question is the last
+/// message of the page before it.
 async fn seed_ask_session(store: &Store) {
     create(store, ASK, None, Some("the ask session"), 1_999_999).await;
     create(store, ASK_CHILD, Some(ASK), None, 1_999_998).await;
@@ -312,13 +345,15 @@ async fn seed_ask_session(store: &Store) {
         .append_message(
             ASK,
             Role::Assistant,
-            &Block::Ask {
-                message: question.into(),
-                options: vec!["first".into(), "second".into()],
+            &Block::Ask(Ask {
                 child_id: Some(ASK_CHILD.into()),
                 answer: None,
                 origin: Some(ASK_CHILD.into()),
-            },
+                ..Ask::new(vec![Question::plain(
+                    question,
+                    vec!["first".into(), "second".into()],
+                )])
+            }),
         )
         .await
         .unwrap();
@@ -326,7 +361,7 @@ async fn seed_ask_session(store: &Store) {
         .set_pending_ask(ASK, ASK_CHILD, ASK_CHILD, question, ask_id)
         .await
         .unwrap();
-    let routed = store.route_answer(ASK, "first").await.unwrap();
+    let routed = store.route_answer(ASK, "first", &[]).await.unwrap();
     assert_eq!(
         routed,
         RouteAnswer::Routed {
@@ -339,7 +374,7 @@ async fn seed_ask_session(store: &Store) {
 }
 
 /// The state change is recorded before the first message, so the stream's tail
-/// does not replay it: the pane learns the state from the session row only.
+/// does not replay it: a client learns the state from the session row only.
 async fn seed_running_session(store: &Store) {
     create(store, RUNNING, None, Some("the running session"), 1_999_993).await;
     store
@@ -352,6 +387,20 @@ async fn seed_running_session(store: &Store) {
             RUNNING,
             &Event::Activity {
                 at_ms: now_ms(),
+                phase: ActivityPhase::WakeStarted,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn seed_parked_session(store: &Store) {
+    create(store, PARKED, None, Some("the parked session"), 1_999_994).await;
+    store
+        .append_event(
+            PARKED,
+            &Event::Activity {
+                at_ms: now_ms() - 6 * 24 * 60 * 60 * 1000,
                 phase: ActivityPhase::WakeStarted,
             },
         )
@@ -374,13 +423,15 @@ async fn seed_pending_ask_session(store: &Store) {
         PENDING_ASK,
         Role::Assistant,
         // The ask session's question, word for word and from the same child.
-        Block::Ask {
-            message: "Which one?".into(),
-            options: vec!["first".into(), "second".into()],
+        Block::Ask(Ask {
             child_id: Some(ASK_CHILD.into()),
             answer: None,
             origin: None,
-        },
+            ..Ask::new(vec![Question::plain(
+                "Which one?",
+                vec!["first".into(), "second".into()],
+            )])
+        }),
     )
     .await;
 }
@@ -520,13 +571,15 @@ async fn seed_kinds_session(store: &Store) {
         store,
         KINDS,
         Role::Assistant,
-        Block::Ask {
-            message: "Proceed?".into(),
-            options: vec!["yes".into(), "no".into()],
+        Block::Ask(Ask {
             child_id: None,
             answer: Some("yes".into()),
             origin: None,
-        },
+            ..Ask::new(vec![Question::plain(
+                "Proceed?",
+                vec!["yes".into(), "no".into()],
+            )])
+        }),
     )
     .await;
     store
@@ -592,13 +645,124 @@ async fn seed_open_ask_session(store: &Store) {
         store,
         OPEN_ASK,
         Role::Assistant,
-        Block::Ask {
-            message: "What next?".into(),
-            options: vec![],
+        Block::Ask(Ask {
             child_id: None,
             answer: None,
             origin: None,
-        },
+            ..Ask::new(vec![Question::plain("What next?", vec![])])
+        }),
+    )
+    .await;
+}
+
+async fn seed_questions_session(store: &Store) {
+    create(
+        store,
+        QUESTIONS,
+        None,
+        Some("the questions session"),
+        1_999_984,
+    )
+    .await;
+    text(store, QUESTIONS, Role::User, "make the heartbeat robust").await;
+    let option = |label: &str, detail: &str, recommended: bool| QuestionOption {
+        label: label.into(),
+        detail: Some(detail.into()),
+        recommended,
+    };
+    message(
+        store,
+        QUESTIONS,
+        Role::Assistant,
+        Block::Ask(Ask {
+            origin: Some(QUESTIONS.into()),
+            ..Ask::new(vec![
+                Question {
+                    message: "After how many missed beats should a node be marked down?".into(),
+                    options: vec![
+                        option("3 beats", "Fastest to spot a real failure.", false),
+                        option("5 beats", "Rides out most network blips.", true),
+                    ],
+                },
+                Question {
+                    message: "When should its miss count reset?".into(),
+                    options: vec![option("At the first good beat", "Simplest.", false)],
+                },
+            ])
+        }),
+    )
+    .await;
+}
+
+async fn seed_decisions_session(store: &Store) {
+    create(
+        store,
+        DECISIONS,
+        None,
+        Some("the decisions session"),
+        1_999_983,
+    )
+    .await;
+    text(store, DECISIONS, Role::User, "add retry to the heartbeat").await;
+    let decision = |title: &str, why: &str, made: DecisionMade| NewDecision {
+        title: title.into(),
+        why: why.into(),
+        options_considered: Vec::new(),
+        files: Vec::new(),
+        made,
+    };
+    store
+        .record_decision(
+            DECISIONS,
+            &decision(
+                "Read the miss limit from config",
+                "config, so ops can tune it",
+                DecisionMade::WithReader,
+            ),
+        )
+        .await
+        .unwrap();
+    let kept = store
+        .record_decision(
+            DECISIONS,
+            &decision(
+                "Retry in the sender, not in the receiver",
+                "The receiver cannot tell a lost beat from a slow one.",
+                DecisionMade::Alone,
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .set_decision_state(kept.id, DecisionState::Kept)
+        .await
+        .unwrap();
+    store
+        .record_decision(
+            DECISIONS,
+            &NewDecision {
+                options_considered: vec!["a fixed 5 s delay".into(), "linear backoff".into()],
+                files: vec!["node/health.rs".into()],
+                ..decision(
+                    "Exponential backoff with jitter, from 1 s up to 30 s",
+                    "It matches the retry policy in control/client.rs.",
+                    DecisionMade::Alone,
+                )
+            },
+        )
+        .await
+        .unwrap();
+    message(
+        store,
+        DECISIONS,
+        Role::Assistant,
+        Block::Ask(Ask {
+            origin: Some(DECISIONS.into()),
+            ..Ask::new(vec![Question::plain(
+                "Which log level for a missed beat?",
+                vec!["warn".into(), "info".into()],
+            )])
+        }),
     )
     .await;
 }
@@ -830,13 +994,15 @@ async fn ask(
         .append_message(
             session,
             Role::Assistant,
-            &Block::Ask {
-                message: question.into(),
-                options: vec!["Pin 2.12".into(), "Move to 3".into()],
+            &Block::Ask(Ask {
                 child_id: child.map(str::to_string),
                 answer: None,
                 origin: Some(origin.into()),
-            },
+                ..Ask::new(vec![Question::plain(
+                    question,
+                    vec!["Pin 2.12".into(), "Move to 3".into()],
+                )])
+            }),
         )
         .await
         .unwrap()
@@ -910,7 +1076,7 @@ async fn member(
     store
         .create_session(&Session {
             id: id.into(),
-            node: "node-1".into(),
+            node: NODE.into(),
             repo_url: None,
             git_ref: None,
             dir: "/work/repo".into(),
@@ -941,7 +1107,7 @@ async fn create(
     store
         .create_session(&Session {
             id: id.into(),
-            node: "node-1".into(),
+            node: NODE.into(),
             repo_url: None,
             git_ref: None,
             dir: "/work/repo".into(),
@@ -972,88 +1138,4 @@ async fn message(store: &Store, session: &str, role: Role, block: Block) {
 
 fn now_ms() -> u64 {
     bosun_common::time::unix_ms(std::time::SystemTime::now())
-}
-
-/// One project of two lanes, read as a node would read them: every seeded
-/// session shares `/work/repo` on branch `crew-view`, and the map session works
-/// in a worktree of it on `project-map`. Both change `api.rs`, and the map
-/// session's edit to `watch.rs` is in the feed. No loop reads the copies again,
-/// so the map stays as seeded.
-async fn seed_project(store: &Store, projects: &ProjectHub) {
-    let session = Session {
-        id: MAP.into(),
-        dir: "/work/repo-map".into(),
-        summary: Some("the map session".into()),
-        ..store.get_session(LONG).await.unwrap().unwrap()
-    };
-    store
-        .create_session(&Session {
-            owner_id: MAP.into(),
-            parent_id: None,
-            ..session
-        })
-        .await
-        .unwrap();
-    projects.sync_sessions(&store.list_sessions().await.unwrap());
-
-    let commit = |sha: &str, subject: &str, pushed: bool| CommitInfo {
-        sha: sha.into(),
-        subject: subject.into(),
-        author: "Ann".into(),
-        time_secs: 1_999_990,
-        pushed,
-    };
-    let dirty = |path: &str, op: FileOp, added: u32| DirtyFile {
-        path: path.into(),
-        op,
-        added,
-        removed: 1,
-    };
-    let copy = |root: &str, branch: &str| GitState {
-        root: root.into(),
-        common_dir: "/work/repo/.git".into(),
-        origin: Some("git@github.com:ragnarula/bosun.git".into()),
-        main_ref: Some("origin/main".into()),
-        main: vec![
-            commit("m3000000", "Third on main", false),
-            commit("m2000000", "Second on main", false),
-            commit("m1000000", "First on main", false),
-        ],
-        branch: Some(branch.into()),
-        head: Some(format!("{branch}-head")),
-        fork: Some("m2000000".into()),
-        ahead: 2,
-        behind: 1,
-        commits: vec![
-            commit(&format!("{branch}-head"), "Draw the lanes", false),
-            commit(&format!("{branch}-base"), "Read the copies", true),
-        ],
-        changed: vec!["api.rs".into()],
-        dirty: Vec::new(),
-        remote_branches: vec!["main".into(), "crew-view".into(), "old-idea".into()],
-    };
-    projects.apply_read(
-        "node-1:/work/repo",
-        Some(GitState {
-            dirty: vec![dirty("api.rs", FileOp::Edited, 3)],
-            ..copy("/work/repo", "crew-view")
-        }),
-        None,
-        1_999_990,
-    );
-    let map = copy("/work/repo-map", "project-map");
-    projects.apply_read("node-1:/work/repo-map", Some(map.clone()), None, 1_999_990);
-    let (touched, _) = projects.apply_read(
-        "node-1:/work/repo-map",
-        Some(GitState {
-            dirty: vec![dirty("watch.rs", FileOp::Created, 31)],
-            changed: vec!["api.rs".into(), "watch.rs".into()],
-            ..map
-        }),
-        Some(MAP),
-        1_999_995,
-    );
-    for id in touched {
-        projects.publish(&id);
-    }
 }

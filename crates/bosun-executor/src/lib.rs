@@ -14,6 +14,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::anyhow;
+use bosun_common::crew::MAX_DIFF_LINES;
+use bosun_common::secrets::SecretEnv;
 use bosun_common::session::Permission;
 use bosun_common::tool::SPILL_BYTE_LIMIT;
 use futures_util::stream::BoxStream;
@@ -29,6 +31,7 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+pub mod git_push;
 pub mod git_state;
 pub mod tools;
 
@@ -230,12 +233,13 @@ fn parse_read_arg(args: &Value, key: &'static str) -> Result<Option<usize>, Exec
 /// Runs one tool call against the session's working copy under its current
 /// permission. Blocking file, directory, and skill tools run on the blocking
 /// pool; `git`, `webfetch`, and `shell` are already async over child
-/// processes.
+/// processes. `env` is set for a `shell` command only.
 pub async fn run_call(
     state: &Arc<ExecutorState>,
     run_id: &str,
     tool: &str,
     args: &Value,
+    env: &SecretEnv,
 ) -> Result<CallOutcome, ExecutorError> {
     // The node is going down: the process that would reap a shell is leaving.
     // The call is refused rather than started and orphaned; the control plane
@@ -265,6 +269,7 @@ pub async fn run_call(
             state.clone(),
             run_id,
             command,
+            env,
             Duration::from_secs(timeout_secs),
         )
         .await?;
@@ -439,12 +444,28 @@ pub async fn run_call(
                 .await
                 .map(|content| json!({ "content": content }))
         }
-        // The project map's read of the working copy. It is not a model tool:
+        // A read of the working copy. It is not a model tool:
         // the control plane calls it, and the model is never offered it.
         "git_state" => git_state::read_git_state(&state.session_dir)
             .await
             .map_err(ExecutorError::from)
             .map(|state| serde_json::to_value(state).expect("git state serializes")),
+        // The reader's Push from the Edits view. It is not a model tool, so
+        // the session's permission does not gate it.
+        "git_push" => git_push::push_branch(&state.session_dir, env)
+            .await
+            .map_err(ExecutorError::from)
+            .map(|outcome| serde_json::to_value(outcome).expect("a push outcome serializes")),
+        // One file's diff for the Edits view. It is not a model tool either.
+        "git_diff" => {
+            let Some(path) = args.get("path").and_then(Value::as_str) else {
+                return Err(ExecutorError::BadArgument { key: "path" });
+            };
+            git_state::read_file_diff(&state.session_dir, path, MAX_DIFF_LINES)
+                .await
+                .map_err(ExecutorError::from)
+                .map(|diff| serde_json::to_value(diff).expect("a file diff serializes"))
+        }
         "repo_standards" => {
             run_blocking_infallible(&state.session_dir, tools::repo_standards_present)
                 .await
@@ -589,17 +610,20 @@ async fn pump(
 /// Spawns one shell and returns its streamed events. The run is registered
 /// before the child is spawned, so a cancel or session stop that lands while
 /// the shell is still starting already finds the run, and the shell dies with
-/// it instead of surviving orphaned.
+/// it instead of surviving orphaned. The shell inherits the node's
+/// environment, and `env` adds to it for this command only.
 async fn start_shell(
     state: Arc<ExecutorState>,
     run_id: &str,
     command: &str,
+    env: &SecretEnv,
     timeout: Duration,
 ) -> Result<ShellStream, ExecutorError> {
     let mut shell = tokio::process::Command::new("sh");
     shell
         .arg("-c")
         .arg(command)
+        .envs(&env.0)
         .current_dir(&state.session_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -829,7 +853,7 @@ mod tests {
         tool: &str,
         args: Value,
     ) -> Result<CallOutcome, ExecutorError> {
-        run_call(state, run_id, tool, &args).await
+        run_call(state, run_id, tool, &args, &SecretEnv::default()).await
     }
 
     /// Asserts a call failed and returns its error.
@@ -858,6 +882,62 @@ mod tests {
             panic!("shell must stream");
         };
         stream.collect().await
+    }
+
+    /// A name the node's own environment does not set, so a run without the
+    /// secret finds the variable unset.
+    const TEST_SECRET: &str = "BOSUN_TEST_SECRET_VALUE";
+
+    #[tokio::test]
+    async fn a_shell_call_sees_its_secrets_and_a_call_without_them_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path(), Permission::ReadWrite);
+        let command = format!("printf '%s' \"${{{TEST_SECRET}-unset}}\"");
+        let env = SecretEnv([(TEST_SECRET.to_string(), "ghp_value123".to_string())].into());
+
+        let with = run_call(
+            &state,
+            "run-1",
+            "shell",
+            &json!({ "command": command }),
+            &env,
+        )
+        .await
+        .expect("shell call should start");
+        let CallOutcome::Shell(stream) = with else {
+            panic!("shell must stream");
+        };
+        let events: Vec<ShellEvent> = stream.collect().await;
+        assert!(out_contains(&events, "ghp_value123"));
+
+        let without = shell_events(&state, "run-2", &command).await;
+        assert!(out_contains(&without, "unset"));
+        assert!(!out_contains(&without, "ghp_value123"));
+    }
+
+    /// The secrets are set on top of the node's environment, not instead of
+    /// it.
+    #[tokio::test]
+    async fn a_shell_call_with_secrets_keeps_the_node_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path(), Permission::ReadWrite);
+        let env = SecretEnv([(TEST_SECRET.to_string(), "ghp_value123".to_string())].into());
+
+        let outcome = run_call(
+            &state,
+            "run-1",
+            "shell",
+            &json!({ "command": "printf '%s' \"$PATH\"" }),
+            &env,
+        )
+        .await
+        .expect("shell call should start");
+        let CallOutcome::Shell(stream) = outcome else {
+            panic!("shell must stream");
+        };
+        let events: Vec<ShellEvent> = stream.collect().await;
+        let path = std::env::var("PATH").unwrap();
+        assert!(out_contains(&events, &path));
     }
 
     fn out_contains(events: &[ShellEvent], needle: &str) -> bool {
@@ -1381,7 +1461,14 @@ mod tests {
         let calling = {
             let state = state.clone();
             tokio::spawn(async move {
-                run_call(&state, "run-1", "shell", &json!({ "command": "sleep 30" })).await
+                run_call(
+                    &state,
+                    "run-1",
+                    "shell",
+                    &json!({ "command": "sleep 30" }),
+                    &SecretEnv::default(),
+                )
+                .await
             })
         };
         // The call has passed the flag check and is parked on the permission.

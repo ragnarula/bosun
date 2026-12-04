@@ -20,8 +20,8 @@ use bosun_common::crew::CrewFrame;
 use bosun_common::crew::CrewView;
 use bosun_common::crew::ItemBody;
 use bosun_common::crew::Member;
-use bosun_common::crew::PersonaLook;
 use bosun_common::crew::open_question;
+use bosun_common::crew::tree_cost;
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Block;
 use bosun_common::session::Event;
@@ -43,7 +43,6 @@ use crate::api::ApiError;
 use crate::api::AppState;
 use crate::api::EVENTS_POLL_INTERVAL;
 use crate::api::HISTORY_PAGE_MAX;
-use crate::api::persona_summaries;
 use crate::api::session_view;
 use crate::extract::ApiPath;
 use crate::loops::live_output;
@@ -117,27 +116,14 @@ async fn tree_views(state: &AppState, root: &str) -> Result<Vec<SessionView>, Ap
     Ok(views)
 }
 
-pub(crate) async fn persona_looks(state: &AppState) -> Result<Vec<PersonaLook>, ApiError> {
-    Ok(persona_summaries(state)
-        .await?
-        .into_iter()
-        .map(|persona| PersonaLook {
-            name: persona.name,
-            avatar_seed: persona.avatar_seed,
-            picture_at_secs: persona.picture_at_secs,
-        })
-        .collect())
-}
-
 /// Reads the tree's session rows into the crew's members. Returns false, and
 /// leaves the crew as it was, when the root's row is gone.
 async fn refresh_sessions(state: &AppState, crew: &mut Crew) -> Result<bool, ApiError> {
-    let personas = persona_looks(state).await?;
     let views = tree_views(state, &crew.root_id).await?;
     if !views.iter().any(|view| view.session.id == crew.root_id) {
         return Ok(false);
     }
-    crew.set_sessions(&views, state.default_persona.as_deref(), &personas);
+    crew.set_sessions(&views, state.default_persona.as_deref());
     Ok(true)
 }
 
@@ -171,6 +157,7 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
     }
     crew.set_tasks(&state.store.todos(root).await?);
     crew.set_files(state.store.tree_files(root).await?);
+    crew.set_decisions(state.store.tree_decisions(root).await?);
     Ok((crew, page.last_seq.unwrap_or(0)))
 }
 
@@ -180,11 +167,13 @@ fn frame(frame: CrewFrame) -> SseEvent {
     match &frame {
         CrewFrame::Snapshot(body) => event.json_data(body),
         CrewFrame::Members(body) => event.json_data(body),
+        CrewFrame::Cost(body) => event.json_data(body),
         CrewFrame::Item(body) => event.json_data(body),
         CrewFrame::Tasks(body) => event.json_data(body),
         CrewFrame::File(body) => event.json_data(body),
         CrewFrame::Now(body) => event.json_data(body),
         CrewFrame::Question(body) => event.json_data(body),
+        CrewFrame::Decisions(body) => event.json_data(body),
         CrewFrame::Delta(body) => event.json_data(body),
         CrewFrame::Ended(body) => event.json_data(body),
     }
@@ -352,13 +341,18 @@ impl CrewFollower {
             if change.question {
                 frames.push(frame(CrewFrame::Question(self.crew.open_question())));
             }
+            if change.decisions {
+                frames.push(frame(CrewFrame::Decisions(Cow::Borrowed(
+                    &self.crew.decisions,
+                ))));
+            }
             writers.push(event.session_id);
         }
         if files_changed {
             frames.extend(self.file_frames().await);
         }
         self.subscribe_missing(writers);
-        frames.extend(self.members_frame());
+        frames.extend(self.members_frames());
         frames
     }
 
@@ -396,16 +390,23 @@ impl CrewFollower {
             }
         }
         self.subscribe_missing(Vec::new());
-        self.members_frame().into_iter().collect()
+        self.members_frames()
     }
 
-    /// A `members` frame when the member list differs from the last one sent.
-    fn members_frame(&mut self) -> Option<SseEvent> {
+    /// A `members` frame when the member list differs from the last one sent,
+    /// and a `cost` frame after it when the tree's cost changed with it.
+    fn members_frames(&mut self) -> Vec<SseEvent> {
         if self.crew.members == self.sent_members {
-            return None;
+            return Vec::new();
         }
+        let cost_before = tree_cost(&self.sent_members);
         self.sent_members = self.crew.members.clone();
-        Some(frame(CrewFrame::Members(Cow::Borrowed(&self.sent_members))))
+        let mut frames = vec![frame(CrewFrame::Members(Cow::Borrowed(&self.sent_members)))];
+        let cost = tree_cost(&self.sent_members);
+        if cost != cost_before {
+            frames.push(frame(CrewFrame::Cost(cost)));
+        }
+        frames
     }
 
     /// Subscribes to the live output of every member, and of each session in
@@ -437,6 +438,8 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::Mutex;
 
+    use bosun_common::ask::Ask;
+    use bosun_common::ask::Question;
     use bosun_common::crew::FileChange;
     use bosun_common::crew::FileOp;
     use bosun_common::session::ActivityPhase;
@@ -673,13 +676,12 @@ mod tests {
             origin: None,
         };
         say(&store, "root", Role::Assistant, report).await;
-        let ask = Block::Ask {
-            message: "which db?".into(),
-            options: Vec::new(),
+        let ask = Block::Ask(Ask {
             child_id: Some("kid".into()),
             answer: None,
             origin: Some("grandkid".into()),
-        };
+            ..Ask::new(vec![Question::plain("which db?", vec![])])
+        });
         say(&store, "root", Role::Assistant, ask).await;
         store
             .set_todos(
@@ -726,12 +728,56 @@ mod tests {
                 "origin": "grandkid",
                 "path": ["grandkid", "kid", "root"],
                 "caption": "which db?",
+                "questions": [{"message": "which db?", "options": []}],
             })
         );
         assert_eq!(crew["tasks"][0]["content"], "ship");
         assert_eq!(crew["files"][0]["path"], "src/a.rs");
         let typed: CrewView = serde_json::from_value(crew).unwrap();
         assert_eq!(typed.members.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_decision_and_its_new_state_are_one_item_of_the_member_that_made_it() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        three_deep(&store).await;
+        let decision = store
+            .record_decision(
+                "kid",
+                &bosun_common::decision::NewDecision {
+                    title: "Retry in the sender".into(),
+                    why: "because".into(),
+                    options_considered: Vec::new(),
+                    files: Vec::new(),
+                    made: bosun_common::decision::DecisionMade::Alone,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .set_decision_state(decision.id, bosun_common::decision::DecisionState::Kept)
+            .await
+            .unwrap();
+
+        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = crew["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["type"], "decision");
+        assert_eq!(items[0]["author"], "kid");
+        assert_eq!(items[0]["decision"]["title"], "Retry in the sender");
+        assert_eq!(items[0]["decision"]["made"], "alone");
+        assert_eq!(items[0]["decision"]["state"], "kept");
+        assert_eq!(crew["decisions"]["decisions"][0]["state"], "kept");
+        assert_eq!(crew["decisions"]["need_you"], 0);
+        assert_eq!(crew["decisions"]["made_alone"], 1);
     }
 
     #[tokio::test]
@@ -792,13 +838,12 @@ mod tests {
         assert_eq!(read[3].data["finished"], true);
         assert_eq!(read[4].data["path"], "src/a.rs");
 
-        let ask = Block::Ask {
-            message: "ok?".into(),
-            options: Vec::new(),
+        let ask = Block::Ask(Ask {
             child_id: None,
             answer: None,
             origin: Some("root".into()),
-        };
+            ..Ask::new(vec![Question::plain("ok?", vec![])])
+        });
         say(&store, "root", Role::Assistant, ask).await;
         let read = frames.until(|f| f.len() >= 3).await;
         assert_eq!(kinds(&read), ["item", "question", "members"]);
@@ -939,6 +984,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_members_new_cost_sends_the_trees_cost_after_the_members() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        three_deep(&store).await;
+        let mut frames = Frames::open(addr, "root").await;
+        let snapshot = frames.until(|f| !f.is_empty()).await.remove(0);
+        assert_eq!(snapshot.data["cost"], 0.0);
+
+        store
+            .append_model_call("kid", "m", "p", "completion", None, None, None, Some(0.5))
+            .await
+            .unwrap();
+
+        let read = frames
+            .until(|f| f.iter().any(|frame| frame.kind == "cost"))
+            .await;
+        let kinds = kinds(&read);
+        let at = kinds.iter().position(|kind| *kind == "cost").unwrap();
+        assert_eq!(kinds[at - 1], "members");
+        assert_eq!(read[at].data, 0.5);
+    }
+
+    #[tokio::test]
     async fn a_stopped_subtree_leaves_the_members_and_a_stopped_root_ends_the_stream() {
         let dir = tempdir().unwrap();
         let state = test_state(&dir);
@@ -1001,13 +1071,12 @@ mod tests {
             .create_session(&child_session("kid", "root"))
             .await
             .unwrap();
-        let ask = Block::Ask {
-            message: "which db?\nsee the notes".into(),
-            options: Vec::new(),
+        let ask = Block::Ask(Ask {
             child_id: None,
             answer: None,
             origin: Some("root".into()),
-        };
+            ..Ask::new(vec![Question::plain("which db?\nsee the notes", vec![])])
+        });
         say(&store, "root", Role::Assistant, ask).await;
         for index in 0..HISTORY_PAGE_MAX + 1 {
             say(&store, "kid", Role::Assistant, text(&format!("m{index}"))).await;

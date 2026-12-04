@@ -1,0 +1,69 @@
+# ADR: The Edits view reads the working copy on request and ships with the GITHUB_TOKEN secret
+
+**Date:** 2026-12-04
+**Author:** Raghav
+
+## Context
+
+The Edits view shows one session's changes and lets the reader ship them: push the branch and open a pull request on GitHub. The working copy lives on the node. The control plane reaches it only through the executor over the node tunnel (`call_executor` in `crates/bosun-control/src/tools.rs`), which already has the `git_state` read. The control plane talks to GitHub through `GitHubClient`, which carries the `github_token` from `serve.toml`, used for skill repositories. Secrets by name (`2026-12-04-secrets-by-name.md`) give a `shell` command a stored value as an environment variable and redact it from every result.
+
+## Decision Drivers
+
+- The reader sets one token for everything the Edits view does on GitHub.
+- No token value reaches the model, a stored result or the push output a client sees, and no host other than GitHub receives it.
+- Nothing runs when nobody looks: the project map's polling hub was removed in this sprint.
+- A file's diff can be any size; the answer must stay bounded.
+
+## Options Considered
+
+### Which token push and GitHub use
+
+- **Chosen: the `GITHUB_TOKEN` secret for push, for reading the pull request and for opening one.** The reader adds it once in Setup. It is the name an agent already uses for `gh` and `git push` in its own commands, so the reader and the agents share one token.
+- **`github_token` from `serve.toml` for the GitHub API, the secret for push.** Rejected: the reader would set two tokens, and `github_token` is read once at boot, so a change needs a restart.
+- **Fall back from the secret to `github_token`.** Rejected: two sources make it unclear which token opened a pull request, and `github_token` is scoped for reading skill repositories.
+
+### How push runs
+
+- **Chosen: an executor operation, `git_push`, that runs `git push -u origin HEAD` with fixed arguments.** It is not a model tool, like `git_state` and `git_diff`. Push is the reader's action, so the session's permission does not gate it: a read-only session's working copy can still be pushed. The call names `secrets: ["GITHUB_TOKEN"]`; the control plane resolves it as it does for `shell` and sends the value in `ToolOp::Call.env`, and git gets it as an environment variable. No shell of Bosun's own runs, so no command text is built from data.
+- **A `shell` call with the push command.** Rejected: the executor refuses `shell` for a read-only session, which would block the reader, and the command would be text that `sh -c` parses.
+- **Put the token in the remote URL.** Rejected: git prints and stores the URL, so the value would reach `.git/config` and the output.
+
+### Which host gets the token
+
+- **Chosen: a credential helper scoped to `https://github.com`.** With the token, git runs with `-c credential.helper=` and `-c credential.https://github.com.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'`. The empty helper stops a helper the node configures from answering for GitHub first. Git asks the scoped helper only for `https://github.com`, so an `origin` on another host, or an `insteadOf` rewrite to one, never receives the token. `GIT_TERMINAL_PROMPT=0` makes a missing credential fail instead of waiting for input.
+- **A helper for every host.** Rejected: a rewritten or non-GitHub `origin` would receive the token.
+
+### When push needs the secret
+
+- **Chosen: only for an `origin` on GitHub over HTTPS.** An SSH `origin`, or one on another host, pushes with the node's own credentials, and the call names no secret.
+- **Always.** Rejected: a node with SSH keys would need a token it never uses.
+
+### When the working copy is read
+
+- **Chosen: on request.** `GET /api/v1/sessions/{id}/changes` runs `git_state`, `GET .../changes/diff?path=` runs the new `git_diff` read, and `GET .../pull-request` asks GitHub. The front end polls them only while the Edits view is open.
+- **A hub that reads every working copy and every pull request on a timer.** Rejected: it is the project map's design, removed for what it cost while nobody looked.
+
+## Decision
+
+- `GitState.files` lists each file changed since the fork point, committed or not, with line counts against the fork point and whether it has uncommitted changes. `SessionChanges` in `bosun_common::edits` is what the route serves: the branch, the totals, the files, the commits with pushed or not, and `can_push`.
+- `git_diff` takes a path relative to the top of the working copy. A path that is absolute, holds `..`, or leads out through a link fails with `path_invalid` on the control plane and `PathOutsideRoot` on the node. The diff is against the fork point, uncommitted changes included, and an untracked file is all added. The node reads at most `MAX_DIFF_LINES` lines of `git diff` output, each cut to `MAX_DIFF_LINE_CHARS`, and stops git there.
+- `git_state`, `git_diff` and `git_push` are executor operations of the control plane's own. The agent loop sends the executor only canonical tools (`is_canonical_tool` in `bosun_common::tool`) and advertised MCP tools, and answers any other name with `unknown tool`, so a model cannot call them. `tools.rs` resolves `secrets` for `git_push` only on the control plane's path (`call_executor`); a model's call resolves them for `shell` alone.
+- `POST /api/v1/sessions/{id}/push` reads `git_state`, then calls `git_push`. For an `origin` on GitHub over HTTPS it fails with `github_token_missing` when the secret is not stored. It fails with `push_failed` and the output when git exits non-zero. The executor replaces the token in the output, keeps at most 16 KiB of it, and stops git after 120 seconds; the control plane replaces every stored value again. `POST /api/v1/sessions/{id}/pull-request` opens a pull request from the branch into the repository's default branch, read from GitHub. `GET` answers `unavailable` (`no_token`, `not_github`, `no_branch`) rather than an error, so the view can say what to do.
+- Push and opening a pull request count a use of the secret. Reading the pull request reads the value without counting a use, because the view reads it every minute.
+- `can_open` is true only when `origin` has the branch (`GitState.branch_on_origin`), so Open PR is offered after a push.
+- `POST /api/v1/sessions/{id}/changes/messages` with `{path, content}` sends the tree's root a message that names the file.
+
+## Consequences
+
+- The reader manages one token in one place, and can replace it without a restart.
+- A read-only session can be pushed by the reader, though its agent cannot push.
+- The repository's own git hooks run during push, with the token in their environment. A hook already runs with the node's environment and can read the working copy, so this adds no new exposure.
+- An `origin` on GitHub Enterprise or another host gets no token and pushes with the node's credentials.
+- Every open Edits view runs git on the node every 15 seconds and reads GitHub every minute.
+- A diff longer than `MAX_DIFF_LINES` shows its first lines only.
+
+## Revisit When
+
+- Bosun gains a second user, and a token belongs to a person rather than to the control plane.
+- A repository host other than GitHub is needed.
+- The reader needs to see a whole large diff.

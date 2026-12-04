@@ -1,0 +1,217 @@
+/* Mobile first: each row is a card of stacked lines, and from a laptop's
+   width up each group is one card of rows. */
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.heading {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.needs_you .heading {
+  color: var(--color-accent);
+}
+
+.working .heading {
+  color: var(--color-blue);
+}
+
+.to_review .heading {
+  color: var(--color-green);
+}
+
+.parked .heading {
+  color: var(--color-text-soft);
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: 14px;
+  border: 1px solid var(--color-border-soft);
+  border-radius: 14px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  text-decoration: none;
+}
+
+.needs_you .row {
+  border-color: #f3c4a6;
+}
+
+.main {
+  display: flex;
+  flex: 1 1 100%;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--text-base);
+}
+
+.title {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.caption {
+  color: var(--color-muted);
+}
+
+.question {
+  color: var(--color-accent);
+}
+
+.tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--color-muted);
+}
+
+.bar {
+  display: block;
+  width: 120px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--color-border-soft);
+}
+
+.bar span {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--color-text);
+}
+
+.working .bar span {
+  background: var(--color-blue);
+}
+
+.to_review .bar span {
+  background: var(--color-green);
+}
+
+.parked .bar span {
+  background: var(--color-faint);
+}
+
+.machine {
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+}
+
+.cost {
+  margin-left: auto;
+  color: var(--color-muted);
+}
+
+/* On a phone the whole card is the action. */
+.answer,
+.open {
+  display: none;
+}
+
+.empty {
+  padding: var(--space-6) var(--space-4);
+  text-align: center;
+}
+
+.empty p {
+  margin: 0;
+  font-weight: 600;
+}
+
+.empty .hint {
+  margin-top: var(--space-1);
+  color: var(--color-muted);
+  font-weight: 400;
+}
+
+@media (min-width: 900px) {
+  .group {
+    gap: 0;
+    overflow: hidden;
+    border: 1px solid var(--color-border-soft);
+    border-radius: 14px;
+    background: var(--color-surface);
+  }
+
+  .heading {
+    margin: 0;
+    padding: var(--space-3) 20px;
+    background: #eef0f3;
+  }
+
+  .needs_you .heading {
+    background: #fff0e6;
+  }
+
+  .working .heading {
+    background: #e8eefd;
+  }
+
+  .to_review .heading {
+    background: #e7f5ec;
+  }
+
+  .row,
+  .needs_you .row {
+    gap: var(--space-3) var(--space-5);
+    padding: var(--space-4) 20px;
+    border: 0;
+    border-top: 1px solid var(--color-border-soft);
+    border-radius: 0;
+  }
+
+  .main {
+    flex: 1 1 340px;
+  }
+
+  .tasks {
+    width: 120px;
+  }
+
+  .machine {
+    width: 140px;
+  }
+
+  .cost {
+    width: 64px;
+    margin-left: 0;
+    font-size: var(--text-md);
+    text-align: right;
+  }
+
+  .answer,
+  .open {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: var(--radius-md);
+    font-size: var(--text-md);
+  }
+
+  .answer {
+    background: var(--color-accent);
+    color: var(--color-on-dark);
+    font-weight: 600;
+  }
+
+  .open {
+    border: 1px solid var(--color-border);
+    color: var(--color-text);
+    font-weight: 500;
+  }
+}

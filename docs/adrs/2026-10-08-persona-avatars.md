@@ -5,6 +5,8 @@
 
 > Superseded in part by `2026-11-12-client-api.md`: the persona and avatar routes are under `/api/v1/`.
 
+> Superseded by `2026-12-03-api-first-one-binary-react-front-end.md`: persona avatars are removed. The avatar routes answer `not_found`, the `persona_avatars` table is dropped, `GET /api/v1/personas` no longer sends `avatar_seed` or `picture_at_secs`, and a crew `Member` has no `avatar`.
+
 ## Context
 
 The pane and the terminal client show each agent in a session tree as a crew member. A crew member needs a face that says which persona it is and tells two agents of one persona apart, without looking human: a human face raises trust beyond what an agent has earned. The control plane runs offline on machines the user owns, and the pane has no build step and loads nothing from a CDN.

@@ -1,0 +1,8 @@
+.unreachable {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: #fff0e6;
+  color: var(--color-accent-strong);
+  font-size: var(--text-sm);
+}

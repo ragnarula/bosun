@@ -15,14 +15,20 @@ use std::time::Instant;
 use std::time::SystemTime;
 
 use anyhow::Context;
+use bosun_common::ask::Ask;
+use bosun_common::ask::Question;
+use bosun_common::ask::parse_ask_args;
+use bosun_common::ask::render_questions;
 use bosun_common::config::PersonaConfig;
 use bosun_common::crew::tool_file_changes;
 use bosun_common::crew::tool_target;
+use bosun_common::decision::parse_decide_args;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpCallOutcome;
 use bosun_common::mcp::McpTool;
 use bosun_common::mcp::expose_mcp_tools;
 use bosun_common::mcp::parse_mcp_servers;
+use bosun_common::secrets::StreamRedactor;
 use bosun_common::session::ActivityPhase;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
@@ -38,6 +44,7 @@ use bosun_common::tool::SPILL_LINE_LIMIT;
 use bosun_common::tool::ToolDelta;
 use bosun_common::tool::ToolSpec;
 use bosun_common::tool::canonical_tools;
+use bosun_common::tool::is_canonical_tool;
 use bosun_common::tool::parse_allowed_tools;
 use bosun_common::tool::should_spill;
 use futures_util::StreamExt;
@@ -1331,14 +1338,11 @@ async fn record_in_wake(
     role: Role,
     block: &Block,
 ) -> anyhow::Result<i64> {
-    let id = deps.store.append_message(session_id, role, block).await?;
-    window.push((
-        id,
-        Message {
-            role,
-            block: block.clone(),
-        },
-    ));
+    let (id, stored) = deps
+        .store
+        .append_message_as_stored(session_id, role, block)
+        .await?;
+    window.push((id, stored));
     Ok(id)
 }
 
@@ -1702,6 +1706,7 @@ async fn run_turn_inner(
             }
         })
         .collect();
+    offer_secret_names(&mut tools, &deps.store.secret_names().await?);
     // The selected MCP servers' tools join the same list, so the provider
     // adapters receive one finished surface. `mcp_routes` sends a call back
     // to the server that exposed its name.
@@ -2015,10 +2020,15 @@ async fn run_turn_inner(
         let tool_name = name.clone();
         let target = tool_target(&name, &args);
         match name.as_str() {
-            "" => {
+            // A name that is neither canonical nor an advertised MCP tool is
+            // answered here and never reaches the executor: the executor also
+            // runs operations for the control plane, such as `git_push`, that
+            // no model may call.
+            call if !is_canonical_tool(call) && !mcp_routes.contains_key(call) => {
                 warn!(
-                    msg = "tool call has no name",
+                    msg = "tool call names no known tool",
                     session_id = %session_id,
+                    tool = %name,
                     call_id = %id
                 );
                 deps.store
@@ -2049,17 +2059,11 @@ async fn run_turn_inner(
                     },
                 )
                 .await?;
-                let message = args["message"].as_str().unwrap_or_default().to_string();
-                let options = args["options"]
-                    .as_array()
-                    .map(|options| {
-                        options
-                            .iter()
-                            .filter_map(|value| value.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let child_id = args["child_id"].as_str().map(String::from);
+                let parsed = parse_ask_args(&args);
+                let child_id = parsed
+                    .as_ref()
+                    .ok()
+                    .and_then(|parsed| parsed.child_id.clone());
                 // A child_id re-raises the question the named child last asked
                 // this session: at the root the ask surfaces to the user and
                 // the binding is recorded durably, anywhere below it re-raises
@@ -2071,17 +2075,28 @@ async fn run_turn_inner(
                 // resolved by walking transcripts or reading the child's later
                 // state. Each level validates the child it names is its own,
                 // so a session can only raise a question that reached it.
+                // A pass-up that writes no questions of its own carries the
+                // named child's questions as the child's own ask holds them.
                 let outcome = async {
-                    let bound_leaf = match &child_id {
-                        None => None,
-                        Some(child_id) => {
+                    let parsed = parsed?;
+                    let (bound_leaf, questions) = match (&parsed.child_id, parsed.questions) {
+                        (None, questions) => (
+                            None,
+                            questions.expect("an ask that names no child has questions"),
+                        ),
+                        (Some(child_id), questions) => {
                             let Some(child) = deps.store.get_session(child_id).await? else {
                                 anyhow::bail!("no child session {child_id}");
                             };
                             if child.parent_id.as_deref() != Some(session.id.as_str()) {
                                 anyhow::bail!("session {child_id} is not a child of this session");
                             }
-                            Some(resolve_ask_leaf(window, child_id)?)
+                            let (leaf, text) = resolve_ask_leaf(window, child_id)?;
+                            let questions = match questions {
+                                Some(questions) => questions,
+                                None => child_questions(deps, child_id, text).await?,
+                            };
+                            (Some(leaf), questions)
                         }
                     };
                     // One question is raised at a time, at every level: while
@@ -2112,7 +2127,7 @@ async fn run_turn_inner(
                             pending.child_id
                         );
                     }
-                    Ok::<Option<String>, anyhow::Error>(bound_leaf)
+                    Ok::<_, anyhow::Error>((bound_leaf, questions))
                 }
                 .await;
                 let (content, is_error) = match &outcome {
@@ -2139,22 +2154,22 @@ async fn run_turn_inner(
                     append_tool_finished(deps, session_id, &tool_name, started, false).await?;
                     continue;
                 }
-                let bound_leaf = outcome.expect("a successful ask names its bound leaf");
+                let (bound_leaf, questions) =
+                    outcome.expect("a successful ask names its bound leaf");
+                let ask = Ask {
+                    // The surfaced ask names the direct child whose question
+                    // it carries — the session the raiser's own model can
+                    // message to answer, deny, or cancel it.
+                    child_id: child_id.clone(),
+                    origin: Some(bound_leaf.clone().unwrap_or_else(|| session.id.clone())),
+                    ..Ask::new(questions)
+                };
                 let ask_id = record_in_wake(
                     deps,
                     session_id,
                     window,
                     Role::Assistant,
-                    &Block::Ask {
-                        message: message.clone(),
-                        options,
-                        // The surfaced ask names the direct child whose
-                        // question it carries — the session the raiser's own
-                        // model can message to answer, deny, or cancel it.
-                        child_id: child_id.clone(),
-                        answer: None,
-                        origin: Some(bound_leaf.clone().unwrap_or_else(|| session.id.clone())),
-                    },
+                    &Block::Ask(ask.clone()),
                 )
                 .await?;
                 if let Some(raised_child) = &child_id {
@@ -2171,12 +2186,18 @@ async fn run_turn_inner(
                     // routes to the session whose own question it is. While
                     // the row stands the session raises nothing else.
                     deps.store
-                        .set_pending_ask(&session.id, raised_child, leaf, &message, ask_id)
+                        .set_pending_ask(
+                            &session.id,
+                            raised_child,
+                            leaf,
+                            ask.first_message(),
+                            ask_id,
+                        )
                         .await?;
                 }
                 append_tool_finished(deps, session_id, &tool_name, started, true).await?;
                 return Ok(TurnOutcome::AskedUser {
-                    question: message,
+                    question: render_questions(&ask.questions),
                     origin: bound_leaf,
                 });
             }
@@ -2656,6 +2677,45 @@ async fn run_turn_inner(
                 .await?;
                 append_tool_finished(deps, session_id, &tool_name, started, !is_error).await?;
             }
+            // Records a decision the session made alone, for the reader to
+            // keep or change. The record lives on the control plane, so the
+            // call never reaches the node and the turn continues.
+            "decide" => {
+                let started = Instant::now();
+                append_activity(
+                    deps,
+                    session_id,
+                    ActivityPhase::ToolStarted {
+                        name: tool_name.clone(),
+                        target: target.clone(),
+                    },
+                )
+                .await?;
+                let (content, is_error) = match parse_decide_args(&args) {
+                    Ok(decision) => {
+                        let recorded = deps.store.record_decision(session_id, &decision).await?;
+                        (json!({ "decision_id": recorded.id }), false)
+                    }
+                    Err(error) => (json!({ "error": error.to_string() }), true),
+                };
+                deps.store
+                    .complete_tool_call(session_id, &id, &content, is_error)
+                    .await?;
+                record_in_wake(
+                    deps,
+                    session_id,
+                    window,
+                    Role::User,
+                    &Block::ToolResult {
+                        id,
+                        name,
+                        is_error,
+                        content,
+                    },
+                )
+                .await?;
+                append_tool_finished(deps, session_id, &tool_name, started, !is_error).await?;
+            }
             // A call naming an advertised MCP tool routes back to the server
             // that exposed the name, carrying the tool name the server itself
             // reports. Progress notifications reach the session view through
@@ -2667,7 +2727,7 @@ async fn run_turn_inner(
                     .as_deref()
                     .expect("an advertised MCP route implies attached connections");
                 let Some(outcome) =
-                    run_mcp_call(deps, mcp, session_id, &server, &tool, args, signal).await
+                    run_mcp_call(deps, mcp, session_id, &server, &tool, args, signal).await?
                 else {
                     record_interrupted_call(deps, session_id, window, &id, &name, None).await?;
                     return Ok(TurnOutcome::Interrupted);
@@ -2761,11 +2821,11 @@ async fn run_turn_inner(
                         content: outcome.content,
                     },
                 };
-                let message_id = deps
+                let stored = deps
                     .store
                     .append_tool_result(session_id, &message, files)
                     .await?;
-                window.push((message_id, message));
+                window.push(stored);
                 append_tool_finished(deps, session_id, &tool_name, started, !outcome.is_error)
                     .await?;
             }
@@ -2932,6 +2992,8 @@ async fn run_tool_call(
     args: Value,
     signal: &Arc<InterruptSignal>,
 ) -> anyhow::Result<Option<ToolOutcome>> {
+    let redactor = deps.store.redactor().await?;
+    let mut live = StreamRedactor::new(redactor.clone());
     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<ToolDelta>();
     let mut call = deps.tools.call(
         session_id.to_string(),
@@ -2967,7 +3029,7 @@ async fn run_tool_call(
                             session_id = %session_id,
                             tool = %name,
                             run_id = %run_id,
-                            error = %error.display_chain()
+                            error = %redactor.redact_text(&error.display_chain())
                         );
                         ToolOutcome {
                             content: json!({ "error": "tool call failed" }),
@@ -2978,7 +3040,7 @@ async fn run_tool_call(
             }
             delta = delta_rx.recv() => {
                 if let Some(delta) = delta {
-                    deps.delta_sink.send(delta.text);
+                    send_redacted(deps, &mut live, &delta.text);
                 }
             }
             _ = signal.notify.notified() => {
@@ -3005,8 +3067,9 @@ async fn run_tool_call(
     // The outcome can overtake the tool's final deltas, so drain whatever the
     // select left in the channel before recording.
     while let Ok(delta) = delta_rx.try_recv() {
-        deps.delta_sink.send(delta.text);
+        send_redacted(deps, &mut live, &delta.text);
     }
+    send_rest(deps, live);
     Ok(Some(outcome))
 }
 
@@ -3022,23 +3085,25 @@ async fn run_mcp_call(
     tool: &str,
     args: Value,
     signal: &Arc<InterruptSignal>,
-) -> Option<ToolOutcome> {
+) -> anyhow::Result<Option<ToolOutcome>> {
+    let redactor = deps.store.redactor().await?;
+    let mut live = StreamRedactor::new(redactor.clone());
     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<ToolDelta>();
     let mut call = mcp.call(server.to_string(), tool.to_string(), args, delta_tx);
     let outcome = loop {
         if signal.flag.load(Ordering::Acquire) {
-            return None;
+            return Ok(None);
         }
         tokio::select! {
             result = &mut call => break result,
             delta = delta_rx.recv() => {
                 if let Some(delta) = delta {
-                    deps.delta_sink.send(delta.text);
+                    send_redacted(deps, &mut live, &delta.text);
                 }
             }
             _ = signal.notify.notified() => {
                 if signal.flag.load(Ordering::Acquire) {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -3047,8 +3112,9 @@ async fn run_mcp_call(
     // The outcome can overtake the server's final progress lines, so drain
     // whatever the select left in the channel before recording.
     while let Ok(delta) = delta_rx.try_recv() {
-        deps.delta_sink.send(delta.text);
+        send_redacted(deps, &mut live, &delta.text);
     }
+    send_rest(deps, live);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -3058,7 +3124,7 @@ async fn run_mcp_call(
                 session_id = %session_id,
                 server = %server,
                 tool = %tool,
-                error = %error.display_chain()
+                error = %redactor.redact_text(&error.display_chain())
             );
             McpCallOutcome {
                 text,
@@ -3066,7 +3132,39 @@ async fn run_mcp_call(
             }
         }
     };
-    Some(mcp_tool_result(outcome))
+    Ok(Some(mcp_tool_result(outcome)))
+}
+
+/// Sends the part of a tool's live output that holds no secret value, or
+/// could not be the start of one. The stored result is redacted by the
+/// store; this covers the reader's live view, which the store never sees.
+fn send_redacted(deps: &LoopDeps, live: &mut StreamRedactor, text: &str) {
+    let text = live.push(text);
+    if !text.is_empty() {
+        deps.delta_sink.send(text);
+    }
+}
+
+/// Sends what the redactor still holds once the output has ended.
+fn send_rest(deps: &LoopDeps, live: StreamRedactor) {
+    let text = live.finish();
+    if !text.is_empty() {
+        deps.delta_sink.send(text);
+    }
+}
+
+/// Names the stored secrets in the shell tool's description, so the model
+/// knows which names its `secrets` argument can take. The tool list is built
+/// for every turn, so a secret added mid-session is offered at the next one.
+fn offer_secret_names(tools: &mut [ToolSpec], names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    if let Some(shell) = tools.iter_mut().find(|tool| tool.name == "shell") {
+        shell
+            .description
+            .push_str(&format!(" The secrets you can name: {}.", names.join(", ")));
+    }
 }
 
 /// One MCP call's transcript result: the text in the canonical `text` field,
@@ -3536,14 +3634,15 @@ async fn record_interrupted_call(
 /// child's thread or from any later state of the tree. When the child's last
 /// authored event is not an ask, the child is not waiting on a question and
 /// nothing may be bound. Refusals name `named`, the child the caller chose,
-/// so the model knows which bind it must fix.
-fn resolve_ask_leaf(window: &[(i64, Message)], named: &str) -> anyhow::Result<String> {
+/// so the model knows which bind it must fix. Returns the leaf and the
+/// event's text.
+fn resolve_ask_leaf(window: &[(i64, Message)], named: &str) -> anyhow::Result<(String, String)> {
     for (_, message) in window.iter().rev() {
         let Block::ChildEvent {
             child_id,
             kind,
             origin,
-            ..
+            text,
         } = &message.block
         else {
             continue;
@@ -3552,11 +3651,30 @@ fn resolve_ask_leaf(window: &[(i64, Message)], named: &str) -> anyhow::Result<St
             continue;
         }
         match (kind, origin) {
-            (ChildEventKind::Ask, Some(leaf)) => return Ok(leaf.clone()),
+            (ChildEventKind::Ask, Some(leaf)) => return Ok((leaf.clone(), text.clone())),
             _ => break,
         }
     }
     anyhow::bail!("child session {named} has no pending question to surface")
+}
+
+/// The questions of the ask child `child_id` waits on: its newest ask, which
+/// holds the questions it asked or passed on. An ask event with no ask behind
+/// it in the child's thread is read as one question of the event's text.
+async fn child_questions(
+    deps: &LoopDeps,
+    child_id: &str,
+    event_text: String,
+) -> anyhow::Result<Vec<Question>> {
+    let thread = deps.store.messages(child_id, true).await?;
+    let newest = thread
+        .into_iter()
+        .rev()
+        .find_map(|(_, message)| match message.block {
+            Block::Ask(ask) => Some(ask.questions),
+            _ => None,
+        });
+    Ok(newest.unwrap_or_else(|| vec![Question::plain(event_text, Vec::new())]))
 }
 
 /// Compacts the wake's working window when the last completion's input-token
@@ -3906,25 +4024,21 @@ fn render_block(block: &Block, ask_recipient: AskRecipient) -> String {
             is_error,
             content,
         } => format!("tool result {name} (id {id}, is_error {is_error}): {content}"),
-        Block::Ask {
-            message,
-            options,
-            child_id,
-            answer,
-            ..
-        } => {
-            let origin = child_id
+        Block::Ask(ask) => {
+            let origin = ask
+                .child_id
                 .as_deref()
                 .map(|child_id| format!(", from child {child_id}"))
                 .unwrap_or_default();
-            let answered = answer
+            let answered = ask
+                .answer
                 .as_deref()
                 .map(|answer| format!(" (user answered: {answer})"))
                 .unwrap_or_default();
             format!(
-                "question to {}{origin}: {message}{answered} (options: {})",
+                "question to {}{origin}: {}{answered}",
                 ask_recipient.as_str(),
-                options.join(", ")
+                render_questions(&ask.questions)
             )
         }
         Block::Summary { text } => format!("summary: {text}"),
@@ -3995,6 +4109,7 @@ mod tests {
     use bosun_common::config::PersonaConfig;
     use bosun_common::crew::FileChange;
     use bosun_common::crew::FileOp;
+    use bosun_common::decision::DecisionMade;
     use bosun_common::session::Permission;
     use bosun_common::session::Session;
     use bosun_common::session::SessionState;
@@ -5585,28 +5700,28 @@ mod tests {
             )),
             "the ask tool call is recorded"
         );
-        let (message, options, child_id, answer, origin) = messages
+        let ask = messages
             .iter()
             .find_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
-                    options,
-                    child_id,
-                    answer,
-                    origin,
-                } => Some((message, options, child_id, answer, origin)),
+                Block::Ask(ask) => Some(ask),
                 _ => None,
             })
             .expect("an ask block is recorded");
-        assert_eq!(message.as_str(), "continue?");
-        assert_eq!(options.as_slice(), ["yes", "no"]);
+        assert_eq!(
+            ask.questions,
+            [Question::plain(
+                "continue?",
+                vec!["yes".into(), "no".into()]
+            )],
+            "one message with plain options is one question"
+        );
         assert!(
-            child_id.is_none(),
+            ask.child_id.is_none(),
             "a root's own ask is not bound to a child"
         );
-        assert!(answer.is_none());
+        assert!(ask.answer.is_none());
         assert_eq!(
-            origin.as_deref(),
+            ask.origin.as_deref(),
             Some("s-ask"),
             "a session's own ask names itself"
         );
@@ -5636,31 +5751,30 @@ mod tests {
 
     #[test]
     fn render_block_renders_a_childs_own_ask_to_its_parent() {
-        let ask = Block::Ask {
-            message: "may I push?".into(),
-            options: vec!["yes".into(), "no".into()],
-            child_id: None,
-            answer: None,
-            origin: None,
-        };
+        let ask = Block::Ask(Ask::new(vec![Question::plain(
+            "may I push?",
+            vec!["yes".into(), "no".into()],
+        )]));
         assert_eq!(
             render_block(&ask, AskRecipient::Parent),
-            "question to parent: may I push? (options: yes, no)"
+            "question to parent: may I push?\n- yes\n- no"
         );
     }
 
     #[test]
     fn render_block_attributes_a_surfaced_ask_to_its_child_with_the_serializers_comma() {
-        let ask = Block::Ask {
-            message: "may I push?".into(),
-            options: vec!["yes".into(), "no".into()],
+        let ask = Block::Ask(Ask {
             child_id: Some("child-1".into()),
             answer: None,
             origin: None,
-        };
+            ..Ask::new(vec![Question::plain(
+                "may I push?",
+                vec!["yes".into(), "no".into()],
+            )])
+        });
         assert_eq!(
             render_block(&ask, AskRecipient::User),
-            "question to user, from child child-1: may I push? (options: yes, no)"
+            "question to user, from child child-1: may I push?\n- yes\n- no"
         );
     }
 
@@ -7164,6 +7278,137 @@ mod tests {
         handle.stop();
     }
 
+    /// A shell call that prints a secret's value: the reader's live view,
+    /// the transcript and the model's next request all hold the marker, and
+    /// the model was told which secrets it may name.
+    #[tokio::test]
+    async fn a_secret_value_in_shell_output_reaches_no_one_and_its_name_is_offered() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("s-secret")).await.unwrap();
+        store
+            .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
+            .await
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-1".into()),
+                    name: Some("shell".into()),
+                    args_delta: r#"{"command":"echo $GITHUB_TOKEN","secrets":["GITHUB_TOKEN"]}"#
+                        .into(),
+                },
+                stop(6, 4),
+            ],
+            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+        ]));
+        let sink = Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new()))));
+        let tools = Arc::new(
+            MockTools::new(ToolOutcome {
+                content: json!({ "output": "ghp_value123\n", "exit_code": 0 }),
+                is_error: false,
+            })
+            .streaming("ghp_value123\n"),
+        );
+        let deps = Arc::new(test_deps(
+            &store,
+            provider.clone(),
+            tools.clone(),
+            sink.clone(),
+        ));
+        let handle = spawn_loop("s-secret".into(), deps);
+
+        handle.send(LoopEvent::Wake);
+        wait_for("the session to wait for input", || {
+            let store = store.clone();
+            async move {
+                let stored = store.get_session("s-secret").await.unwrap().unwrap();
+                stored.state == SessionState::WaitingForInput
+                    && store.tool_calls("s-secret").await.unwrap().len() == 1
+            }
+        })
+        .await;
+
+        let redacted = json!({ "output": "[secret GITHUB_TOKEN]\n", "exit_code": 0 });
+        let live = sink.0.lock().unwrap().concat();
+        assert!(live.contains("[secret GITHUB_TOKEN]"), "{live}");
+        assert!(!live.contains("ghp_value123"), "{live}");
+        assert_eq!(
+            store.tool_calls("s-secret").await.unwrap()[0].result,
+            Some(redacted.clone())
+        );
+        let calls = provider.captured_calls();
+        assert_eq!(calls.len(), 2);
+        let result = calls[1]
+            .messages
+            .iter()
+            .find_map(|message| match &message.block {
+                Block::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the second turn sees the result");
+        assert_eq!(result, redacted);
+        let shell = calls[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == "shell")
+            .expect("shell is offered");
+        assert!(
+            shell.description.contains("GITHUB_TOKEN"),
+            "{}",
+            shell.description
+        );
+
+        handle.stop();
+    }
+
+    /// Redaction covers every tool's result, not only the shell's.
+    #[tokio::test]
+    async fn a_secret_value_in_a_file_read_result_is_replaced_before_the_model_sees_it() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("s-read")).await.unwrap();
+        store
+            .set_secret("API_KEY", "sk-live-12345678", 100)
+            .await
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-1".into()),
+                    name: Some("file_read".into()),
+                    args_delta: r#"{"path":".env"}"#.into(),
+                },
+                stop(6, 4),
+            ],
+            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+        ]));
+        let sink = Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new()))));
+        let tools = Arc::new(MockTools::new(ToolOutcome {
+            content: json!({ "content": "API_KEY=sk-live-12345678\n" }),
+            is_error: false,
+        }));
+        let deps = Arc::new(test_deps(&store, provider.clone(), tools, sink));
+        let handle = spawn_loop("s-read".into(), deps);
+
+        handle.send(LoopEvent::Wake);
+        wait_for("the second turn", || {
+            let provider = provider.clone();
+            async move { provider.captured_calls().len() == 2 }
+        })
+        .await;
+
+        let sent = serde_json::to_string(&provider.captured_calls()[1].messages).unwrap();
+        assert!(sent.contains("API_KEY=[secret API_KEY]"), "{sent}");
+        assert!(!sent.contains("sk-live-12345678"), "{sent}");
+
+        handle.stop();
+    }
+
     #[tokio::test]
     async fn a_tool_call_routes_to_the_executor_and_the_result_feeds_back() {
         let dir = tempdir().unwrap();
@@ -7815,6 +8060,80 @@ mod tests {
         assert_eq!(
             tool_calls[0].result,
             Some(json!({ "error": "unknown tool" }))
+        );
+
+        handle.stop();
+    }
+
+    /// The executor also runs the control plane's own operations, such as
+    /// the reader's push. A model that names one, even in a read-only
+    /// session, is answered "unknown tool" and the call never reaches it.
+    #[tokio::test]
+    async fn a_model_call_to_an_executor_operation_is_an_unknown_tool() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store
+            .create_session(&Session {
+                permission: Permission::ReadOnly,
+                ..session("s-ops")
+            })
+            .await
+            .unwrap();
+        let call = |index, id: &str, name: &str, args: &str| StreamEvent::ToolCallDelta {
+            index,
+            id: Some(id.into()),
+            name: Some(name.into()),
+            args_delta: args.into(),
+        };
+        let node = Arc::new(MockTools::new(default_outcome()));
+        let deps = Arc::new(test_deps(
+            &store,
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    call(0, "push-1", "git_push", r#"{"secrets":["GITHUB_TOKEN"]}"#),
+                    call(1, "state-1", "git_state", "{}"),
+                    stop(1, 1),
+                ],
+                vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+            ])),
+            node.clone(),
+            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+        ));
+        let handle = spawn_loop("s-ops".into(), deps);
+
+        handle.send(LoopEvent::Wake);
+
+        wait_for("the session to wait for input", || {
+            let store = store.clone();
+            async move {
+                let stored = store.get_session("s-ops").await.unwrap().unwrap();
+                stored.state == SessionState::WaitingForInput
+            }
+        })
+        .await;
+
+        assert!(
+            !node
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.name == "git_push" || call.name == "git_state"),
+            "neither call reaches the executor"
+        );
+        let results: Vec<(String, Value)> = store
+            .tool_calls("s-ops")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|call| (call.name, call.result.unwrap()))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("git_push".to_string(), json!({ "error": "unknown tool" })),
+                ("git_state".to_string(), json!({ "error": "unknown tool" })),
+            ]
         );
 
         handle.stop();
@@ -10837,7 +11156,7 @@ mod tests {
         assert!(
             messages.iter().any(|(_, message)| matches!(
                 &message.block,
-                Block::Ask { message, child_id: None, .. } if message == "push the fix?"
+                Block::Ask(ask) if ask.child_id.is_none() && ask.first_message() == "push the fix?"
             )),
             "the ask reaches the user: {:#?}",
             messages
@@ -14182,6 +14501,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decide_records_a_decision_and_refuses_bad_arguments_as_a_tool_error() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-d1")).await.unwrap();
+        store
+            .create_session(&child_session_of("child-d1", "root-d1"))
+            .await
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-1".into()),
+                    name: Some("decide".into()),
+                    args_delta: r#"{"title":"Retry in the sender","why":"The receiver cannot tell","options_considered":["retry in the receiver"],"files":["node/health.rs"]}"#.into(),
+                },
+                stop(2, 1),
+            ],
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-2".into()),
+                    name: Some("decide".into()),
+                    args_delta: r#"{"title":"","why":"no title"}"#.into(),
+                },
+                stop(2, 1),
+            ],
+            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+        ]));
+        let deps = Arc::new(test_deps(
+            &store,
+            provider,
+            Arc::new(MockTools::new(default_outcome())),
+            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+        ));
+        let handle = spawn_loop("child-d1".into(), deps);
+        handle.send(LoopEvent::Wake);
+
+        wait_for("the child to finish", || {
+            let store = store.clone();
+            async move {
+                store.get_session("child-d1").await.unwrap().unwrap().state == SessionState::Stopped
+            }
+        })
+        .await;
+
+        let decisions = store.tree_decisions("root-d1").await.unwrap();
+        assert_eq!(
+            decisions.len(),
+            1,
+            "only the valid call records: {decisions:?}"
+        );
+        let decision = &decisions[0];
+        assert_eq!(decision.session_id, "child-d1");
+        assert_eq!(decision.title, "Retry in the sender");
+        assert_eq!(decision.options_considered, ["retry in the receiver"]);
+        assert_eq!(decision.files, ["node/health.rs"]);
+        assert_eq!(decision.made, DecisionMade::Alone);
+        assert_eq!(
+            recorded_result(&store, "child-d1", "call-1").await["decision_id"],
+            json!(decision.id)
+        );
+        let calls = store.tool_calls("child-d1").await.unwrap();
+        let refused = calls.iter().find(|call| call.call_id == "call-2").unwrap();
+        assert!(refused.is_error, "{refused:?}");
+        let events = store.events_after("child-d1", 0).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, Event::Decision { decision: d, .. } if d.id == decision.id)),
+            "the decision is an event of the session that made it"
+        );
+        handle.stop();
+    }
+
+    #[tokio::test]
     async fn a_read_only_session_asks_about_itself_and_its_parent() {
         let dir = tempdir().unwrap();
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
@@ -14466,7 +14862,7 @@ mod tests {
             .collect();
         assert_eq!(
             events,
-            [("child-s6ask", "ask", "may I push?")],
+            [("child-s6ask", "ask", "may I push?\n- yes\n- no")],
             "the child's ask reaches the parent as one Ask event, not a report"
         );
 
@@ -14476,7 +14872,7 @@ mod tests {
         assert!(
             child_messages
                 .iter()
-                .any(|(_, message)| matches!(&message.block, Block::Ask { message, .. } if message == "may I push?")),
+                .any(|(_, message)| matches!(&message.block, Block::Ask(ask) if ask.first_message() == "may I push?")),
             "the child's own thread records the question it asked"
         );
 
@@ -14608,7 +15004,10 @@ mod tests {
             .collect();
         assert_eq!(
             events,
-            [("ask", "may I push?"), ("report", "pushed to main")],
+            [
+                ("ask", "may I push?\n- yes\n- no"),
+                ("report", "pushed to main")
+            ],
             "the answer resumes the child, whose completion reports back"
         );
         assert!(
@@ -14631,7 +15030,7 @@ mod tests {
         );
         assert!(
             child_calls[1].messages.iter().any(|message| {
-                matches!(&message.block, Block::Ask { message, .. } if message == "may I push?")
+                matches!(&message.block, Block::Ask(ask) if ask.first_message() == "may I push?")
             }),
             "the resumed child still reads the question it asked: {:#?}",
             child_calls[1].messages
@@ -14787,7 +15186,10 @@ mod tests {
             .collect();
         assert_eq!(
             asks,
-            ["may I push to main?", "may I push to a branch instead?"],
+            [
+                "may I push to main?\n- yes\n- no",
+                "may I push to a branch instead?"
+            ],
             "a re-ask is a new Ask event, not a replay of the old one"
         );
 
@@ -14900,11 +15302,11 @@ mod tests {
         let bound_asks: Vec<(&str, &str, i64)> = parent_messages
             .iter()
             .filter_map(|(id, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: Some(child_id),
                     ..
-                } => Some((child_id.as_str(), message.as_str(), *id)),
+                }) => Some((child_id.as_str(), questions[0].message.as_str(), *id)),
                 _ => None,
             })
             .collect();
@@ -14945,6 +15347,183 @@ mod tests {
         let child_calls = child_provider.captured_calls();
         assert_eq!(child_calls.len(), 1, "the child asked once and waits");
 
+        root_handle.stop();
+        child_handle.stop();
+    }
+
+    const TWO_QUESTIONS: &str = r#"{"questions":[{"message":"Which database?","options":[{"label":"Postgres","detail":"Runs beside the app","recommended":true},{"label":"SQLite"}]},{"message":"Ship today?","options":["Yes","No"]}]}"#;
+
+    fn two_questions() -> Vec<Question> {
+        let mut database =
+            Question::plain("Which database?", vec!["Postgres".into(), "SQLite".into()]);
+        database.options[0].detail = Some("Runs beside the app".into());
+        database.options[0].recommended = true;
+        vec![
+            database,
+            Question::plain("Ship today?", vec!["Yes".into(), "No".into()]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn an_ask_with_two_questions_stores_both() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("s-two")).await.unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("ask".into()),
+                args_delta: TWO_QUESTIONS.into(),
+            },
+            stop(1, 1),
+        ]]));
+        let handle = spawn_loop(
+            "s-two".into(),
+            Arc::new(test_deps(
+                &store,
+                provider,
+                instant_tools(),
+                Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+            )),
+        );
+        handle.send(LoopEvent::Wake);
+        wait_for("the session to wait on its question", || {
+            let store = store.clone();
+            async move { store.open_ask("s-two").await.unwrap().is_some() }
+        })
+        .await;
+        let ask = store.open_ask("s-two").await.unwrap().unwrap();
+        assert_eq!(ask.questions, two_questions());
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_ask_is_a_tool_error_and_the_turn_goes_on() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("s-bad-ask")).await.unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("call-1".into()),
+                    name: Some("ask".into()),
+                    args_delta: r#"{"questions":[]}"#.into(),
+                },
+                stop(1, 1),
+            ],
+            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+        ]));
+        let handle = spawn_loop(
+            "s-bad-ask".into(),
+            Arc::new(test_deps(
+                &store,
+                provider,
+                instant_tools(),
+                Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+            )),
+        );
+        handle.send(LoopEvent::Wake);
+        wait_for("the turn to finish", || {
+            let store = store.clone();
+            async move {
+                store.get_session("s-bad-ask").await.unwrap().unwrap().state
+                    == SessionState::WaitingForInput
+            }
+        })
+        .await;
+        let messages = store.messages("s-bad-ask", false).await.unwrap();
+        assert!(
+            messages.iter().any(|(_, message)| matches!(
+                &message.block,
+                Block::ToolResult { name, is_error: true, .. } if name == "ask"
+            )),
+            "{messages:#?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|(_, message)| matches!(message.block, Block::Ask(_))),
+            "a refused ask asks nothing"
+        );
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn a_question_passed_up_by_the_childs_id_alone_keeps_its_questions() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.create_session(&session("root-pass")).await.unwrap();
+        store
+            .create_session(&child_session_of("child-pass", "root-pass"))
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "child-pass",
+                Role::User,
+                &Block::Text {
+                    text: "pick a database".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let mailbox = Arc::new(TestMailbox::new());
+        let root_provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("ask".into()),
+                args_delta: r#"{"child_id":"child-pass"}"#.into(),
+            },
+            stop(1, 1),
+        ]]));
+        let child_provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("ask".into()),
+                args_delta: TWO_QUESTIONS.into(),
+            },
+            stop(1, 1),
+        ]]));
+        let spawn = |id: &str, provider: Arc<ScriptedProvider>| {
+            spawn_loop(
+                id.into(),
+                Arc::new(test_deps_with_mailbox(
+                    &store,
+                    provider,
+                    instant_tools(),
+                    Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+                    mailbox.clone(),
+                )),
+            )
+        };
+        let root_handle = spawn("root-pass", root_provider);
+        let child_handle = spawn("child-pass", child_provider);
+        mailbox.register("root-pass", root_handle.sender.clone());
+        mailbox.register("child-pass", child_handle.sender.clone());
+
+        child_handle.send(LoopEvent::Wake);
+        wait_for("the root to pass the question up", || {
+            let store = store.clone();
+            async move { store.get_pending_ask("root-pass").await.unwrap().is_some() }
+        })
+        .await;
+
+        let ask = store.open_ask("root-pass").await.unwrap().unwrap();
+        assert_eq!(ask.questions, two_questions());
+        assert_eq!(ask.child_id.as_deref(), Some("child-pass"));
+        assert_eq!(ask.origin.as_deref(), Some("child-pass"));
+        let root_messages = store.messages("root-pass", false).await.unwrap();
+        assert!(
+            root_messages.iter().any(|(_, message)| matches!(
+                &message.block,
+                Block::ChildEvent { text, .. } if *text == render_questions(&two_questions())
+            )),
+            "the parent's model reads every question with its options"
+        );
         root_handle.stop();
         child_handle.stop();
     }
@@ -15102,11 +15681,11 @@ mod tests {
         let bound_asks: Vec<&str> = parent_messages
             .iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: Some(child_id),
                     ..
-                } if child_id == "child-s6red" => Some(message.as_str()),
+                }) if child_id == "child-s6red" => Some(questions[0].message.as_str()),
                 _ => None,
             })
             .collect();
@@ -15321,13 +15900,12 @@ mod tests {
             .append_message(
                 "child-b-s6two",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "may I refactor?".into(),
-                    options: vec![],
+                &Block::Ask(Ask {
                     child_id: None,
                     answer: None,
                     origin: None,
-                },
+                    ..Ask::new(vec![Question::plain("may I refactor?", vec![])])
+                }),
             )
             .await
             .unwrap();
@@ -15454,11 +16032,11 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: Some(child_id),
                     ..
-                } if child_id == "child-a-s6two" => Some(message.clone()),
+                }) if child_id == "child-a-s6two" => Some(questions[0].message.clone()),
                 _ => None,
             })
             .collect();
@@ -15518,11 +16096,11 @@ mod tests {
         let asks: Vec<&str> = messages
             .iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: None,
                     ..
-                } => Some(message.as_str()),
+                }) => Some(questions[0].message.as_str()),
                 _ => None,
             })
             .collect();
@@ -15598,13 +16176,15 @@ mod tests {
             .append_message(
                 "child-s6mid",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "may I push?".into(),
-                    options: vec!["yes".into(), "no".into()],
+                &Block::Ask(Ask {
                     child_id: None,
                     answer: None,
                     origin: None,
-                },
+                    ..Ask::new(vec![Question::plain(
+                        "may I push?",
+                        vec!["yes".into(), "no".into()],
+                    )])
+                }),
             )
             .await
             .unwrap();
@@ -15701,11 +16281,11 @@ mod tests {
         let asks: Vec<&str> = parent_messages
             .iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: Some(child_id),
                     ..
-                } if child_id == "child-s6mid" => Some(message.as_str()),
+                }) if child_id == "child-s6mid" => Some(questions[0].message.as_str()),
                 _ => None,
             })
             .collect();
@@ -15805,11 +16385,11 @@ mod tests {
         let bound: Vec<&str> = messages
             .iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: Some(_),
                     ..
-                } => Some(message.as_str()),
+                }) => Some(questions[0].message.as_str()),
                 _ => None,
             })
             .collect();
@@ -15820,11 +16400,11 @@ mod tests {
         let reached_user: Vec<&str> = messages
             .iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
-                    message,
+                Block::Ask(Ask {
+                    questions,
                     child_id: None,
                     ..
-                } => Some(message.as_str()),
+                }) => Some(questions[0].message.as_str()),
                 _ => None,
             })
             .collect();
@@ -16341,12 +16921,17 @@ mod tests {
         let bound_asks: Vec<(&str, i64, &str, Option<&str>)> = root_messages
             .iter()
             .filter_map(|(id, message)| match &message.block {
-                Block::Ask {
+                Block::Ask(Ask {
                     child_id: Some(child_id),
-                    message,
+                    questions,
                     origin,
                     ..
-                } => Some((child_id.as_str(), *id, message.as_str(), origin.as_deref())),
+                }) => Some((
+                    child_id.as_str(),
+                    *id,
+                    questions[0].message.as_str(),
+                    origin.as_deref(),
+                )),
                 _ => None,
             })
             .collect();
@@ -16367,7 +16952,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|(_, message)| match message.block {
-                Block::Ask { origin, .. } => Some(origin),
+                Block::Ask(Ask { origin, .. }) => Some(origin),
                 _ => None,
             })
             .collect();
@@ -16395,7 +16980,10 @@ mod tests {
         // The user answers; the control plane routes the text verbatim to the
         // origin leaf's thread and wakes the leaf's own loop.
         let answer = "yes, push to main";
-        let routed = store.route_answer("root-s7deep", answer).await.unwrap();
+        let routed = store
+            .route_answer("root-s7deep", answer, &[])
+            .await
+            .unwrap();
         assert_eq!(
             routed,
             RouteAnswer::Routed {
@@ -16470,11 +17058,11 @@ mod tests {
         let answered = root_messages
             .iter()
             .find_map(|(_, message)| match &message.block {
-                Block::Ask {
+                Block::Ask(Ask {
                     child_id: Some(child_id),
                     answer,
                     ..
-                } if child_id == "mid-s7deep" => Some(answer),
+                }) if child_id == "mid-s7deep" => Some(answer),
                 _ => None,
             })
             .expect("the surfaced ask block exists");
@@ -17025,7 +17613,7 @@ mod tests {
             .collect();
         assert_eq!(
             raised,
-            [("may I push?", "leaf-s7conc")],
+            [("may I push?\n- yes\n- no", "leaf-s7conc")],
             "exactly one question is raised through mid, and its event carries the origin leaf"
         );
         let mid_pending = store
@@ -17040,11 +17628,11 @@ mod tests {
         let bound_asks: Vec<&str> = root_messages
             .iter()
             .filter_map(|(_, message)| match &message.block {
-                Block::Ask {
+                Block::Ask(Ask {
                     child_id: Some(_),
-                    message,
+                    questions,
                     ..
-                } => Some(message.as_str()),
+                }) => Some(questions[0].message.as_str()),
                 _ => None,
             })
             .collect();
@@ -17071,7 +17659,10 @@ mod tests {
         // The user's answer routes to the true leaf, which finishes: leaf is
         // not left hanging by the refused sibling raise.
         let answer = "yes, push to main";
-        let routed = store.route_answer("root-s7conc", answer).await.unwrap();
+        let routed = store
+            .route_answer("root-s7conc", answer, &[])
+            .await
+            .unwrap();
         assert_eq!(
             routed,
             RouteAnswer::Routed {
@@ -20207,15 +20798,7 @@ mod tests {
             StreamEvent::TextDelta("it failed".into()),
             stop(1, 1),
         ]]));
-        // With no route, the dispatch falls to the node, which does not know
-        // the tool: this is the answer a real node gives.
-        let node = Arc::new(MockTools::new(default_outcome()).serving(
-            "lookup",
-            ToolOutcome {
-                content: json!({ "error": "unknown tool lookup" }),
-                is_error: true,
-            },
-        ));
+        let node = Arc::new(MockTools::new(default_outcome()));
         let deps = Arc::new(test_deps_with_mcp(
             &store,
             provider.clone(),
@@ -20249,12 +20832,13 @@ mod tests {
             "a server that is not reachable is not called"
         );
         assert!(
-            node.calls
+            !node
+                .calls
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|call| call.name == "lookup"),
-            "the call falls to the node path, which has no such tool"
+            "a name with no route is not sent to the node"
         );
         let requests = provider.captured_calls();
         assert!(

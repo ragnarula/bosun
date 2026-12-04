@@ -27,7 +27,7 @@ The deployment is a session on the `egadd` node in `code/active/egadd-lab/infra/
 
 Start one there with the instruction to deploy `vX.Y.Z`, then watch it the way you watch any child session: read what it reports, answer its questions, and do not do its work for it. How you start it depends on what the tooling can do:
 
-- `bosun clone` and `bosun dev` take `--node egadd`, and the pane's new-session sheet lists nodes. Use those when you are driving the CLI or the pane yourself.
+- `POST /api/v1/sessions` takes `"node": "egadd"`. Use it when you are driving the client API yourself.
 - If the cross-node spawn tool exists (see issue #12, "Let an agent start a session or subagent on another node"), use it from your own session.
 
 Done when the session on egadd exists and reports the version it deployed, or reports the step that failed.
@@ -43,6 +43,6 @@ Done when that comment is posted. The issue stays closed; the comment is the han
 
 ## 4. Check it landed
 
-Once something reports a deployment, verify the running control plane answers with the new version rather than trusting the report: the pane and the CLI both carry `X-Bosun-Version`, and `bosun nodes` lists each node's version and whether an update is outstanding.
+Once something reports a deployment, verify the running control plane answers with the new version rather than trusting the report: every client API response carries `X-Bosun-Version`, and `GET /api/v1/nodes` lists each node's version and whether an update is outstanding.
 
 Done when the control plane and every node that runs Bosun report `X.Y.Z`, or a node is named as still behind with the reason.

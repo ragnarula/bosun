@@ -37,6 +37,8 @@ pub enum ToolError {
     PathOutsideRoot { path: String },
     #[error("file {path} was not found")]
     NotFound { path: String },
+    #[error("{path} is a directory, not a file")]
+    NotAFile { path: String },
     #[error("file {path} exceeds {MAX_FILE_BYTES} bytes")]
     FileTooLarge { path: String },
     #[error(

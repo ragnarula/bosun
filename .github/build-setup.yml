@@ -1,0 +1,8 @@
+# Steps cargo-dist runs before each release build. `crates/bosun-control/build.rs`
+# builds the web front end with npm, so every build needs Node.js.
+- name: Install Node.js
+  uses: actions/setup-node@v7
+  with:
+    cache: npm
+    cache-dependency-path: web/package-lock.json
+    node-version: 22

@@ -1,0 +1,26 @@
+/* Mobile first: room for the tab bar, and from a laptop's width up room for
+   the sidebar instead. `AppShell.tsx` chooses which one to render. */
+.shell {
+  display: flex;
+  min-height: 100dvh;
+}
+
+.sidebar {
+  flex: 0 0 auto;
+}
+
+.main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: 20px var(--space-4)
+    calc(var(--tab-bar-height) + env(safe-area-inset-bottom) + var(--space-4));
+}
+
+@media (min-width: 900px) {
+  .main {
+    padding: var(--space-6) 40px 48px;
+  }
+}

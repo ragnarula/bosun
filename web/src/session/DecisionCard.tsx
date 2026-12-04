@@ -1,0 +1,200 @@
+import { useId, useState, type FormEvent } from "react";
+import { Link } from "react-router";
+import type { Decision } from "../api/types";
+import { ago } from "../data/duration";
+import { useApi } from "../platform/context";
+import { paths } from "../routes";
+import { useAction } from "../setup/useAction";
+import styles from "./DecisionCard.module.css";
+import { decisionActions } from "./decisions";
+
+/** One decision with what the server allows the reader to do with it: keep
+ * it, change it, or, outside the thread, write to the lead about it. The
+ * crew stream brings the decision's new state. */
+export function DecisionCard({
+  decision,
+  now,
+  compact = false,
+  author,
+}: {
+  decision: Decision;
+  now: number;
+  /** The thread's short form: no files and no chat. */
+  compact?: boolean;
+  /** The agent's name, shown in the thread's form. */
+  author?: string;
+}) {
+  const api = useApi();
+  const actions = decisionActions(api);
+  const { busy, error, run } = useAction();
+  const [changing, setChanging] = useState(false);
+  const open = decision.needs_reader;
+  const alone = decision.made === "alone";
+  const { can_keep: canKeep, can_change: canChange } = decision;
+
+  return (
+    <article
+      aria-label={decision.title}
+      className={`${styles.card} ${open ? styles.open : ""}`}
+    >
+      <div className={styles.meta}>
+        <span
+          aria-hidden="true"
+          className={open ? styles.dotOpen : styles.dotSettled}
+        />
+        <span>{metaText(decision, now, author)}</span>
+      </div>
+      <h3 className={styles.title}>{decision.title}</h3>
+      {alone ? (
+        <p className={styles.why}>Why: {decision.why}</p>
+      ) : (
+        <p className={styles.why}>You answered: “{decision.why}”</p>
+      )}
+      {!compact && alone && decision.options_considered.length > 0 && (
+        <p className={styles.why}>
+          Other options looked at: {decision.options_considered.join(", ")}.
+        </p>
+      )}
+      {!compact && decision.files.length > 0 && (
+        <p className={styles.files}>
+          What it changed:{" "}
+          {decision.files.map((file) => (
+            <Link
+              key={file}
+              to={paths.session(decision.root_id, "edits")}
+              className={styles.file}
+            >
+              {file}
+            </Link>
+          ))}
+        </p>
+      )}
+      {(canKeep || canChange) && !changing && (
+        <div className={styles.actions}>
+          {canKeep && (
+            <button
+              type="button"
+              className={styles.primary}
+              disabled={busy !== undefined}
+              onClick={() => void run("Keep", () => actions.keep(decision.id))}
+            >
+              Keep
+            </button>
+          )}
+          {canChange && (
+            <button
+              type="button"
+              className={canKeep ? styles.secondary : styles.link}
+              disabled={busy !== undefined}
+              onClick={() => setChanging(true)}
+            >
+              Change…
+            </button>
+          )}
+        </div>
+      )}
+      {changing && (
+        <TextForm
+          label="What should change?"
+          placeholder="Tell the lead what to do instead…"
+          submit="Send change"
+          busy={busy !== undefined}
+          onCancel={() => setChanging(false)}
+          onSend={async (instruction) => {
+            const done = await run("Change", () =>
+              actions.change(decision.id, instruction),
+            );
+            if (done) setChanging(false);
+            return done;
+          }}
+        />
+      )}
+      {!compact && (
+        <TextForm
+          label="Chat about this decision"
+          placeholder={open ? "Ask about this decision…" : "Ask or comment…"}
+          submit="Send"
+          busy={busy !== undefined}
+          onSend={(content) =>
+            run("Message", () => actions.chat(decision.id, content))
+          }
+        />
+      )}
+      {error && (
+        <p role="alert" className={styles.error}>
+          {error}
+        </p>
+      )}
+    </article>
+  );
+}
+
+function metaText(decision: Decision, now: number, author?: string): string {
+  const who = author ? `${author} decided` : "Decided";
+  const made =
+    decision.made === "alone" ? `${who} without you` : `${who} with you`;
+  const state =
+    decision.made === "alone" && decision.state === "kept"
+      ? " · you kept it"
+      : decision.state === "changed"
+        ? " · you changed it"
+        : "";
+  return `${made}${state} · ${ago(now - decision.created_at_ms)}`;
+}
+
+/** One line of text the reader sends. The text clears once it is sent. */
+export function TextForm({
+  label,
+  placeholder,
+  submit,
+  busy,
+  onSend,
+  onCancel,
+}: {
+  label: string;
+  placeholder: string;
+  submit: string;
+  busy: boolean;
+  onSend: (text: string) => Promise<boolean>;
+  onCancel?: () => void;
+}) {
+  const [text, setText] = useState("");
+  const id = useId();
+
+  async function send(event: FormEvent) {
+    event.preventDefault();
+    if (busy || text.trim() === "") return;
+    if (await onSend(text.trim())) setText("");
+  }
+
+  return (
+    <form
+      aria-label={label}
+      className={styles.form}
+      onSubmit={(event) => void send(event)}
+    >
+      <label htmlFor={id} className="visually-hidden">
+        {label}
+      </label>
+      <input
+        id={id}
+        type="text"
+        placeholder={placeholder}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+      />
+      <button
+        type="submit"
+        className={styles.primary}
+        disabled={busy || text.trim() === ""}
+      >
+        {submit}
+      </button>
+      {onCancel && (
+        <button type="button" className={styles.link} onClick={onCancel}>
+          Cancel
+        </button>
+      )}
+    </form>
+  );
+}

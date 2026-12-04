@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 axum.workspace = true
 base64.workspace = true
 bosun-agent.workspace = true
@@ -18,7 +18,7 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-image.workspace = true
+include_dir.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 schemars.workspace = true
@@ -27,6 +27,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
@@ -35,4 +36,3 @@ bosun-node.workspace = true
 bosun-test-support.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
-tracing-subscriber.workspace = true

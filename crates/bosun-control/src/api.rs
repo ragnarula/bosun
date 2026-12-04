@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,10 +9,8 @@ use std::time::SystemTime;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::DefaultBodyLimit;
 use axum::extract::OriginalUri;
 use axum::extract::State;
-use axum::extract::rejection::BytesRejection;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::rejection::PathRejection;
 use axum::extract::rejection::QueryRejection;
@@ -24,34 +23,51 @@ use axum::http::header;
 use axum::middleware::Next;
 use axum::middleware::from_fn;
 use axum::response::IntoResponse;
+use axum::response::Redirect;
 use axum::response::Response;
 use axum::response::sse::Event as SseEvent;
 use axum::response::sse::KeepAlive;
 use axum::response::sse::Sse;
+use axum::routing::any;
 use axum::routing::get;
 use axum::routing::patch;
 use axum::routing::post;
+use axum::routing::put;
 use bosun_agent::agent_loop::CRASH_FAILURE_TEXT;
 use bosun_agent::agent_loop::LoopEvent;
 use bosun_agent::agent_loop::LoopMailbox;
 use bosun_agent::agent_loop::RESTART_REPORT_TEXT;
 use bosun_agent::agent_loop::author_child_event;
 use bosun_agent::provider::Provider;
+use bosun_common::ask::InvalidAnswers;
+use bosun_common::ask::ReaderAnswer;
+use bosun_common::ask::answer_texts;
+use bosun_common::ask::delivered_text;
 use bosun_common::config::PersonaConfig;
 use bosun_common::crew::RootQuestion;
 use bosun_common::crew::SessionWithStatus;
+use bosun_common::crew::SinceYouLeft;
 use bosun_common::crew::TreeCard;
 use bosun_common::crew::USER_REJECTED_TEXT;
+use bosun_common::crew::session_matches;
 use bosun_common::crew::sessions_with_status;
+use bosun_common::crew::since_you_left;
 use bosun_common::crew::tree_cards;
+use bosun_common::decision::Decision;
+use bosun_common::decision::DecisionState;
+use bosun_common::decision::TreeDecisions;
+use bosun_common::decision::about_message;
+use bosun_common::decision::tree_decisions;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
 use bosun_common::mcp::McpServerSecret;
-use bosun_common::project::ProjectFrame;
-use bosun_common::project::ProjectGone;
-use bosun_common::project::ProjectSummary;
-use bosun_common::project::ProjectView;
+use bosun_common::secrets::MAX_SECRET_NAME_BYTES;
+use bosun_common::secrets::MAX_SECRET_VALUE_BYTES;
+use bosun_common::secrets::MIN_SECRET_VALUE_CHARS;
+use bosun_common::secrets::SecretInfo;
+use bosun_common::secrets::secret_name_is_valid;
+use bosun_common::secrets::secret_value_is_valid;
 use bosun_common::session::Block;
 use bosun_common::session::ChildEventKind;
 use bosun_common::session::EventFrame;
@@ -77,9 +93,9 @@ use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
 use bosun_common::types::SessionSource;
+use bosun_store::store::DecisionStateChange;
 use bosun_store::store::EventScope;
 use bosun_store::store::ModelCall;
-use bosun_store::store::PersonaAvatar;
 use bosun_store::store::RouteAnswer;
 use bosun_store::store::ScopedEvent;
 use bosun_store::store::Store;
@@ -93,17 +109,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::broadcast;
 use tokio::sync::oneshot;
 use tracing::info;
 use tracing::instrument;
 use tracing::warn;
 
-use crate::avatars::AVATAR_UPLOAD_MAX_BYTES;
-use crate::avatars::AvatarError;
-use crate::avatars::normalize_picture;
 use crate::commands::CommandQueue;
-use crate::extract::ApiBytes;
 use crate::extract::ApiJson;
 use crate::extract::ApiPath;
 use crate::extract::ApiQuery;
@@ -113,9 +124,9 @@ use crate::mcp_manager::McpManager;
 use crate::mcp_oauth::McpOAuthContext;
 use crate::mcp_oauth::McpOAuthError;
 use crate::mcp_oauth::OAuthCallbackQuery;
-use crate::projects::ProjectHub;
 use crate::registry::NodeHealth;
 use crate::registry::NodeRegistry;
+use crate::registry::least_busy;
 use crate::skills_repos::GitHubClient;
 use crate::skills_repos::SkillsFetchError;
 use crate::skills_repos::fetch_and_index;
@@ -132,6 +143,12 @@ pub enum ApiError {
     #[error("node {node} is not up")]
     NodeNotUp { node: String },
 
+    #[error("no node is up to run the session")]
+    NoNodeAvailable,
+
+    #[error("a folder is on one node; name the node the folder is on")]
+    FolderNeedsNode,
+
     #[error(
         "node {node} predates auto-update and cannot parse an Update command; upgrade it out of band"
     )]
@@ -145,9 +162,6 @@ pub enum ApiError {
 
     #[error("session {id} was not found")]
     SessionNotFound { id: String },
-
-    #[error("project {id} was not found")]
-    ProjectNotFound { id: String },
 
     #[error(
         "session {id} is a child session and is watch-only; only its owner accepts user actions"
@@ -189,17 +203,31 @@ pub enum ApiError {
     #[error("no question is on screen for session {id}")]
     NoQuestionOnScreen { id: String },
 
+    #[error("the message is empty")]
+    MessageEmpty,
+
+    #[error("decision {id} was not found")]
+    DecisionNotFound { id: i64 },
+
+    #[error("decision {id} is {from} and cannot become {to}")]
+    DecisionStateInvalid {
+        id: i64,
+        from: DecisionState,
+        to: DecisionState,
+    },
+
+    #[error("question {question} has no answer; answer every question")]
+    AnswersIncomplete { question: usize },
+
+    #[error("the answers do not fit the question: {0}")]
+    AnswersInvalid(InvalidAnswers),
+
     #[error("persona {persona} is not configured")]
     PersonaNotFound { persona: String },
 
     #[error("persona {persona} references model {model} which is not configured")]
     PersonaModelNotFound { persona: String, model: String },
 
-    #[error("persona {persona} has no picture")]
-    AvatarNotFound { persona: String },
-
-    #[error(transparent)]
-    AvatarInvalid(#[from] AvatarError),
     #[error("skill repo {repo} already exists")]
     RepoAlreadyExists { repo: String },
     #[error("skill repo {repo} was not found")]
@@ -219,6 +247,32 @@ pub enum ApiError {
     #[error("MCP server URL is not a valid http or https URL")]
     McpServerUrlInvalid,
     #[error(
+        "secret name {name} is not valid: it starts with A to Z and holds only A to Z, 0 to 9 and _, at most {MAX_SECRET_NAME_BYTES} long"
+    )]
+    SecretNameInvalid { name: String },
+    #[error(
+        "a secret value is at least {MIN_SECRET_VALUE_CHARS} characters and at most {MAX_SECRET_VALUE_BYTES} bytes long"
+    )]
+    SecretValueInvalid,
+    #[error("secret {name} was not found")]
+    SecretNotFound { name: String },
+    #[error("the GITHUB_TOKEN secret is not stored; add it in Setup")]
+    GithubTokenMissing,
+    #[error("session {id} does not work in a git working copy")]
+    NoWorkingCopy { id: String },
+    #[error("path {path} is not a relative path inside the working copy")]
+    PathInvalid { path: String },
+    #[error("session {id} is not on a branch")]
+    NoBranch { id: String },
+    #[error("the origin of session {id} is not a GitHub repository")]
+    NotOnGithub { id: String },
+    #[error("the pull request title is empty")]
+    TitleEmpty,
+    #[error("git push failed: {output}")]
+    PushFailed { output: String },
+    #[error("GitHub failed the request: {detail}")]
+    GithubFailed { detail: String },
+    #[error(
         "skill package {address} belongs to repo {package_repo}, not the repo being replaced ({repo})"
     )]
     PackageRepoMismatch {
@@ -230,8 +284,6 @@ pub enum ApiError {
     SkillRepoFetch(#[from] SkillsFetchError),
     #[error(transparent)]
     PushSubscriptionInvalid(#[from] crate::push::SubscriptionError),
-    #[error("the request body could not be read: {0}")]
-    InvalidBody(#[from] BytesRejection),
     #[error("the request body is not valid: {0}")]
     InvalidJson(#[from] JsonRejection),
     #[error("the request path is not valid: {0}")]
@@ -248,6 +300,15 @@ pub enum ApiError {
     Internal(#[from] anyhow::Error),
 }
 
+impl From<InvalidAnswers> for ApiError {
+    fn from(error: InvalidAnswers) -> Self {
+        match error {
+            InvalidAnswers::Missing { question } => ApiError::AnswersIncomplete { question },
+            error => ApiError::AnswersInvalid(error),
+        }
+    }
+}
+
 impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
@@ -259,6 +320,7 @@ impl From<StoreError> for ApiError {
                 ApiError::McpServerAlreadyExists { name }
             }
             StoreError::McpServerNotFound { name } => ApiError::McpServerNotFound { name },
+            StoreError::SecretNotFound { name } => ApiError::SecretNotFound { name },
             StoreError::PackageRepoMismatch {
                 repo,
                 address,
@@ -277,6 +339,7 @@ impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
             ApiError::NodeNotUp { .. }
+            | ApiError::FolderNeedsNode
             | ApiError::NodePredatesAutoUpdate { .. }
             | ApiError::NoPersona
             | ApiError::PersonaNotFound { .. }
@@ -286,30 +349,44 @@ impl ApiError {
             | ApiError::ChildNotForkable { .. }
             | ApiError::NoRepositoryToFork { .. }
             | ApiError::ForkModelNotConfigured { .. }
-            | ApiError::AvatarInvalid(_)
             | ApiError::PushSubscriptionInvalid(_)
             | ApiError::McpServerUrlInvalid
             | ApiError::McpServerNameRequired
             | ApiError::McpServerUnavailable { .. }
             | ApiError::McpServerNotOAuth { .. }
+            | ApiError::SecretNameInvalid { .. }
+            | ApiError::SecretValueInvalid
+            | ApiError::MessageEmpty
+            | ApiError::PathInvalid { .. }
+            | ApiError::TitleEmpty
+            | ApiError::AnswersIncomplete { .. }
+            | ApiError::AnswersInvalid(_)
             | ApiError::TunnelUpgradeRequired { .. } => StatusCode::BAD_REQUEST,
-            ApiError::NodeRejected { .. } | ApiError::NodeUnreachable { .. } => {
-                StatusCode::BAD_GATEWAY
-            }
+            ApiError::NodeRejected { .. }
+            | ApiError::NodeUnreachable { .. }
+            | ApiError::PushFailed { .. }
+            | ApiError::GithubFailed { .. } => StatusCode::BAD_GATEWAY,
             // The session is real and the request is well formed; its state is
-            // what refuses the request.
+            // what refuses the request. With no node up, the state of the
+            // machines refuses it; a 5xx would report a control plane failure.
             ApiError::NotForkable { .. }
+            | ApiError::NoNodeAvailable
             | ApiError::SessionRunning { .. }
             | ApiError::SessionCreating { .. }
             | ApiError::QuestionPending { .. }
             | ApiError::NoQuestionOnScreen { .. }
+            | ApiError::DecisionStateInvalid { .. }
+            | ApiError::GithubTokenMissing
+            | ApiError::NoWorkingCopy { .. }
+            | ApiError::NoBranch { .. }
+            | ApiError::NotOnGithub { .. }
             | ApiError::RepoAlreadyExists { .. }
             | ApiError::McpServerAlreadyExists { .. } => StatusCode::CONFLICT,
             ApiError::SessionNotFound { .. }
-            | ApiError::ProjectNotFound { .. }
-            | ApiError::AvatarNotFound { .. }
+            | ApiError::DecisionNotFound { .. }
             | ApiError::RepoNotFound { .. }
             | ApiError::McpServerNotFound { .. }
+            | ApiError::SecretNotFound { .. }
             | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             ApiError::McpOAuth(McpOAuthError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -330,7 +407,6 @@ impl ApiError {
                 }
                 SkillsFetchError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             },
-            ApiError::InvalidBody(rejection) => rejection.status(),
             ApiError::InvalidJson(rejection) => rejection.status(),
             ApiError::InvalidPath(rejection) => rejection.status(),
             ApiError::InvalidQuery(rejection) => rejection.status(),
@@ -343,11 +419,12 @@ impl ApiError {
     fn code(&self) -> &'static str {
         match self {
             ApiError::NodeNotUp { .. } => "node_not_up",
+            ApiError::NoNodeAvailable => "no_node_available",
+            ApiError::FolderNeedsNode => "folder_needs_node",
             ApiError::NodePredatesAutoUpdate { .. } => "node_predates_auto_update",
             ApiError::NodeRejected { .. } => "node_rejected",
             ApiError::NodeUnreachable { .. } => "node_unreachable",
             ApiError::SessionNotFound { .. } => "session_not_found",
-            ApiError::ProjectNotFound { .. } => "project_not_found",
             ApiError::ChildIsWatchOnly { .. } => "child_is_watch_only",
             ApiError::ChildNotForkable { .. } => "child_not_forkable",
             ApiError::ForkModelNotConfigured { .. } => "fork_model_not_configured",
@@ -358,10 +435,13 @@ impl ApiError {
             ApiError::SessionCreating { .. } => "session_creating",
             ApiError::QuestionPending { .. } => "question_pending",
             ApiError::NoQuestionOnScreen { .. } => "no_question_on_screen",
+            ApiError::MessageEmpty => "message_empty",
+            ApiError::DecisionNotFound { .. } => "decision_not_found",
+            ApiError::DecisionStateInvalid { .. } => "decision_state_invalid",
+            ApiError::AnswersIncomplete { .. } => "answers_incomplete",
+            ApiError::AnswersInvalid(_) => "answers_invalid",
             ApiError::PersonaNotFound { .. } => "persona_not_found",
             ApiError::PersonaModelNotFound { .. } => "persona_model_not_found",
-            ApiError::AvatarNotFound { .. } => "avatar_not_found",
-            ApiError::AvatarInvalid(_) => "avatar_invalid",
             ApiError::RepoAlreadyExists { .. } => "repo_already_exists",
             ApiError::RepoNotFound { .. } => "repo_not_found",
             ApiError::McpServerNameRequired => "mcp_server_name_required",
@@ -372,11 +452,21 @@ impl ApiError {
             ApiError::McpOAuth(McpOAuthError::Internal(_)) => "internal",
             ApiError::McpOAuth(_) => "mcp_oauth",
             ApiError::McpServerUrlInvalid => "mcp_server_url_invalid",
+            ApiError::SecretNameInvalid { .. } => "secret_name_invalid",
+            ApiError::SecretValueInvalid => "secret_value_invalid",
+            ApiError::SecretNotFound { .. } => "secret_not_found",
+            ApiError::GithubTokenMissing => "github_token_missing",
+            ApiError::NoWorkingCopy { .. } => "no_working_copy",
+            ApiError::PathInvalid { .. } => "path_invalid",
+            ApiError::NoBranch { .. } => "no_branch",
+            ApiError::NotOnGithub { .. } => "not_on_github",
+            ApiError::TitleEmpty => "title_empty",
+            ApiError::PushFailed { .. } => "push_failed",
+            ApiError::GithubFailed { .. } => "github_failed",
             ApiError::PackageRepoMismatch { .. } => "package_repo_mismatch",
             ApiError::SkillRepoFetch(SkillsFetchError::Internal(_)) => "internal",
             ApiError::SkillRepoFetch(_) => "skill_repo_fetch",
             ApiError::PushSubscriptionInvalid(_) => "push_subscription_invalid",
-            ApiError::InvalidBody(_) => "invalid_body",
             ApiError::InvalidJson(_) => "invalid_json",
             ApiError::InvalidPath(_) => "invalid_path",
             ApiError::InvalidQuery(_) => "invalid_query",
@@ -447,13 +537,15 @@ pub struct AppState {
     pub default_persona: Option<String>,
     /// The configured MCP OAuth callback URL, served as the callback route.
     pub oauth_redirect_uri: Option<String>,
+    /// The origins other than its own that may call the client API.
+    pub cors_origins: Vec<String>,
+    /// How many days a quiet tree stays to review before it is parked.
+    pub parked_after_days: u64,
     /// The OAuth flow context the authorize and callback routes use.
     pub mcp_oauth: McpOAuthContext,
     /// The shared MCP connections: the loops borrow them and the retry route
     /// asks them for an immediate attempt.
     pub mcp: Arc<McpManager>,
-    /// The project map the `/api/v1/projects` routes serve.
-    pub projects: Arc<ProjectHub>,
 }
 
 impl AppState {
@@ -689,14 +781,10 @@ pub async fn recover(state: &Arc<AppState>) {
     );
 }
 
-/// The pane's paths, which sit outside the API prefixes. The OAuth callback
-/// must not be registered on one of them, or below a reserved prefix: a path
-/// and method the router already serves panics when the router is built, and
-/// any other collision leaves the callback unreachable.
-const RESERVED_PATHS: &[&str] = &["/", "/ui", "/manifest.webmanifest", "/sw.js"];
-
-/// The path prefixes the router serves routes below.
-const RESERVED_PATH_PREFIXES: &[&str] = &["/api/", "/node/", "/ui/"];
+/// The path prefixes the router serves routes below. A path and method the
+/// router already serves panics when the router is built, and any other
+/// collision leaves the callback unreachable or hides a front-end path.
+const RESERVED_PATH_PREFIXES: &[&str] = &["/api/", "/node/", "/assets/"];
 
 /// The `oauth_redirect_uri` names a path the control plane cannot serve as
 /// the OAuth callback.
@@ -728,10 +816,10 @@ pub fn oauth_callback_path(redirect_uri: &str) -> Result<String, OauthRedirectUr
             "oauth_redirect_uri resolves to path {path}, which the router cannot serve"
         )));
     }
-    if RESERVED_PATHS.contains(&path)
+    if crate::ui::uses_path(path)
         || RESERVED_PATH_PREFIXES
             .iter()
-            .any(|prefix| path.starts_with(prefix))
+            .any(|prefix| is_at_or_below(path, prefix))
     {
         return Err(OauthRedirectUriError(format!(
             "oauth_redirect_uri resolves to path {path}, which the control plane already serves"
@@ -741,29 +829,16 @@ pub fn oauth_callback_path(redirect_uri: &str) -> Result<String, OauthRedirectUr
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let api = Router::new()
+    let mut api = Router::new()
         .route("/push/key", get(push_key))
         .route(
             "/push/subscriptions",
             post(add_push_subscription).delete(remove_push_subscription),
         )
-        .route(
-            "/viewport-report",
-            post(crate::ui::viewport_report)
-                .layer(DefaultBodyLimit::max(crate::ui::VIEWPORT_REPORT_MAX_BYTES)),
-        )
         .route("/nodes", get(nodes))
         .route("/nodes/{name}/dirs", get(dirs))
         .route("/nodes/{name}/update", post(node_update))
         .route("/personas", get(personas))
-        .route(
-            "/personas/{name}/avatar",
-            get(avatar_picture)
-                .put(upload_avatar)
-                .delete(remove_avatar)
-                .layer(DefaultBodyLimit::max(AVATAR_UPLOAD_MAX_BYTES)),
-        )
-        .route("/personas/{name}/avatar/shuffle", post(shuffle_avatar))
         .route("/sessions", get(sessions).post(create_session))
         .route(
             "/sessions/{id}",
@@ -782,9 +857,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/crew", get(crate::crew::crew))
         .route("/sessions/{id}/crew/stream", get(crate::crew::crew_stream))
         .route("/trees", get(trees))
-        .route("/projects", get(projects))
-        .route("/projects/{id}", get(project))
-        .route("/projects/{id}/events", get(project_events))
+        .route("/reader", put(set_reader))
+        .route("/reader/since", get(reader_since))
+        .route("/sessions/{id}/decisions", get(session_decisions))
+        .route("/decisions/{id}", patch(update_decision))
+        .route("/decisions/{id}/change", post(change_decision))
+        .route("/decisions/{id}/messages", post(decision_message))
+        .route("/sessions/{id}/changes", get(crate::edits::changes))
+        .route("/sessions/{id}/changes/diff", get(crate::edits::diff))
+        .route(
+            "/sessions/{id}/changes/messages",
+            post(crate::edits::edit_message_route),
+        )
+        .route(
+            "/sessions/{id}/pull-request",
+            get(crate::edits::pull_request).post(crate::edits::open_pull_request),
+        )
+        .route("/sessions/{id}/push", post(crate::edits::push))
         .route("/skills/repos", get(skill_repos).post(add_skill_repo))
         .route(
             "/skills/repos/{repo}",
@@ -798,22 +887,32 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/mcp/servers/{name}/authorize", post(authorize_mcp_server))
         .route("/mcp/servers/{name}/retry", post(retry_mcp_server))
+        .route("/secrets", get(secrets))
+        .route("/secrets/{name}", put(set_secret).delete(remove_secret))
         .route("/schema.json", get(schema))
+        .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
+    // `nest` hands `/api/v1/` to no route of `api`, so it gets its own here.
+    let mut api_root = Router::new().route("/api/v1/", any(not_found));
+    // Only the client API takes the layer: nodes are not browsers, and the
+    // node routes never answer another origin.
+    match crate::cors::cors_layer(&state.cors_origins) {
+        Ok(Some(cors)) => {
+            api = api.layer(cors.clone());
+            api_root = api_root.layer(cors);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(error = %error, "the client API allows no other origin");
+        }
+    }
     let node = Router::new()
         .route("/poll", post(poll))
         .route("/tunnel/{node}", get(tunnel))
         .method_not_allowed_fallback(method_not_allowed);
     let mut app = Router::new()
-        .route("/", get(crate::ui::pane))
-        .route("/ui", get(crate::ui::pane))
-        .route("/ui/mermaid.min.js", get(crate::ui::mermaid_bundle))
-        .route("/ui/{asset}", get(crate::ui::asset))
-        .route("/ui/fonts/{name}", get(crate::ui::font))
-        .route("/ui/icons/{name}", get(crate::ui::icon))
-        .route("/manifest.webmanifest", get(crate::ui::manifest))
-        .route("/sw.js", get(crate::ui::service_worker))
         .nest("/api/v1", api)
+        .merge(api_root)
         .nest("/node/v1", node);
 
     // The callback registers before the version-header layer, so its responses
@@ -827,7 +926,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         }
     }
 
-    app = app.fallback(not_found).layer(from_fn(add_version_header));
+    app = app
+        .fallback(not_found_or_front_end)
+        .layer(from_fn(add_version_header));
     app.with_state(state)
 }
 
@@ -845,20 +946,34 @@ async fn add_version_header(request: Request<Body>, next: Next) -> Response {
 /// The path prefixes whose errors answer in the API's error format.
 const API_PATH_PREFIXES: &[&str] = &["/api/", "/node/"];
 
-/// A path no route serves. Below the API's prefixes the answer is in the
-/// error format; a pane path answers with a bare 404.
-async fn not_found(OriginalUri(uri): OriginalUri) -> Response {
+/// Whether `path` is below `prefix`, or is `prefix` without its trailing slash.
+fn is_at_or_below(path: &str, prefix: &str) -> bool {
+    path.starts_with(prefix) || path == prefix.trim_end_matches('/')
+}
+
+/// A path no route serves. Below the API's prefixes the answer is
+/// `not_found` in the error format; any other path belongs to the web front
+/// end.
+async fn not_found_or_front_end(method: Method, OriginalUri(uri): OriginalUri) -> Response {
     let path = uri.path();
     if API_PATH_PREFIXES
         .iter()
-        .any(|prefix| path.starts_with(prefix))
+        .any(|prefix| is_at_or_below(path, prefix))
     {
         ApiError::NotFound {
             path: path.to_string(),
         }
         .into_response()
     } else {
-        StatusCode::NOT_FOUND.into_response()
+        crate::ui::serve(&method, path)
+    }
+}
+
+/// A client API path no route serves. The client API answers it itself, so
+/// the answer passes through the CORS layer like any other.
+async fn not_found(OriginalUri(uri): OriginalUri) -> ApiError {
+    ApiError::NotFound {
+        path: uri.path().to_string(),
     }
 }
 
@@ -889,8 +1004,8 @@ async fn push_key(State(state): State<Arc<AppState>>) -> Result<Json<PushPublicK
 }
 
 /// Keeps a browser's push subscription, so it gets the trees' notifications.
-/// The pane's origin becomes the contact the control plane signs each message
-/// with.
+/// The front end's origin becomes the contact the control plane signs each
+/// message with.
 #[instrument(skip_all)]
 async fn add_push_subscription(
     State(state): State<Arc<AppState>>,
@@ -947,147 +1062,76 @@ async fn poll(
 }
 
 #[instrument(skip(state))]
-async fn nodes(State(state): State<Arc<AppState>>) -> Json<Vec<NodeHealth>> {
-    Json(state.registry.list(SystemTime::now()))
+async fn nodes(State(state): State<Arc<AppState>>) -> Result<Json<Vec<NodeHealth>>, ApiError> {
+    Ok(Json(nodes_with_sessions(&state).await?))
+}
+
+/// The registry's nodes, each with the count of its sessions that have not
+/// stopped.
+async fn nodes_with_sessions(state: &AppState) -> Result<Vec<NodeHealth>, ApiError> {
+    let sessions = state.store.list_sessions().await?;
+    let mut nodes = state.registry.list(SystemTime::now());
+    for node in &mut nodes {
+        let live = sessions
+            .iter()
+            .filter(|session| session.node == node.name && session.state != SessionState::Stopped)
+            .count();
+        node.sessions = u32::try_from(live).unwrap_or(u32::MAX);
+    }
+    Ok(nodes)
+}
+
+/// The node a new session runs on: the one the request names, which must be
+/// up, or else the least busy up node.
+async fn node_for(state: &AppState, req: &CreateSessionRequest) -> Result<String, ApiError> {
+    match &req.node {
+        Some(node) => {
+            if state.registry.node(node, SystemTime::now()).is_none() {
+                return Err(ApiError::NodeNotUp { node: node.clone() });
+            }
+            Ok(node.clone())
+        }
+        None if matches!(req.source, SessionSource::Dir { .. }) => Err(ApiError::FolderNeedsNode),
+        None => least_busy(&nodes_with_sessions(state).await?)
+            .map(|node| node.name.clone())
+            .ok_or(ApiError::NoNodeAvailable),
+    }
 }
 
 /// One configured persona as the clients need it: the name for the dropdown
-/// value, the description to show beside it, whether it is the default, and
-/// its avatar: the seed its robot is drawn from, and when a picture replaced
-/// the robot.
+/// value, the description to show beside it, the model and permission its
+/// sessions run with, and whether it is the default.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PersonaSummary {
     pub name: String,
     pub description: String,
+    pub model: String,
+    pub permission: Permission,
     pub default: bool,
-    /// The seed the persona's robot is drawn from: its name until someone
-    /// shuffles it.
-    #[serde(default)]
-    pub avatar_seed: String,
-    /// When the persona's uploaded picture was stored, in unix seconds; a
-    /// client puts it in the picture's URL so a new picture is fetched. None
-    /// when the persona shows its robot.
-    #[serde(default)]
-    pub picture_at_secs: Option<i64>,
 }
 
-/// The configured personas for the persona dropdowns: the terminal attach
-/// and the web pane both render one option per persona, with the default
-/// persona marked.
+/// The configured personas for the persona dropdowns, by name, with the
+/// default persona marked.
 #[instrument(skip(state))]
-async fn personas(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<PersonaSummary>>, ApiError> {
-    Ok(Json(persona_summaries(&state).await?))
-}
-
-/// Every configured persona with its avatar, by name.
-pub(crate) async fn persona_summaries(state: &AppState) -> Result<Vec<PersonaSummary>, ApiError> {
+async fn personas(State(state): State<Arc<AppState>>) -> Json<Vec<PersonaSummary>> {
     let default = state.default_persona.as_deref();
-    let avatars: HashMap<String, PersonaAvatar> = state
-        .store
-        .persona_avatars()
-        .await?
-        .into_iter()
-        .map(|avatar| (avatar.persona.clone(), avatar))
-        .collect();
     let mut names: Vec<&String> = state.personas.keys().collect();
     names.sort();
-    Ok(names
-        .into_iter()
-        .map(|name| {
-            let avatar = avatars.get(name);
-            PersonaSummary {
-                name: name.clone(),
-                description: state.personas[name].description.clone(),
-                default: Some(name.as_str()) == default,
-                avatar_seed: avatar.map_or_else(|| name.clone(), |avatar| avatar.seed.clone()),
-                picture_at_secs: avatar.and_then(|avatar| avatar.picture_at_secs),
-            }
-        })
-        .collect())
-}
-
-/// Refuses a persona the configuration does not name, so the avatar table
-/// holds rows for configured personas only.
-fn configured_persona(state: &AppState, name: &str) -> Result<(), ApiError> {
-    if state.personas.contains_key(name) {
-        Ok(())
-    } else {
-        Err(ApiError::PersonaNotFound {
-            persona: name.to_string(),
-        })
-    }
-}
-
-/// The persona's uploaded picture, as the PNG the control plane drew. The
-/// URL carries the picture's time, so the response may be kept.
-#[instrument(skip(state))]
-async fn avatar_picture(
-    State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
-) -> Result<Response, ApiError> {
-    configured_persona(&state, &name)?;
-    let Some(png) = state.store.avatar_picture(&name).await? else {
-        return Err(ApiError::AvatarNotFound { persona: name });
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "image/png"),
-            (
-                header::CACHE_CONTROL,
-                "private, max-age=31536000, immutable",
-            ),
-        ],
-        png,
+    Json(
+        names
+            .into_iter()
+            .map(|name| {
+                let persona = &state.personas[name];
+                PersonaSummary {
+                    name: name.clone(),
+                    description: persona.description.clone(),
+                    model: persona.model.clone(),
+                    permission: persona.permission,
+                    default: Some(name.as_str()) == default,
+                }
+            })
+            .collect(),
     )
-        .into_response())
-}
-
-/// Replaces the persona's robot with an uploaded PNG, JPEG or WebP picture,
-/// stored as a 256-pixel square PNG.
-#[instrument(skip(state, body))]
-async fn upload_avatar(
-    State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
-    ApiBytes(body): ApiBytes,
-) -> Result<StatusCode, ApiError> {
-    configured_persona(&state, &name)?;
-    let png = tokio::task::spawn_blocking(move || normalize_picture(&body))
-        .await
-        .map_err(|error| ApiError::Internal(error.into()))??;
-    state.store.set_avatar_picture(&name, png).await?;
-    info!(persona = %name, "stored an avatar picture");
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Removes the persona's picture, so it shows its robot again.
-#[instrument(skip(state))]
-async fn remove_avatar(
-    State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
-) -> Result<StatusCode, ApiError> {
-    configured_persona(&state, &name)?;
-    state.store.clear_avatar_picture(&name).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-pub(crate) struct ShuffledAvatar {
-    avatar_seed: String,
-}
-
-/// Draws the persona a new robot: a fresh random seed, answered so the
-/// client can draw it at once.
-#[instrument(skip(state))]
-async fn shuffle_avatar(
-    State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
-) -> Result<Json<ShuffledAvatar>, ApiError> {
-    configured_persona(&state, &name)?;
-    let seed = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-    state.store.set_avatar_seed(&name, &seed).await?;
-    Ok(Json(ShuffledAvatar { avatar_seed: seed }))
 }
 
 async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
@@ -1113,18 +1157,244 @@ async fn sessions(
     )))
 }
 
-/// One card per session tree, newest first, as Home draws them.
+/// The query of `GET /api/v1/trees`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct TreesQuery {
+    /// Text the summary or prompt of any session of a tree contains,
+    /// ignoring case. Absent or blank lists every tree.
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// One card per session tree, newest first, as Work draws them.
 #[instrument(skip(state))]
-async fn trees(State(state): State<Arc<AppState>>) -> Result<Json<Vec<TreeCard>>, ApiError> {
-    let views = session_views(&state).await?;
-    let questions = root_questions(&state, &views).await?;
-    let personas = crate::crew::persona_looks(&state).await?;
-    Ok(Json(tree_cards(
+async fn trees(
+    State(state): State<Arc<AppState>>,
+    ApiQuery(query): ApiQuery<TreesQuery>,
+) -> Result<Json<Vec<TreeCard>>, ApiError> {
+    let (views, cards) = cards_now(&state).await?;
+    let query = query.q.unwrap_or_default();
+    let matching_trees: HashSet<&str> = views
+        .iter()
+        .filter(|view| session_matches(&view.session, &query))
+        .map(|view| view.session.owner_id.as_str())
+        .collect();
+    Ok(Json(
+        cards
+            .into_iter()
+            .filter(|card| matching_trees.contains(card.root.id.as_str()))
+            .collect(),
+    ))
+}
+
+/// Every session with its overview, and one card per tree as of now.
+async fn cards_now(state: &AppState) -> Result<(Vec<SessionView>, Vec<TreeCard>), ApiError> {
+    let views = session_views(state).await?;
+    let questions = root_questions(state, &views).await?;
+    let open_decisions = open_decisions_by_root(state.store.all_decisions().await?);
+    let now = SystemTime::now();
+    let nodes_up: HashSet<String> = state
+        .registry
+        .list(now)
+        .into_iter()
+        .filter(|node| node.up)
+        .map(|node| node.name)
+        .collect();
+    let cards = tree_cards(
         &views,
         state.default_persona.as_deref(),
-        &personas,
         &questions,
+        &open_decisions,
+        &nodes_up,
+        bosun_common::time::unix_ms(now),
+        state.parked_after_days.saturating_mul(MS_PER_DAY),
+    );
+    Ok((views, cards))
+}
+
+const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// How many of each tree's decisions need the reader, by root id, counted as
+/// the tree's crew counts them.
+fn open_decisions_by_root(decisions: Vec<Decision>) -> HashMap<String, usize> {
+    let mut by_root: HashMap<String, Vec<Decision>> = HashMap::new();
+    for decision in decisions {
+        by_root
+            .entry(decision.root_id.clone())
+            .or_default()
+            .push(decision);
+    }
+    by_root
+        .into_iter()
+        .map(|(root, decisions)| (root, tree_decisions(decisions).need_you))
+        .collect()
+}
+
+/// What `PUT /api/v1/reader` answers.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct Reader {
+    /// When the reader last left the Work list, in unix milliseconds.
+    seen_at_ms: u64,
+}
+
+/// Records that the reader leaves the Work list now. The control plane's
+/// clock sets the time, so every count `since` makes uses one clock.
+#[instrument(skip(state))]
+async fn set_reader(State(state): State<Arc<AppState>>) -> Result<Json<Reader>, ApiError> {
+    let seen_at_ms = bosun_common::time::unix_ms(SystemTime::now());
+    state.store.set_reader_seen_at_ms(seen_at_ms).await?;
+    Ok(Json(Reader { seen_at_ms }))
+}
+
+/// What changed since the reader last left the Work list.
+#[instrument(skip(state))]
+async fn reader_since(State(state): State<Arc<AppState>>) -> Result<Json<SinceYouLeft>, ApiError> {
+    let seen_at_ms = state.store.reader_seen_at_ms().await?;
+    let since = seen_at_ms.unwrap_or(0);
+    let cost = state.store.cost_since_ms(since).await?;
+    let decisions_alone = state.store.decisions_alone_since_ms(since).await?;
+    let (_, cards) = cards_now(&state).await?;
+    Ok(Json(since_you_left(
+        &cards,
+        seen_at_ms,
+        cost,
+        decisions_alone,
+        state.parked_after_days,
     )))
+}
+
+/// The decisions of the tree session `id` belongs to, newest first, with
+/// their counts.
+#[instrument(skip(state))]
+async fn session_decisions(
+    State(state): State<Arc<AppState>>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<TreeDecisions>, ApiError> {
+    let Some(session) = state.store.get_session(&id).await? else {
+        return Err(ApiError::SessionNotFound { id });
+    };
+    Ok(Json(tree_decisions(
+        state.store.tree_decisions(&session.owner_id).await?,
+    )))
+}
+
+/// The body of `PATCH /api/v1/decisions/{id}`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct UpdateDecisionRequest {
+    /// The state the reader moves the decision to. Only `kept` is taken
+    /// here: a change goes through `POST /api/v1/decisions/{id}/change`,
+    /// which also tells the root what to change.
+    state: DecisionState,
+}
+
+/// The reader keeps a decision.
+#[instrument(skip(state))]
+async fn update_decision(
+    State(state): State<Arc<AppState>>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(req): ApiJson<UpdateDecisionRequest>,
+) -> Result<Json<Decision>, ApiError> {
+    if req.state != DecisionState::Kept {
+        let Some(decision) = state.store.get_decision(id).await? else {
+            return Err(ApiError::DecisionNotFound { id });
+        };
+        return Err(ApiError::DecisionStateInvalid {
+            id,
+            from: decision.state,
+            to: req.state,
+        });
+    }
+    Ok(Json(keep_decision(&state, id).await?))
+}
+
+/// The body of `POST /api/v1/decisions/{id}/change`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct ChangeDecisionRequest {
+    /// What the root should do instead.
+    instruction: String,
+}
+
+/// The reader changes a decision: it becomes `changed`, and the tree's root
+/// receives the instruction with the decision named.
+#[instrument(skip(state))]
+async fn change_decision(
+    State(state): State<Arc<AppState>>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(req): ApiJson<ChangeDecisionRequest>,
+) -> Result<Json<Decision>, ApiError> {
+    let instruction = req.instruction.trim();
+    if instruction.is_empty() {
+        return Err(ApiError::MessageEmpty);
+    }
+    match state.store.change_decision(id, instruction).await? {
+        DecisionStateChange::Changed(decision) => {
+            info!(decision_id = id, "the reader changed a decision");
+            state.loops.send(&decision.root_id, LoopEvent::UserMessage);
+            Ok(Json(decision))
+        }
+        DecisionStateChange::Refused { from } => Err(ApiError::DecisionStateInvalid {
+            id,
+            from,
+            to: DecisionState::Changed,
+        }),
+        DecisionStateChange::NotFound => Err(ApiError::DecisionNotFound { id }),
+    }
+}
+
+/// The body of `POST /api/v1/decisions/{id}/messages`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct DecisionMessageRequest {
+    content: String,
+}
+
+/// The reader writes to the tree's root about a decision, which the message
+/// names. The decision's state stays.
+#[instrument(skip(state))]
+async fn decision_message(
+    State(state): State<Arc<AppState>>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(req): ApiJson<DecisionMessageRequest>,
+) -> Result<StatusCode, ApiError> {
+    let content = req.content.trim();
+    if content.is_empty() {
+        return Err(ApiError::MessageEmpty);
+    }
+    let Some(decision) = state.store.get_decision(id).await? else {
+        return Err(ApiError::DecisionNotFound { id });
+    };
+    message_root(&state, &decision.root_id, about_message(&decision, content)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn keep_decision(state: &AppState, id: i64) -> Result<Decision, ApiError> {
+    let to = DecisionState::Kept;
+    match state.store.set_decision_state(id, to).await? {
+        DecisionStateChange::Changed(decision) => {
+            info!(decision_id = id, "the reader kept a decision");
+            Ok(decision)
+        }
+        DecisionStateChange::Refused { from } => {
+            Err(ApiError::DecisionStateInvalid { id, from, to })
+        }
+        DecisionStateChange::NotFound => Err(ApiError::DecisionNotFound { id }),
+    }
+}
+
+/// Appends the reader's `text` to root `root_id`'s thread and wakes its loop,
+/// as a message the reader sends the root.
+pub(crate) async fn message_root(
+    state: &AppState,
+    root_id: &str,
+    text: String,
+) -> Result<(), ApiError> {
+    state
+        .store
+        .append_message(root_id, Role::User, &Block::Text { text })
+        .await?;
+    // A user message resumes an interrupted owner: it is the user acting, so
+    // the wake must reach the loop even while the owner's own interrupt holds.
+    state.loops.send(root_id, LoopEvent::UserMessage);
+    Ok(())
 }
 
 /// The open question of each root in `views` that asks the reader, by root
@@ -1144,80 +1414,6 @@ async fn root_questions(
         }
     }
     Ok(questions)
-}
-
-/// Every repository the sessions work in.
-#[instrument(skip(state))]
-async fn projects(State(state): State<Arc<AppState>>) -> Json<Vec<ProjectSummary>> {
-    Json(state.projects.summaries())
-}
-
-#[instrument(skip(state))]
-async fn project(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Json<ProjectView>, ApiError> {
-    state
-        .projects
-        .view(&id)
-        .map(Json)
-        .ok_or(ApiError::ProjectNotFound { id })
-}
-
-/// The project's view now, then again each time it changes, as `project`
-/// frames. A `gone` frame ends the stream when the project's last session
-/// ends. A client that falls behind gets the newest view, never a backlog.
-#[instrument(skip(state))]
-async fn project_events(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let updates = state.projects.subscribe();
-    let first = state
-        .projects
-        .view(&id)
-        .ok_or_else(|| ApiError::ProjectNotFound { id: id.clone() })?;
-    let hub = state.projects.clone();
-    let frame = |frame: ProjectFrame| {
-        let event = SseEvent::default().event(frame.name());
-        match &frame {
-            ProjectFrame::Project(body) => event.json_data(body),
-            ProjectFrame::Gone(body) => event.json_data(body),
-        }
-        .expect("a project frame serializes")
-    };
-    let stream = stream::unfold(
-        (Some(first), updates, hub, id, false),
-        move |(first, mut updates, hub, id, done)| async move {
-            if done {
-                return None;
-            }
-            if let Some(view) = first {
-                return Some((
-                    Ok(frame(ProjectFrame::Project(Box::new(view)))),
-                    (None, updates, hub, id, false),
-                ));
-            }
-            loop {
-                match updates.recv().await {
-                    Ok(changed) if changed != id => continue,
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return None,
-                }
-                return Some(match hub.view(&id) {
-                    Some(view) => (
-                        Ok(frame(ProjectFrame::Project(Box::new(view)))),
-                        (None, updates, hub, id, false),
-                    ),
-                    None => (
-                        Ok(frame(ProjectFrame::Gone(ProjectGone { id: id.clone() }))),
-                        (None, updates, hub, id, true),
-                    ),
-                });
-            }
-        },
-    );
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 /// A session with its overview. A session removed between the list and its
@@ -1304,11 +1500,7 @@ async fn create_session(
     State(state): State<Arc<AppState>>,
     ApiJson(req): ApiJson<CreateSessionRequest>,
 ) -> Result<Json<Session>, ApiError> {
-    if state.registry.node(&req.node, SystemTime::now()).is_none() {
-        return Err(ApiError::NodeNotUp {
-            node: req.node.clone(),
-        });
-    }
+    let node = node_for(&state, &req).await?;
     // Resolve the persona before the node does any work, so an unconfigured
     // persona rejects without leaving a cloned dir, executor, or tunnel
     // behind. The MCP selection resolves before the node sees a command too,
@@ -1332,12 +1524,12 @@ async fn create_session(
             permission: config.permission,
         },
     };
-    let node_session = enqueue_and_await(&state, &req.node, command)
+    let node_session = enqueue_and_await(&state, &node, command)
         .await
         .and_then(|result| match result {
             CommandResult::Session { session, .. } => Ok(session),
             CommandResult::Error { message, .. } => Err(ApiError::NodeRejected {
-                node: req.node.clone(),
+                node: node.clone(),
                 detail: message,
             }),
             _ => Err(ApiError::Internal(anyhow::anyhow!(
@@ -1355,7 +1547,7 @@ async fn create_session(
         })?;
     let session = Session {
         id: session_id.clone(),
-        node: req.node.clone(),
+        node: node.clone(),
         repo_url: node_session.repo_url.clone(),
         git_ref: node_session.git_ref.clone(),
         dir,
@@ -1379,7 +1571,7 @@ async fn create_session(
         .get_session(&session.id)
         .await?
         .expect("the session was just created");
-    info!(session_id = %session.id, node = %req.node, dir = %session.dir, "session created");
+    info!(session_id = %session.id, node = %node, dir = %session.dir, "session created");
     Ok(Json(session))
 }
 
@@ -1655,8 +1847,8 @@ fn parses_as_semver(version: &str) -> bool {
 
 /// Refuses a user action aimed at a child session: children are watch-only,
 /// and messages, interrupts, permission changes and persona switches reach
-/// only the tree owner. `bosun stop` is not refused: stopping a child
-/// cascades its subtree.
+/// only the tree owner. A stop is not refused: stopping a child cascades
+/// its subtree.
 fn ensure_root(session: &Session) -> Result<(), ApiError> {
     if session.parent_id.is_some() {
         return Err(ApiError::ChildIsWatchOnly {
@@ -1689,8 +1881,8 @@ async fn subtree_sessions(state: &AppState, top: &str) -> Result<Vec<Session>, A
     Ok(subtree)
 }
 
-/// Stops a session and every session below it in its tree. `bosun stop` on
-/// the owner cascades to the whole tree; on a child it cascades that child's
+/// Stops a session and every session below it in its tree. A stop on the
+/// owner cascades to the whole tree; on a child it cascades that child's
 /// subtree. Each stopped session's executor is torn down on its node and its
 /// loop task is dropped, and its rows are removed, so a stopped subtree is
 /// gone — completed children keep no executor behind (S4's note). The node's
@@ -1851,6 +2043,50 @@ async fn skill_repo_row(state: &AppState, repo: &str) -> Result<SkillRepo, ApiEr
 // The name path param is a plain server name percent-encoded by the client,
 // decoded by the Path extractor exactly like the skill repo routes.
 #[instrument(skip(state))]
+async fn secrets(State(state): State<Arc<AppState>>) -> Result<Json<Vec<SecretInfo>>, ApiError> {
+    Ok(Json(state.store.list_secrets().await?))
+}
+
+/// The body of `PUT /api/v1/secrets/{name}`.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct SetSecretRequest {
+    value: String,
+}
+
+// The value is never logged: the span records the name only.
+#[instrument(skip(state, req))]
+async fn set_secret(
+    State(state): State<Arc<AppState>>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(req): ApiJson<SetSecretRequest>,
+) -> Result<Json<SecretInfo>, ApiError> {
+    if !secret_name_is_valid(&name) {
+        return Err(ApiError::SecretNameInvalid { name });
+    }
+    if !secret_value_is_valid(&req.value) {
+        return Err(ApiError::SecretValueInvalid);
+    }
+    let now = bosun_common::time::unix_secs(SystemTime::now());
+    state.store.set_secret(&name, &req.value, now).await?;
+    let secret = state
+        .store
+        .list_secrets()
+        .await?
+        .into_iter()
+        .find(|secret| secret.name == name)
+        .ok_or(ApiError::SecretNotFound { name })?;
+    Ok(Json(secret))
+}
+
+#[instrument(skip(state))]
+async fn remove_secret(
+    State(state): State<Arc<AppState>>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<StatusCode, ApiError> {
+    state.store.delete_secret(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn mcp_servers(State(state): State<Arc<AppState>>) -> Result<Json<Vec<McpServer>>, ApiError> {
     let listed = state.store.list_mcp_servers().await?;
     // A step-up URL lives in the manager, not the store. Asking for it can
@@ -2068,11 +2304,9 @@ async fn mcp_oauth_callback(
     // The tokens are stored, so the server connects now rather than at its
     // task's next backoff.
     state.mcp.connect(&name).await;
-    Ok((
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        "MCP server authorized — you may close this tab",
-    )
-        .into_response())
+    // The browser left Setup to sign in, so it goes back there. A failure
+    // above answers with the error instead, which the reader can read.
+    Ok(Redirect::to(crate::ui::setup_path()).into_response())
 }
 
 /// One stored MCP server row, or a 404 when the server is unknown. The row
@@ -2105,11 +2339,19 @@ fn validate_mcp_url(url: &str) -> Result<(), ApiError> {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct AddMessageRequest {
+    /// The message, or a text answer to the open question. Ignored when
+    /// `answers` is given.
+    #[serde(default)]
     content: String,
+    /// The reader's answer to each question of the open question, one per
+    /// question.
+    #[serde(default)]
+    answers: Option<Vec<ReaderAnswer>>,
     /// A new instruction rather than an answer: while a surfaced child ask
     /// is pending, an answer routes mechanically to the origin leaf, and a
     /// redirect wakes the root model to decide the pending ask's fate. With
-    /// no pending ask the flag changes nothing.
+    /// no pending ask the flag changes nothing. Ignored when `answers` is
+    /// given.
     #[serde(default)]
     redirect: bool,
 }
@@ -2127,12 +2369,28 @@ async fn add_message(
         return Err(ApiError::SessionNotFound { id });
     };
     ensure_root(&session)?;
+    // Answers to each question are checked against the open question, and
+    // the session whose question it is receives them as one text.
+    let (content, answers) = match &req.answers {
+        Some(answers) => {
+            let Some(ask) = state.store.open_ask(&id).await? else {
+                return Err(ApiError::NoQuestionOnScreen { id });
+            };
+            let answers = answer_texts(&ask.questions, answers)?;
+            (delivered_text(&ask.questions, &answers), answers)
+        }
+        None if req.content.trim().is_empty() => return Err(ApiError::MessageEmpty),
+        None => (req.content, Vec::new()),
+    };
+    // A passed-up question whose leaf is gone keeps no answer: the root's
+    // model reads the answer once, as its next message.
+    let mut record_answers = !answers.is_empty();
     // An answer to a surfaced child ask is routed by the control plane, not
     // by the root model: the text goes verbatim to the origin leaf and that
     // leaf's loop is woken, exactly like a `message_child` message, while the
     // root is left out of the turn entirely.
-    if !req.redirect {
-        match state.store.route_answer(&id, &req.content).await? {
+    if !req.redirect || req.answers.is_some() {
+        match state.store.route_answer(&id, &content, &answers).await? {
             RouteAnswer::Routed { leaf_id } => {
                 state.loops.send(&leaf_id, LoopEvent::ParentMessage);
                 info!(
@@ -2148,18 +2406,19 @@ async fn add_message(
                     leaf_id = %leaf_id,
                     "the pending ask's origin leaf is gone; treating the answer as a root message"
                 );
+                record_answers = false;
             }
             // A message with no pending ask is an ordinary root message.
             RouteAnswer::NoBinding => {}
         }
     }
-    state
-        .store
-        .append_message(&id, Role::User, &Block::Text { text: req.content })
-        .await?;
-    // A user message resumes an interrupted owner: it is the user acting, so
-    // the wake must reach the loop even while the owner's own interrupt holds.
-    state.loops.send(&id, LoopEvent::UserMessage);
+    if !record_answers {
+        message_root(&state, &id, content).await?;
+    } else if state.store.answer_open_ask(&id, &content, &answers).await? {
+        state.loops.send(&id, LoopEvent::UserMessage);
+    } else {
+        return Err(ApiError::NoQuestionOnScreen { id });
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2715,10 +2974,9 @@ pub(crate) mod tests {
     use bosun_agent::provider::ProviderError;
     use bosun_agent::provider::StopReason;
     use bosun_agent::provider::StreamEvent;
+    use bosun_common::ask::Ask;
+    use bosun_common::ask::Question;
     use bosun_common::config::ModelConfig;
-    use bosun_common::project::DirtyFile;
-    use bosun_common::project::FileOp;
-    use bosun_common::project::GitState;
     use bosun_common::session::Event;
     use bosun_common::tool::ToolMsg;
     use bosun_common::tool::ToolOp;
@@ -2831,13 +3089,14 @@ pub(crate) mod tests {
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: redirect_uri.map(str::to_string),
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: Arc::new(McpManager::new(
                 store.clone(),
                 oauth.clone(),
                 reqwest::Client::new(),
             )),
             mcp_oauth: oauth,
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         })
     }
 
@@ -3041,9 +3300,10 @@ pub(crate) mod tests {
                 .collect(),
             default_persona: default_persona.map(ToString::to_string),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store, None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         })
     }
 
@@ -3094,9 +3354,10 @@ pub(crate) mod tests {
             personas,
             default_persona: default_persona.map(ToString::to_string),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store, None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         })
     }
 
@@ -3289,7 +3550,7 @@ pub(crate) mod tests {
 
         // interrupt, permission, and persona are user actions, and a child
         // is watch-only: every one is refused. Stop is not in the set: S8's
-        // cascade lets `bosun stop` remove a child's subtree.
+        // cascade lets a stop remove a child's subtree.
         let refused: Vec<(&str, reqwest::Response)> = vec![
             ("interrupt", {
                 client
@@ -3494,136 +3755,202 @@ pub(crate) mod tests {
         }
     }
 
+    const LISTED_ORIGIN: &str = "http://localhost:1420";
+
+    async fn serve_with_cors_origins(dir: &tempfile::TempDir, origins: &[&str]) -> SocketAddr {
+        let mut state = Arc::into_inner(test_state(dir)).unwrap();
+        state.cors_origins = origins.iter().map(|origin| origin.to_string()).collect();
+        serve(Arc::new(state)).await
+    }
+
+    /// A browser's preflight for a cross-origin POST with a JSON body.
+    async fn preflight(addr: SocketAddr, path: &str, origin: &str) -> reqwest::Response {
+        reqwest::Client::new()
+            .request(Method::OPTIONS, format!("http://{addr}{path}"))
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .send()
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn pane_is_served_at_the_root() {
+    async fn a_preflight_from_a_listed_origin_is_allowed_on_the_client_api() {
+        let dir = tempdir().unwrap();
+        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
+        let response = preflight(addr, "/api/v1/sessions", LISTED_ORIGIN).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], LISTED_ORIGIN);
+        let methods = headers[header::ACCESS_CONTROL_ALLOW_METHODS]
+            .to_str()
+            .unwrap();
+        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+            assert!(methods.contains(method), "{methods}");
+        }
+        let allowed = headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("content-type"), "{allowed}");
+
+        // The streams are plain GETs, so an EventSource from the listed
+        // origin needs the allow header on the answer itself.
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/trees"))
+            .header(header::ORIGIN, LISTED_ORIGIN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            LISTED_ORIGIN
+        );
+    }
+
+    #[tokio::test]
+    async fn the_client_api_errors_answer_a_listed_origin() {
+        let dir = tempdir().unwrap();
+        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
+        let client = reqwest::Client::new();
+        for (path, code) in [
+            ("/api/v1/nope", "not_found"),
+            ("/api/v1/", "not_found"),
+            ("/api/v1", "not_found"),
+            ("/api/v1/sessions/ghost", "session_not_found"),
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .header(header::ORIGIN, LISTED_ORIGIN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                Some(&HeaderValue::from_static(LISTED_ORIGIN)),
+                "{path}"
+            );
+            assert_eq!(error_code(response).await, code, "{path}");
+        }
+        let response = preflight(addr, "/api/v1/nope", LISTED_ORIGIN).await;
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            LISTED_ORIGIN
+        );
+    }
+
+    #[tokio::test]
+    async fn an_event_stream_may_resend_its_last_event_id() {
+        let dir = tempdir().unwrap();
+        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
+        let response = reqwest::Client::new()
+            .request(Method::OPTIONS, format!("http://{addr}/api/v1/trees"))
+            .header(header::ORIGIN, LISTED_ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "last-event-id")
+            .send()
+            .await
+            .unwrap();
+        let allowed = response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("last-event-id"), "{allowed}");
+    }
+
+    #[tokio::test]
+    async fn a_preflight_from_an_unlisted_origin_gets_no_allow_headers() {
+        let dir = tempdir().unwrap();
+        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
+        let response = preflight(addr, "/api/v1/sessions", "http://evil.example").await;
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_node_routes_never_carry_cors_headers() {
+        let dir = tempdir().unwrap();
+        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
+        let response = preflight(addr, "/node/v1/poll", LISTED_ORIGIN).await;
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn no_cors_origins_means_no_cors_headers() {
+        let dir = tempdir().unwrap();
+        let addr = serve(test_state(&dir)).await;
+        let response = preflight(addr, "/api/v1/sessions", LISTED_ORIGIN).await;
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_front_end_serves_outside_the_api_and_the_client_api_still_answers() {
         let dir = tempdir().unwrap();
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
-
-        for path in ["/", "/ui"] {
+        for path in ["/", "/work", "/work/s/abc", "/ui/main.js"] {
             let response = client
                 .get(format!("http://{addr}{path}"))
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{path} serves the pane");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
             assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8",
+                "{path}"
+            );
+            assert!(
                 response
                     .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-                Some("text/html; charset=utf-8"),
-                "{path} is text/html"
+                    .contains_key(bosun_common::types::X_BOSUN_VERSION),
+                "{path}"
             );
-            let body = response.text().await.unwrap();
-            assert!(body.contains("Bosun"), "{path} contains the pane title");
+            let page = response.text().await.unwrap();
+            assert!(page.contains(r#"name="bosun-version""#), "{path}");
         }
-    }
-
-    #[tokio::test]
-    async fn the_mermaid_bundle_is_served_for_the_pane() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let response = reqwest::Client::new()
-            .get(format!("http://{addr}/ui/mermaid.min.js"))
+        let response = client
+            .post(format!("http://{addr}/api/v1/viewport-report"))
+            .json(&json!({}))
             .send()
             .await
             .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/javascript"),
-            "the bundle is served as JavaScript"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("public, max-age=86400"),
-            "a phone must not download 5.5 MB on every reload"
-        );
-        let body = response.text().await.unwrap();
-        // The pane renders through the global the bundle's last line sets.
-        assert!(
-            body.contains("globalThis[\"mermaid\"]"),
-            "the body is the mermaid bundle"
-        );
-    }
-
-    #[tokio::test]
-    async fn the_panes_stylesheet_and_modules_are_served_uncached() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
-        for (name, _, body) in crate::ui::ASSETS {
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(error_code(response).await, "not_found");
+        for path in [
+            "/api/v1/sessions",
+            "/api/v1/trees",
+            "/api/v1/nodes",
+            "/api/v1/push/key",
+            "/api/v1/schema.json",
+        ] {
             let response = client
-                .get(format!("http://{addr}/ui/{name}"))
+                .get(format!("http://{addr}{path}"))
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{name} is served");
-            let expected = if name.ends_with(".css") {
-                "text/css; charset=utf-8"
-            } else {
-                "text/javascript; charset=utf-8"
-            };
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-                Some(expected),
-                "{name} has its content type, or the browser refuses to run a module"
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
-                Some("no-store"),
-                "{name} is never stored, so a browser cannot mix modules from two builds"
-            );
-            assert_eq!(response.text().await.unwrap(), *body);
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_path_outside_the_panes_assets_is_not_served_below_ui() {
-        use tokio::io::AsyncReadExt as _;
-        use tokio::io::AsyncWriteExt as _;
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        // Written to the socket as they are: an HTTP client would resolve the
-        // dot segments before it sent them.
-        for path in [
-            "/ui/../Cargo.toml",
-            "/ui/..%2FCargo.toml",
-            "/ui/%2E%2E/Cargo.toml",
-            "/ui/index.html",
-            "/ui/ui.rs",
-            "/ui/missing.js",
-        ] {
-            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            stream
-                .write_all(
-                    format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
-                        .as_bytes(),
-                )
-                .await
-                .unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await.unwrap();
-            assert!(
-                response.starts_with("HTTP/1.1 404"),
-                "{path} must not be served, got {}",
-                response.lines().next().unwrap_or_default()
-            );
-        }
+        let schema: Value = client
+            .get(format!("http://{addr}/api/v1/schema.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(schema["$defs"]["ViewportReport"].is_null());
     }
 
     #[tokio::test]
@@ -3657,6 +3984,8 @@ pub(crate) mod tests {
             .find(|p| p["name"] == "coder")
             .expect("the coder persona is listed");
         assert_eq!(coder["default"], true, "the default persona is marked");
+        assert_eq!(coder["model"], "alpha");
+        assert_eq!(coder["permission"], "read_write");
         let reviewer = personas
             .iter()
             .find(|p| p["name"] == "reviewer")
@@ -3724,6 +4053,35 @@ pub(crate) mod tests {
         );
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["version"], bosun_common::version::VERSION);
+    }
+
+    #[tokio::test]
+    async fn each_node_counts_its_sessions_that_have_not_stopped() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        for node in ["n1", "n2"] {
+            state
+                .registry
+                .upsert(node, "0.5.5", UpdateStatus::default(), SystemTime::now());
+        }
+        let mut stopped = session("s3");
+        stopped.state = SessionState::Stopped;
+        let mut elsewhere = session("s4");
+        elsewhere.node = "gone".into();
+        for each in [session("s1"), child_session("s2", "s1"), stopped, elsewhere] {
+            state.store.create_session(&each).await.unwrap();
+        }
+        let addr = serve(state).await;
+
+        let nodes: Value = reqwest::get(format!("http://{addr}/api/v1/nodes"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nodes[0]["name"], "n1");
+        assert_eq!(nodes[0]["sessions"], 2);
+        assert_eq!(nodes[1]["sessions"], 0);
     }
 
     #[tokio::test]
@@ -4208,9 +4566,10 @@ pub(crate) mod tests {
             )]),
             default_persona: Some("test".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
@@ -4390,9 +4749,10 @@ pub(crate) mod tests {
             )]),
             default_persona: Some("reviewer".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
 
         // No persona named: the default persona resolves, and the request's
@@ -4518,9 +4878,10 @@ pub(crate) mod tests {
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
@@ -4814,9 +5175,10 @@ pub(crate) mod tests {
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
@@ -4997,9 +5359,10 @@ pub(crate) mod tests {
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
@@ -5168,9 +5531,10 @@ pub(crate) mod tests {
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
@@ -5390,9 +5754,10 @@ pub(crate) mod tests {
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         (state, store, root.id, child.id)
     }
@@ -5476,8 +5841,7 @@ pub(crate) mod tests {
         // The watch-only guards gate on parent_id, so they hold at any depth:
         // messages, interrupts, permission and persona changes all refuse a
         // grandchild session exactly as they refuse a child. Stop is not in
-        // the set: S8's cascade lets `bosun stop` remove a grandchild's
-        // subtree.
+        // the set: S8's cascade lets a stop remove a grandchild's subtree.
         let dir = tempdir().unwrap();
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         store.create_session(&session("root-watch")).await.unwrap();
@@ -5680,11 +6044,11 @@ pub(crate) mod tests {
         let asked = root_messages
             .iter()
             .find_map(|(_, message)| match &message.block {
-                Block::Ask {
+                Block::Ask(Ask {
                     child_id: Some(child_id),
                     answer,
                     ..
-                } if child_id == "child-s6" => Some(answer),
+                }) if child_id == "child-s6" => Some(answer),
                 _ => None,
             })
             .expect("the surfaced ask block exists");
@@ -5824,6 +6188,208 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
+    fn two_questions() -> Vec<Question> {
+        vec![
+            Question::plain("Which database?", vec!["Postgres".into(), "SQLite".into()]),
+            Question::plain("Ship today?", vec!["Yes".into(), "No".into()]),
+        ]
+    }
+
+    const TWO_ANSWERS: &str =
+        "1. Which database?\nAnswer: SQLite\n\n2. Ship today?\nAnswer: next week";
+
+    async fn post_answers(addr: SocketAddr, root_id: &str, answers: Value) -> reqwest::Response {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .json(&json!({ "answers": answers }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_reader_answers_each_question_of_the_roots_own_ask() {
+        let dir = tempdir().unwrap();
+        let (state, store, root_id, _child_id) = state_with_child_tree(
+            &dir,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .await;
+        let addr = serve(state).await;
+        let answers = json!([
+            {"question": 0, "option": 1},
+            {"question": 1, "text": "next week"},
+        ]);
+        let response = post_answers(addr, &root_id, answers.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(response).await, "no_question_on_screen");
+
+        store
+            .append_message(
+                &root_id,
+                Role::Assistant,
+                &Block::Ask(Ask::new(two_questions())),
+            )
+            .await
+            .unwrap();
+        let response = post_answers(addr, &root_id, json!([{"question": 0, "option": 1}])).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "answers_incomplete");
+        let response = post_answers(
+            addr,
+            &root_id,
+            json!([{"question": 0, "option": 5}, {"question": 1, "option": 0}]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "answers_invalid");
+        assert!(
+            store.open_ask(&root_id).await.unwrap().is_some(),
+            "a refused answer leaves the question open"
+        );
+
+        let response = post_answers(addr, &root_id, answers).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let messages = store.messages(&root_id, false).await.unwrap();
+        let ask = messages
+            .iter()
+            .find_map(|(_, message)| match &message.block {
+                Block::Ask(ask) => Some(ask),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(ask.answers, ["SQLite", "next week"]);
+        assert!(
+            messages
+                .iter()
+                .any(|(_, message)| message.role == Role::User
+                    && matches!(&message.block, Block::Text { text } if text == TWO_ANSWERS)),
+            "the root's model receives every question with its answer: {messages:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_message_is_refused_and_appends_nothing() {
+        let dir = tempdir().unwrap();
+        let (state, store, root_id, _child_id) = state_with_child_tree(
+            &dir,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .await;
+        let addr = serve(state).await;
+        for body in [json!({}), json!({ "content": "  \n" })] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(error_code(response).await, "message_empty");
+        }
+        assert!(store.messages(&root_id, false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn answers_to_a_question_whose_leaf_is_gone_reach_the_root_once() {
+        let dir = tempdir().unwrap();
+        let (state, store, root_id, child_id) = state_with_child_tree(
+            &dir,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .await;
+        let ask_id = store
+            .append_message(
+                &root_id,
+                Role::Assistant,
+                &Block::Ask(Ask {
+                    child_id: Some(child_id.clone()),
+                    origin: Some("gone-leaf".into()),
+                    ..Ask::new(two_questions())
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .set_pending_ask(&root_id, &child_id, "gone-leaf", "Which database?", ask_id)
+            .await
+            .unwrap();
+        let addr = serve(state).await;
+
+        let response = post_answers(
+            addr,
+            &root_id,
+            json!([{"question": 1, "text": "next week"}, {"question": 0, "option": 1}]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let messages = store.messages(&root_id, false).await.unwrap();
+        assert!(
+            matches!(&messages[0].1.block, Block::Ask(ask) if ask.answer.is_none()),
+            "{messages:#?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|(_, message)| message.role == Role::User
+                    && matches!(&message.block, Block::Text { text } if text == TWO_ANSWERS)),
+            "{messages:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_readers_answers_to_a_passed_question_reach_the_child_that_asked() {
+        let dir = tempdir().unwrap();
+        let (state, store, root_id, child_id) = state_with_child_tree(
+            &dir,
+            Arc::new(Mutex::new(VecDeque::new())),
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .await;
+        let ask_id = store
+            .append_message(
+                &root_id,
+                Role::Assistant,
+                &Block::Ask(Ask {
+                    child_id: Some(child_id.clone()),
+                    origin: Some(child_id.clone()),
+                    ..Ask::new(two_questions())
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .set_pending_ask(&root_id, &child_id, &child_id, "Which database?", ask_id)
+            .await
+            .unwrap();
+        let addr = serve(state).await;
+
+        let response = post_answers(
+            addr,
+            &root_id,
+            json!([{"question": 1, "text": "next week"}, {"question": 0, "option": 1}]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let child_messages = store.messages(&child_id, false).await.unwrap();
+        assert!(
+            child_messages.iter().any(
+                |(_, message)| matches!(&message.block, Block::Text { text } if text == TWO_ANSWERS)
+            ),
+            "{child_messages:#?}"
+        );
+        let root_messages = store.messages(&root_id, false).await.unwrap();
+        assert!(
+            matches!(&root_messages[0].1.block, Block::Ask(ask) if ask.answers == ["SQLite", "next week"]),
+            "{root_messages:#?}"
+        );
+    }
+
     /// Builds a control-plane state whose root, its child, and that child's
     /// own child each run a loop against their own scripted provider: three
     /// sessions, three models, three fake providers. The leaf's thread starts
@@ -5906,9 +6472,10 @@ pub(crate) mod tests {
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         (state, store, root.id, mid.id, leaf.id)
     }
@@ -6166,11 +6733,11 @@ pub(crate) mod tests {
         let surfaced = root_messages
             .iter()
             .find_map(|(_, message)| match &message.block {
-                Block::Ask {
+                Block::Ask(Ask {
                     child_id: Some(child_id),
                     answer,
                     ..
-                } if child_id == "child-s6" => Some(answer),
+                }) if child_id == "child-s6" => Some(answer),
                 _ => None,
             })
             .expect("the surfaced ask block exists");
@@ -6208,9 +6775,10 @@ pub(crate) mod tests {
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
 
         let session = record_session(
@@ -6420,7 +6988,6 @@ pub(crate) mod tests {
             (post.clone(), "/mcp/servers/srv/enabled"),
             (post.clone(), "/api/v1/mcp/servers/srv/enabled"),
             (get.clone(), "/push/key"),
-            (post.clone(), "/viewport-report"),
             (post.clone(), "/poll"),
             (get.clone(), "/tunnel/node/n1"),
         ] {
@@ -6430,7 +6997,23 @@ pub(crate) mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            // Outside `/api/` a GET loads the front end's page, and the front
+            // end takes no other method.
+            let expected = if path.starts_with("/api/") {
+                StatusCode::NOT_FOUND
+            } else if method == get {
+                StatusCode::OK
+            } else {
+                StatusCode::METHOD_NOT_ALLOWED
+            };
+            assert_eq!(response.status(), expected, "{method} {path}");
+            if expected == StatusCode::OK {
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    "text/html; charset=utf-8",
+                    "{method} {path}"
+                );
+            }
         }
     }
 
@@ -6775,9 +7358,10 @@ pub(crate) mod tests {
             ]),
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         let store = state.store.clone();
         state.store.create_session(&session("s1")).await.unwrap();
@@ -6924,95 +7508,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_persona_avatar_is_shuffled_uploaded_served_and_removed() {
+    async fn the_persona_avatar_routes_are_gone() {
         let dir = tempdir().unwrap();
         let state = state_with_personas(&dir, &["m"], &[("builder", "m")], None);
         let addr = serve(state).await;
         let client = reqwest::Client::new();
-        let personas = |addr| async move {
-            reqwest::get(format!("http://{addr}/api/v1/personas"))
+        for (method, path) in [
+            (reqwest::Method::GET, "/api/v1/personas/builder/avatar"),
+            (reqwest::Method::PUT, "/api/v1/personas/builder/avatar"),
+            (reqwest::Method::DELETE, "/api/v1/personas/builder/avatar"),
+            (
+                reqwest::Method::POST,
+                "/api/v1/personas/builder/avatar/shuffle",
+            ),
+        ] {
+            let response = client
+                .request(method.clone(), format!("http://{addr}{path}"))
+                .send()
                 .await
-                .unwrap()
-                .json::<serde_json::Value>()
-                .await
-                .unwrap()
-        };
-
-        let listed = personas(addr).await;
-        assert_eq!(
-            listed[0]["avatar_seed"], "builder",
-            "the robot starts from the name"
-        );
-        assert_eq!(listed[0]["picture_at_secs"], serde_json::Value::Null);
-
-        let shuffled: serde_json::Value = client
-            .post(format!(
-                "http://{addr}/api/v1/personas/builder/avatar/shuffle"
-            ))
-            .send()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(error_code(response).await, "not_found", "{method} {path}");
+        }
+        let listed: Value = reqwest::get(format!("http://{addr}/api/v1/personas"))
             .await
             .unwrap()
             .json()
             .await
             .unwrap();
         assert_eq!(
-            personas(addr).await[0]["avatar_seed"],
-            shuffled["avatar_seed"]
+            listed,
+            serde_json::json!([{
+                "name": "builder",
+                "description": "",
+                "model": "m",
+                "permission": "read_write",
+                "default": false
+            }])
         );
-
-        let mut jpeg = Vec::new();
-        image::DynamicImage::new_rgb8(300, 200)
-            .write_to(
-                &mut std::io::Cursor::new(&mut jpeg),
-                image::ImageFormat::Jpeg,
-            )
-            .unwrap();
-        let response = client
-            .put(format!("http://{addr}/api/v1/personas/builder/avatar"))
-            .body(jpeg)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
-        assert!(personas(addr).await[0]["picture_at_secs"].is_i64());
-        let served = reqwest::get(format!("http://{addr}/api/v1/personas/builder/avatar"))
-            .await
-            .unwrap();
-        assert_eq!(served.headers()["content-type"], "image/png");
-        let picture = image::load_from_memory(&served.bytes().await.unwrap()).unwrap();
-        assert_eq!((picture.width(), picture.height()), (256, 256));
-
-        let svg = client
-            .put(format!("http://{addr}/api/v1/personas/builder/avatar"))
-            .body(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(svg.status(), reqwest::StatusCode::BAD_REQUEST);
-
-        client
-            .delete(format!("http://{addr}/api/v1/personas/builder/avatar"))
-            .send()
-            .await
-            .unwrap();
-        let gone = reqwest::get(format!("http://{addr}/api/v1/personas/builder/avatar"))
-            .await
-            .unwrap();
-        assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND);
-        assert_eq!(
-            personas(addr).await[0]["avatar_seed"],
-            shuffled["avatar_seed"],
-            "removing the picture keeps the robot's seed"
-        );
-
-        let unknown = client
-            .post(format!(
-                "http://{addr}/api/v1/personas/nobody/avatar/shuffle"
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -7096,13 +7629,12 @@ pub(crate) mod tests {
             .append_message(
                 "root",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "Which one?".into(),
-                    options: vec![],
+                &Block::Ask(Ask {
                     child_id: Some("kid".into()),
                     answer: None,
                     origin: Some("leaf".into()),
-                },
+                    ..Ask::new(vec![Question::plain("Which one?", vec![])])
+                }),
             )
             .await
             .unwrap();
@@ -7153,13 +7685,15 @@ pub(crate) mod tests {
             .append_message(
                 "root",
                 Role::Assistant,
-                &Block::Ask {
-                    message: "Which one?\nThe first or the second.".into(),
-                    options: vec![],
+                &Block::Ask(Ask {
                     child_id: Some("kid".into()),
                     answer: None,
                     origin: Some("kid".into()),
-                },
+                    ..Ask::new(vec![Question::plain(
+                        "Which one?\nThe first or the second.",
+                        vec![],
+                    )])
+                }),
             )
             .await
             .unwrap();
@@ -7186,6 +7720,468 @@ pub(crate) mod tests {
         );
         assert_eq!(cards[1]["members"][1]["status"]["word"], "asks you");
         assert_eq!(cards[0]["question"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn the_trees_query_finds_a_tree_by_any_sessions_summary_brief_or_prompt() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let mut by_summary = session("by-summary");
+        by_summary.prompt = Some("Do the thing".into());
+        store.create_session(&by_summary).await.unwrap();
+        store
+            .set_summary("by-summary", "Fix the Heartbeat retry")
+            .await
+            .unwrap();
+        let mut by_brief = session("by-brief");
+        by_brief.prompt = Some("Port the HEARTBEAT map\nwith care".into());
+        by_brief.created_at_secs += 1;
+        store.create_session(&by_brief).await.unwrap();
+        let mut by_prompt = session("by-prompt");
+        by_prompt.prompt = Some("Tidy the docs\nand the heartbeat notes".into());
+        by_prompt.created_at_secs += 2;
+        store.create_session(&by_prompt).await.unwrap();
+        let mut other = session("other");
+        other.prompt = Some("Write the vault broker".into());
+        other.created_at_secs += 3;
+        store.create_session(&other).await.unwrap();
+        let mut by_child = session("by-child");
+        by_child.created_at_secs += 4;
+        store.create_session(&by_child).await.unwrap();
+        let mut child = child_session("child", "by-child");
+        child.prompt = Some("Check the heartbeat logs".into());
+        store.create_session(&child).await.unwrap();
+
+        let ids = |query: &'static str| async move {
+            let cards: Vec<Value> = reqwest::get(format!("http://{addr}/api/v1/trees{query}"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            cards
+                .iter()
+                .map(|card| card["root"]["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids("?q=heartbeat").await,
+            ["by-child", "by-prompt", "by-brief", "by-summary"]
+        );
+        assert_eq!(ids("?q=VAULT%20broker").await, ["other"]);
+        assert_eq!(ids("?q=").await.len(), 5);
+        assert_eq!(ids("").await.len(), 5);
+    }
+
+    fn decided(title: &str) -> bosun_common::decision::NewDecision {
+        bosun_common::decision::NewDecision {
+            title: title.into(),
+            why: "because".into(),
+            options_considered: Vec::new(),
+            files: Vec::new(),
+            made: bosun_common::decision::DecisionMade::Alone,
+        }
+    }
+
+    /// The text of root `id`'s newest message.
+    pub(crate) async fn newest_text(store: &Store, id: &str) -> String {
+        let messages = store.messages(id, true).await.unwrap();
+        match &messages.last().unwrap().1.block {
+            Block::Text { text } => text.clone(),
+            block => panic!("the newest message is not a text: {block:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trees_decisions_are_listed_newest_first_from_any_member() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .create_session(&child_session("kid", "root"))
+            .await
+            .unwrap();
+        store
+            .record_decision("kid", &decided("first"))
+            .await
+            .unwrap();
+        store
+            .record_decision("root", &decided("second"))
+            .await
+            .unwrap();
+
+        let body: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/kid/decisions"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            (&body["need_you"], &body["made_alone"]),
+            (&json!(2), &json!(2))
+        );
+        let listed = body["decisions"].as_array().unwrap();
+        let titles: Vec<&str> = listed
+            .iter()
+            .map(|d| d["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["second", "first"]);
+        assert_eq!(listed[1]["session_id"], "kid");
+        assert_eq!(listed[1]["made"], "alone");
+        assert_eq!(listed[1]["state"], "open");
+        assert_eq!(
+            (
+                &listed[1]["needs_reader"],
+                &listed[1]["can_keep"],
+                &listed[1]["can_change"]
+            ),
+            (&json!(true), &json!(true), &json!(true)),
+            "the moves the decision allows come with it"
+        );
+
+        let missing = reqwest::get(format!("http://{addr}/api/v1/sessions/gone/decisions"))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(error_code(missing).await, "session_not_found");
+    }
+
+    #[tokio::test]
+    async fn keep_sets_a_decision_kept_once_and_refuses_what_its_state_forbids() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let client = reqwest::Client::new();
+        store.create_session(&session("root")).await.unwrap();
+        let decision = store
+            .record_decision("root", &decided("first"))
+            .await
+            .unwrap();
+        let patch = |id: i64, state: &'static str| {
+            client
+                .patch(format!("http://{addr}/api/v1/decisions/{id}"))
+                .json(&json!({ "state": state }))
+                .send()
+        };
+
+        let kept = patch(decision.id, "kept").await.unwrap();
+        assert_eq!(kept.status(), StatusCode::OK);
+        assert_eq!(kept.json::<Value>().await.unwrap()["state"], "kept");
+        assert_eq!(
+            store
+                .get_decision(decision.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            DecisionState::Kept
+        );
+
+        let again = patch(decision.id, "kept").await.unwrap();
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(again).await, "decision_state_invalid");
+        let other = patch(decision.id, "changed").await.unwrap();
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(other).await, "decision_state_invalid");
+        let missing = patch(9_999, "kept").await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(error_code(missing).await, "decision_not_found");
+    }
+
+    #[tokio::test]
+    async fn change_sets_a_decision_changed_and_sends_the_root_the_instruction() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let client = reqwest::Client::new();
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .create_session(&child_session("kid", "root"))
+            .await
+            .unwrap();
+        let decision = store
+            .record_decision("kid", &decided("Retry in the sender"))
+            .await
+            .unwrap();
+        let change = |id: i64, instruction: &'static str| {
+            client
+                .post(format!("http://{addr}/api/v1/decisions/{id}/change"))
+                .json(&json!({ "instruction": instruction }))
+                .send()
+        };
+
+        let empty = change(decision.id, "  ").await.unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(empty).await, "message_empty");
+
+        let changed = change(decision.id, "retry in the receiver").await.unwrap();
+        assert_eq!(changed.status(), StatusCode::OK);
+        assert_eq!(changed.json::<Value>().await.unwrap()["state"], "changed");
+        assert_eq!(
+            newest_text(&store, "root").await,
+            bosun_common::decision::change_message(
+                &decision.clone().in_state(DecisionState::Changed),
+                "retry in the receiver"
+            ),
+            "the tree's root receives the instruction with the decision named"
+        );
+
+        let twice = change(decision.id, "again").await.unwrap();
+        assert_eq!(twice.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(twice).await, "decision_state_invalid");
+        let missing = change(9_999, "x").await.unwrap();
+        assert_eq!(error_code(missing).await, "decision_not_found");
+    }
+
+    #[tokio::test]
+    async fn a_message_about_a_decision_reaches_the_root_and_leaves_its_state() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let client = reqwest::Client::new();
+        store.create_session(&session("root")).await.unwrap();
+        let decision = store
+            .record_decision("root", &decided("first"))
+            .await
+            .unwrap();
+        let send = |id: i64, content: &'static str| {
+            client
+                .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
+                .json(&json!({ "content": content }))
+                .send()
+        };
+
+        let sent = send(decision.id, "why not cap it at 10 s?").await.unwrap();
+        assert_eq!(sent.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            newest_text(&store, "root").await,
+            bosun_common::decision::about_message(&decision, "why not cap it at 10 s?")
+        );
+        assert_eq!(
+            store
+                .get_decision(decision.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            DecisionState::Open
+        );
+        assert_eq!(
+            error_code(send(decision.id, "").await.unwrap()).await,
+            "message_empty"
+        );
+        assert_eq!(
+            error_code(send(9_999, "hi").await.unwrap()).await,
+            "decision_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tree_card_counts_its_open_decisions_made_alone() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .create_session(&child_session("kid", "root"))
+            .await
+            .unwrap();
+        store.record_decision("kid", &decided("a")).await.unwrap();
+        let kept = store.record_decision("root", &decided("b")).await.unwrap();
+        store.record_decision("root", &decided("c")).await.unwrap();
+        store
+            .set_decision_state(kept.id, DecisionState::Kept)
+            .await
+            .unwrap();
+        let cards: Vec<Value> = reqwest::get(format!("http://{addr}/api/v1/trees"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cards[0]["open_decisions"], 2);
+    }
+
+    #[tokio::test]
+    async fn since_you_left_counts_the_decisions_made_alone_after_the_seen_time() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let client = reqwest::Client::new();
+        store.create_session(&session("root")).await.unwrap();
+        store
+            .record_decision("root", &decided("before"))
+            .await
+            .unwrap();
+        let since = || async {
+            client
+                .get(format!("http://{addr}/api/v1/reader/since"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()["decisions_alone"]
+                .clone()
+        };
+        assert_eq!(since().await, 1, "with no time seen every decision counts");
+
+        let seen = client
+            .put(format!("http://{addr}/api/v1/reader"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["seen_at_ms"]
+            .as_u64()
+            .unwrap();
+        // The decision's time is in milliseconds, so the next one must be
+        // recorded in a later millisecond than the seen time.
+        wait_for("the clock to pass the seen time", || async move {
+            bosun_common::time::unix_ms(SystemTime::now()) > seen
+        })
+        .await;
+        assert_eq!(since().await, 0);
+        store
+            .record_decision("root", &decided("after"))
+            .await
+            .unwrap();
+        store
+            .record_decision(
+                "root",
+                &bosun_common::decision::NewDecision {
+                    made: bosun_common::decision::DecisionMade::WithReader,
+                    ..decided("with the reader")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(since().await, 1);
+    }
+
+    #[tokio::test]
+    async fn since_you_left_counts_what_happened_after_the_readers_seen_time() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        let addr = serve(state).await;
+        let client = reqwest::Client::new();
+        let work = |at_ms: u64| Event::Activity {
+            at_ms,
+            phase: bosun_common::session::ActivityPhase::WakeStarted,
+        };
+        let mut done = session("done");
+        done.state = SessionState::WaitingForInput;
+        store.create_session(&done).await.unwrap();
+        store.append_event("done", &work(1_000)).await.unwrap();
+        store
+            .append_model_call("done", "m", "p", "completion", None, None, None, Some(0.25))
+            .await
+            .unwrap();
+        let mut asks = session("asks");
+        asks.state = SessionState::WaitingForInput;
+        store.create_session(&asks).await.unwrap();
+        store
+            .append_message(
+                "asks",
+                Role::Assistant,
+                &Block::Ask(Ask {
+                    child_id: None,
+                    answer: None,
+                    origin: None,
+                    ..Ask::new(vec![Question::plain("Which one?", vec![])])
+                }),
+            )
+            .await
+            .unwrap();
+        let since = || async {
+            client
+                .get(format!("http://{addr}/api/v1/reader/since"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+
+        let never = since().await;
+        assert_eq!(never["seen_at_ms"], Value::Null);
+        assert_eq!(
+            never["finished"], 1,
+            "with no time seen every quiet tree counts"
+        );
+        assert_eq!(never["cost"], 0.25);
+        assert_eq!(never["parked_after_days"], 3);
+
+        let before = bosun_common::time::unix_ms(SystemTime::now());
+        let answer = client
+            .put(format!("http://{addr}/api/v1/reader"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let seen = answer.json::<Value>().await.unwrap()["seen_at_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(seen >= before, "the control plane's clock sets the time");
+        assert_eq!(
+            since().await,
+            json!({
+                "seen_at_ms": seen,
+                "finished": 0,
+                "need_you": 1,
+                "decisions_alone": 0,
+                "cost": 0.0,
+                "parked_after_days": 3,
+            })
+        );
+
+        store.append_event("done", &work(seen + 1)).await.unwrap();
+        assert_eq!(since().await["finished"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_trees_route_says_whether_each_roots_node_is_up() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let store = state.store.clone();
+        state
+            .registry
+            .upsert("n1", "1.0.0", UpdateStatus::default(), SystemTime::now());
+        let addr = serve(state).await;
+        store.create_session(&session("on-n1")).await.unwrap();
+        let mut elsewhere = session("on-n2");
+        elsewhere.node = "n2".into();
+        elsewhere.created_at_secs += 1;
+        store.create_session(&elsewhere).await.unwrap();
+
+        let cards: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/api/v1/trees"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let up: Vec<(&str, bool)> = cards
+            .iter()
+            .map(|card| {
+                (
+                    card["root"]["id"].as_str().unwrap(),
+                    card["node_up"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(up, vec![("on-n2", false), ("on-n1", true)]);
     }
 
     #[tokio::test]
@@ -7302,9 +8298,10 @@ pub(crate) mod tests {
             )]),
             default_persona: Some("test".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         let addr = serve(state.clone()).await;
         let client = reqwest::Client::new();
@@ -8189,9 +9186,10 @@ pub(crate) mod tests {
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         (
             state,
@@ -8485,9 +9483,10 @@ pub(crate) mod tests {
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         });
         (state, requests, bodies)
     }
@@ -9843,7 +10842,10 @@ pub(crate) mod tests {
     }
 
     /// A control-plane state whose GitHub client points at a stub.
-    fn state_with_github(dir: &tempfile::TempDir, github: GitHubClient) -> Arc<AppState> {
+    pub(crate) fn state_with_github(
+        dir: &tempfile::TempDir,
+        github: GitHubClient,
+    ) -> Arc<AppState> {
         let store = Store::open(&dir.path().join("sessions.db")).unwrap();
         Arc::new(AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
@@ -9860,9 +10862,10 @@ pub(crate) mod tests {
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
             mcp: idle_mcp(&store),
             mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store, None),
-            projects: Arc::new(ProjectHub::new(Duration::from_secs(86_400), false)),
         })
     }
 
@@ -10518,6 +11521,86 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_secret_is_set_listed_without_its_value_replaced_and_deleted() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let addr = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/api/v1/secrets/GITHUB_TOKEN");
+
+        let set = client
+            .put(&url)
+            .json(&json!({ "value": "ghp_first_value" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set.status(), StatusCode::OK);
+        let set: Value = set.json().await.unwrap();
+        assert_eq!(set["name"], "GITHUB_TOKEN");
+        assert_eq!(set["uses"], 0);
+        assert!(set.get("value").is_none());
+
+        let replaced = client
+            .put(&url)
+            .json(&json!({ "value": "ghp_second_value" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::OK);
+
+        let listed = client
+            .get(format!("http://{addr}/api/v1/secrets"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let rows: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["name"], "GITHUB_TOKEN");
+        assert!(!listed.contains("ghp_"), "the list holds a value: {listed}");
+        let env = state
+            .store
+            .use_secrets(&["GITHUB_TOKEN".to_string()], 0)
+            .await
+            .unwrap();
+        assert_eq!(env.0["GITHUB_TOKEN"], "ghp_second_value");
+
+        let deleted = client.delete(&url).send().await.unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let deleted = client.delete(&url).send().await.unwrap();
+        assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
+        let body: Value = deleted.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "secret_not_found");
+    }
+
+    #[tokio::test]
+    async fn a_secret_with_an_invalid_name_or_value_is_refused_before_writing() {
+        let dir = tempdir().unwrap();
+        let state = test_state(&dir);
+        let addr = serve(state.clone()).await;
+        let client = reqwest::Client::new();
+
+        for (name, value, code) in [
+            ("github_token", "ghp_long_value", "secret_name_invalid"),
+            ("1TOKEN", "ghp_long_value", "secret_name_invalid"),
+            ("GITHUB_TOKEN", "short", "secret_value_invalid"),
+        ] {
+            let response = client
+                .put(format!("http://{addr}/api/v1/secrets/{name}"))
+                .json(&json!({ "value": value }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code, "{name}");
+        }
+        assert!(state.store.list_secrets().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -11509,7 +12592,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
-        // Nothing is served at the path the URI does not name.
+        // The path the URI does not name is the front end's.
         let elsewhere = client
             .get(format!(
                 "http://{addr}/mcp/oauth/callback?code=x&state=missing"
@@ -11517,13 +12600,62 @@ pub(crate) mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(elsewhere.status(), StatusCode::NOT_FOUND);
+        assert_eq!(elsewhere.status(), StatusCode::OK);
+        assert_eq!(
+            elsewhere.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "the front end's page"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_oauth_callback_sends_the_browser_to_setup() {
+        let (stub, issuer, ..) = crate::mcp_oauth::tests::oauth_stub().await;
+        let dir = tempdir().unwrap();
+        let state = test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090/hooks/oauth"));
+        state
+            .store
+            .insert_mcp_server(&crate::mcp_oauth::tests::test_server(&format!(
+                "http://{stub}/mcp"
+            )))
+            .await
+            .unwrap();
+        let addr = serve(state).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let authorization: Value = client
+            .post(format!("http://{addr}/api/v1/mcp/servers/srv/authorize"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let authorize_url =
+            reqwest::Url::parse(authorization["authorize_url"].as_str().unwrap()).unwrap();
+        let flow = authorize_url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.to_string())
+            .unwrap();
+        let callback = client
+            .get(format!("http://{addr}/hooks/oauth"))
+            .query(&[("code", "stub-code"), ("state", &flow), ("iss", &issuer)])
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(callback.status(), StatusCode::SEE_OTHER);
+        assert_eq!(callback.headers()[header::LOCATION], "/setup");
     }
 
     #[tokio::test]
     async fn a_colliding_oauth_redirect_uri_leaves_the_router_working() {
-        // A bare origin resolves to "/", which the router already serves, so
-        // the callback is not registered there and the router still builds.
+        // A bare origin resolves to "/", which is reserved, so the callback is
+        // not registered there and the router still builds.
         let dir = tempdir().unwrap();
         let state = test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090"));
         let addr = serve(state).await;
@@ -11531,6 +12663,13 @@ pub(crate) mod tests {
 
         let root = client.get(format!("http://{addr}/")).send().await.unwrap();
         assert_eq!(root.status(), StatusCode::OK);
+        assert_eq!(root.headers()[header::CACHE_CONTROL], "no-store");
+        let sessions = client
+            .get(format!("http://{addr}/api/v1/sessions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sessions.status(), StatusCode::OK);
         // The colliding callback was not registered.
         let callback = client
             .get(format!("http://{addr}/api/v1/mcp/oauth/callback"))
@@ -11540,137 +12679,25 @@ pub(crate) mod tests {
         assert_eq!(callback.status(), StatusCode::NOT_FOUND);
     }
 
-    /// One viewport sample as the pane takes it with the keyboard up.
-    fn viewport_sample() -> Value {
-        json!({
-            "at": 1234.5,
-            "event": "visual resize",
-            "inner_width": 390,
-            "inner_height": 844,
-            "visual": { "width": 390, "height": 500, "offset_top": 0, "page_top": 0, "scale": 1 },
-            "scroll_y": 0,
-            "scroll_height": 844,
-            "view": { "top": 0, "bottom": 500, "height": 500 },
-            "composer": { "top": 420, "bottom": 480, "height": 60 },
-            "focused": "textarea#input",
-        })
-    }
-
-    /// A batch of `samples` as the pane sends it.
-    fn viewport_report(samples: Vec<Value>) -> Value {
-        json!({ "page": "k3j9x2a1", "dropped": 0, "failed": 0, "samples": samples })
-    }
-
-    #[tokio::test]
-    async fn a_viewport_report_is_taken_with_no_content() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
-        let response = client
-            .post(format!("http://{addr}/api/v1/viewport-report"))
-            .json(&viewport_report(vec![viewport_sample()]))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-        // A browser with no visual viewport, and nothing shown or focused.
-        let mut bare = viewport_sample();
-        for field in ["visual", "view", "composer", "focused"] {
-            bare[field] = Value::Null;
-        }
-        let response = client
-            .post(format!("http://{addr}/api/v1/viewport-report"))
-            .json(&viewport_report(vec![bare]))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-        // A full batch, as the pane sends at most, fits the limit.
-        let response = client
-            .post(format!("http://{addr}/api/v1/viewport-report"))
-            .json(&viewport_report(vec![viewport_sample(); 16]))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    }
-
-    #[tokio::test]
-    async fn a_viewport_report_over_the_size_limit_is_refused() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let mut sample = viewport_sample();
-        sample["event"] = Value::String("x".repeat(crate::ui::VIEWPORT_REPORT_MAX_BYTES));
-        let report = viewport_report(vec![sample]);
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/viewport-report"))
-            .json(&report)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    #[tokio::test]
-    async fn a_viewport_report_that_is_not_one_is_refused() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/viewport-report"))
-            .json(&json!({ "page": "k3j9x2a1", "samples": [{ "event": "resize" }] }))
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_client_error(), "{}", response.status());
-    }
-
-    #[tokio::test]
-    async fn an_oauth_redirect_uri_on_the_viewport_report_is_not_registered() {
-        let dir = tempdir().unwrap();
-        let state = test_state_with_redirect_uri(
-            &dir,
-            Some("http://127.0.0.1:8090/api/v1/viewport-report"),
-        );
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        // The callback answers GET; the report route answers POST only.
-        let callback = client
-            .get(format!("http://{addr}/api/v1/viewport-report"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(callback.status(), StatusCode::METHOD_NOT_ALLOWED);
-        let report = client
-            .post(format!("http://{addr}/api/v1/viewport-report"))
-            .json(&viewport_report(vec![viewport_sample()]))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(report.status(), StatusCode::NO_CONTENT);
-    }
-
     #[test]
     fn oauth_callback_path_rejects_served_paths_and_accepts_a_free_one() {
         for redirect_uri in [
             "http://127.0.0.1:8090/",
             "http://127.0.0.1:8090",
-            "http://127.0.0.1:8090/ui",
-            "http://127.0.0.1:8090/ui/mermaid.min.js",
-            "http://127.0.0.1:8090/ui/main.js",
-            "http://127.0.0.1:8090/ui/fonts/geist.woff2",
-            "http://127.0.0.1:8090/ui/oauth/callback",
-            "http://127.0.0.1:8090/manifest.webmanifest",
-            "http://127.0.0.1:8090/sw.js",
             "http://127.0.0.1:8090/api/v1/sessions",
             "http://127.0.0.1:8090/api/v1/sessions/abc/crew",
             "http://127.0.0.1:8090/api/v1/mcp/servers",
-            "http://127.0.0.1:8090/api/v1/viewport-report",
             "http://127.0.0.1:8090/api/v1/push/subscriptions",
             "http://127.0.0.1:8090/api/v2/anything",
             "http://127.0.0.1:8090/node/v1/poll",
             "http://127.0.0.1:8090/node/v1/tunnel/n1",
+            "http://127.0.0.1:8090/api",
+            "http://127.0.0.1:8090/node",
+            // The front end's files and client-side routes.
+            "http://127.0.0.1:8090/assets/oauth/callback",
+            "http://127.0.0.1:8090/index.html",
+            "http://127.0.0.1:8090/work",
+            "http://127.0.0.1:8090/setup/oauth",
             // A path the router cannot register at all: a missing scheme
             // leaves a path with no leading slash.
             "localhost:8090/mcp/oauth/callback",
@@ -11872,6 +12899,78 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_without_a_node_runs_on_the_up_node_with_the_fewest_sessions() {
+        let dir = tempdir().unwrap();
+        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        for (id, node) in [("a-1", "node-a"), ("a-2", "node-a")] {
+            let mut busy = session(id);
+            busy.node = node.into();
+            state.store.create_session(&busy).await.unwrap();
+        }
+        let mut stopped = session("b-stopped");
+        stopped.node = "node-b".into();
+        stopped.state = SessionState::Stopped;
+        state.store.create_session(&stopped).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let seen_a = start_fake_node(&state, addr, "node-a").await;
+        let seen_b = start_fake_node(&state, addr, "node-b").await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .json(&json!({
+                "source": { "clone": { "repo_url": "https://example.com/repo" } },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Session = response.json().await.unwrap();
+        assert_eq!(session.node, "node-b");
+        assert!(seen_a.lock().unwrap().is_empty());
+        assert_eq!(seen_b.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_node_fails_when_no_node_is_up() {
+        let dir = tempdir().unwrap();
+        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let addr = serve(state.clone()).await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .json(&json!({
+                "source": { "clone": { "repo_url": "https://example.com/repo" } },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(error_code(response).await, "no_node_available");
+        assert!(state.store.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_folder_session_without_a_node_is_refused() {
+        let dir = tempdir().unwrap();
+        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let addr = serve(state.clone()).await;
+        let _seen = start_fake_node(&state, addr, "node-1").await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/sessions"))
+            .json(&json!({
+                "source": { "dir": { "path": "/work/repo" } },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "folder_needs_node");
+        assert!(!state.commands.pending("node-1"));
+        assert!(state.store.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn creating_a_session_with_an_enabled_mcp_server_stores_its_name() {
         let dir = tempdir().unwrap();
         let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
@@ -12052,26 +13151,6 @@ pub(crate) mod tests {
         assert_eq!(resolved, "srv-b,srv-a");
     }
 
-    /// A working copy's git state, on branch `feature` of this repository.
-    fn feature_copy(dirty: Vec<DirtyFile>) -> GitState {
-        GitState {
-            root: "/tmp/x".into(),
-            common_dir: "/tmp/x/.git".into(),
-            origin: Some("git@github.com:ragnarula/bosun.git".into()),
-            main_ref: Some("origin/main".into()),
-            main: Vec::new(),
-            branch: Some("feature".into()),
-            head: Some("h1".into()),
-            fork: None,
-            ahead: 1,
-            behind: 0,
-            commits: Vec::new(),
-            changed: Vec::new(),
-            dirty,
-            remote_branches: Vec::new(),
-        }
-    }
-
     #[tokio::test]
     async fn a_browser_subscribes_to_push_with_the_served_key_and_unsubscribes() {
         use base64::Engine as _;
@@ -12138,126 +13217,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_worker_and_the_manifest_are_served_at_the_root() {
+    async fn the_project_map_routes_are_gone() {
         let dir = tempdir().unwrap();
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
-        let worker = client
-            .get(format!("http://{addr}/sw.js"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(worker.status(), StatusCode::OK);
-        assert!(
-            worker.headers()[header::CONTENT_TYPE]
-                .to_str()
-                .unwrap()
-                .starts_with("text/javascript"),
-            "a browser registers a worker only from a JavaScript type"
-        );
-        let manifest = client
-            .get(format!("http://{addr}/manifest.webmanifest"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            manifest.headers()[header::CONTENT_TYPE],
-            "application/manifest+json"
-        );
-        let icon = client
-            .get(format!("http://{addr}/ui/icons/icon-512.png"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(icon.headers()[header::CONTENT_TYPE], "image/png");
-        assert!(
-            oauth_callback_path("https://cp.example/sw.js").is_err()
-                && oauth_callback_path("https://cp.example/ui/icons/x").is_err()
-                && oauth_callback_path("https://cp.example/api/v1/push/subscriptions").is_err(),
-            "the OAuth callback cannot take a path the pane is served at"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_project_is_listed_served_and_streamed_until_its_last_session_stops() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
-        let hub = state.projects.clone();
-        let running = Session {
-            state: SessionState::Running,
-            ..session("s1")
-        };
-        hub.sync_sessions(std::slice::from_ref(&running));
-        let (touched, _) = hub.apply_read("n1:/tmp/x", Some(feature_copy(Vec::new())), None, 10);
-        let id = touched.into_iter().next().unwrap();
-
-        let list: Value = client
-            .get(format!("http://{addr}/api/v1/projects"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(list[0]["id"], id.as_str());
-        assert_eq!(list[0]["name"], "bosun");
-        assert_eq!(list[0]["sessions"], json!(["s1"]));
-        let view: Value = client
-            .get(format!("http://{addr}/api/v1/projects/{id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(view["lanes"][0]["branch"], "feature");
-        let missing = client
-            .get(format!("http://{addr}/api/v1/projects/nope"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
-
-        let response = client
-            .get(format!("http://{addr}/api/v1/projects/{id}/events"))
-            .send()
-            .await
-            .unwrap();
-        let edited = feature_copy(vec![DirtyFile {
-            path: "a.rs".into(),
-            op: FileOp::Edited,
-            added: 2,
-            removed: 0,
-        }]);
-        let stream_hub = hub.clone();
-        let stream_id = id.clone();
-        tokio::spawn(async move {
-            // After the first frame, the copy changes, then its session stops.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            stream_hub.apply_read("n1:/tmp/x", Some(edited), None, 20);
-            stream_hub.publish(&stream_id);
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            stream_hub.sync_sessions(&[Session {
-                state: SessionState::Stopped,
-                ..running
-            }]);
-        });
-        let frames = read_sse_frames(response, |frames| frames.len() >= 3).await;
-        assert_eq!(frames[0].data["lanes"][0]["dirty"], json!([]));
-        assert_eq!(frames[1].data["lanes"][0]["dirty"][0]["path"], "a.rs");
-        assert_eq!(frames[1].data["feed"][0]["kind"], "edited");
-        assert_eq!(frames[2].data, json!({ "id": id }), "the gone frame");
-        let list: Value = client
-            .get(format!("http://{addr}/api/v1/projects"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(list, json!([]));
+        for path in [
+            "/api/v1/projects",
+            "/api/v1/projects/p1",
+            "/api/v1/projects/p1/events",
+        ] {
+            let response = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(error_code(response).await, "not_found", "{path}");
+        }
     }
 
     /// One of each `ApiError` variant.
@@ -12270,14 +13246,6 @@ pub(crate) mod tests {
             .await
             .err()
             .unwrap();
-        let body = Bytes::from_request(
-            HttpRequest::new(Body::from("toolong"))
-                .map(|body| axum::body::Body::new(http_body_util::Limited::new(body, 1))),
-            &(),
-        )
-        .await
-        .err()
-        .unwrap();
         let (mut parts, ()) = HttpRequest::new(()).into_parts();
         let path = axum::extract::Path::<String>::from_request_parts(&mut parts, &())
             .await
@@ -12296,7 +13264,6 @@ pub(crate) mod tests {
             },
             ApiError::NodeUnreachable { node: id() },
             ApiError::SessionNotFound { id: id() },
-            ApiError::ProjectNotFound { id: id() },
             ApiError::ChildIsWatchOnly { id: id() },
             ApiError::ChildNotForkable { id: id() },
             ApiError::ForkModelNotConfigured {
@@ -12313,13 +13280,20 @@ pub(crate) mod tests {
             ApiError::SessionCreating { id: id() },
             ApiError::QuestionPending { id: id() },
             ApiError::NoQuestionOnScreen { id: id() },
+            ApiError::MessageEmpty,
+            ApiError::DecisionNotFound { id: 1 },
+            ApiError::DecisionStateInvalid {
+                id: 1,
+                from: DecisionState::Changed,
+                to: DecisionState::Kept,
+            },
+            ApiError::AnswersIncomplete { question: 1 },
+            ApiError::AnswersInvalid(InvalidAnswers::UnknownQuestion { question: 2 }),
             ApiError::PersonaNotFound { persona: id() },
             ApiError::PersonaModelNotFound {
                 persona: id(),
                 model: id(),
             },
-            ApiError::AvatarNotFound { persona: id() },
-            ApiError::AvatarInvalid(AvatarError::Format),
             ApiError::RepoAlreadyExists { repo: id() },
             ApiError::RepoNotFound { repo: id() },
             ApiError::McpServerNameRequired,
@@ -12329,6 +13303,17 @@ pub(crate) mod tests {
             ApiError::McpServerNotOAuth { name: id() },
             ApiError::McpOAuth(McpOAuthError::StateMismatch),
             ApiError::McpServerUrlInvalid,
+            ApiError::SecretNameInvalid { name: id() },
+            ApiError::SecretValueInvalid,
+            ApiError::SecretNotFound { name: id() },
+            ApiError::GithubTokenMissing,
+            ApiError::NoWorkingCopy { id: id() },
+            ApiError::PathInvalid { path: id() },
+            ApiError::NoBranch { id: id() },
+            ApiError::NotOnGithub { id: id() },
+            ApiError::TitleEmpty,
+            ApiError::PushFailed { output: id() },
+            ApiError::GithubFailed { detail: id() },
             ApiError::PackageRepoMismatch {
                 repo: id(),
                 address: id(),
@@ -12336,7 +13321,6 @@ pub(crate) mod tests {
             },
             ApiError::SkillRepoFetch(SkillsFetchError::MalformedRepo { repo: id() }),
             ApiError::PushSubscriptionInvalid(crate::push::SubscriptionError::Endpoint),
-            ApiError::InvalidBody(body),
             ApiError::InvalidJson(json),
             ApiError::InvalidPath(path),
             ApiError::InvalidQuery(query),
@@ -12346,6 +13330,8 @@ pub(crate) mod tests {
                 method: id(),
                 path: id(),
             },
+            ApiError::NoNodeAvailable,
+            ApiError::FolderNeedsNode,
             ApiError::Internal(anyhow::anyhow!("failed to read the sessions")),
         ]
     }
@@ -12354,11 +13340,12 @@ pub(crate) mod tests {
     fn listed(error: &ApiError) -> bool {
         match error {
             ApiError::NodeNotUp { .. }
+            | ApiError::NoNodeAvailable
+            | ApiError::FolderNeedsNode
             | ApiError::NodePredatesAutoUpdate { .. }
             | ApiError::NodeRejected { .. }
             | ApiError::NodeUnreachable { .. }
             | ApiError::SessionNotFound { .. }
-            | ApiError::ProjectNotFound { .. }
             | ApiError::ChildIsWatchOnly { .. }
             | ApiError::ChildNotForkable { .. }
             | ApiError::ForkModelNotConfigured { .. }
@@ -12369,10 +13356,13 @@ pub(crate) mod tests {
             | ApiError::SessionCreating { .. }
             | ApiError::QuestionPending { .. }
             | ApiError::NoQuestionOnScreen { .. }
+            | ApiError::MessageEmpty
+            | ApiError::DecisionNotFound { .. }
+            | ApiError::DecisionStateInvalid { .. }
+            | ApiError::AnswersIncomplete { .. }
+            | ApiError::AnswersInvalid(_)
             | ApiError::PersonaNotFound { .. }
             | ApiError::PersonaModelNotFound { .. }
-            | ApiError::AvatarNotFound { .. }
-            | ApiError::AvatarInvalid(_)
             | ApiError::RepoAlreadyExists { .. }
             | ApiError::RepoNotFound { .. }
             | ApiError::McpServerNameRequired
@@ -12382,10 +13372,20 @@ pub(crate) mod tests {
             | ApiError::McpServerNotOAuth { .. }
             | ApiError::McpOAuth(_)
             | ApiError::McpServerUrlInvalid
+            | ApiError::SecretNameInvalid { .. }
+            | ApiError::SecretValueInvalid
+            | ApiError::SecretNotFound { .. }
+            | ApiError::GithubTokenMissing
+            | ApiError::NoWorkingCopy { .. }
+            | ApiError::PathInvalid { .. }
+            | ApiError::NoBranch { .. }
+            | ApiError::NotOnGithub { .. }
+            | ApiError::TitleEmpty
+            | ApiError::PushFailed { .. }
+            | ApiError::GithubFailed { .. }
             | ApiError::PackageRepoMismatch { .. }
             | ApiError::SkillRepoFetch(_)
             | ApiError::PushSubscriptionInvalid(_)
-            | ApiError::InvalidBody(_)
             | ApiError::InvalidJson(_)
             | ApiError::InvalidPath(_)
             | ApiError::InvalidQuery(_)
@@ -12508,7 +13508,13 @@ pub(crate) mod tests {
         let dir = tempdir().unwrap();
         let addr = serve(test_state(&dir)).await;
         let client = reqwest::Client::new();
-        for path in ["/api/v1/nothing", "/node/v1/nothing", "/api/v2/sessions"] {
+        for path in [
+            "/api",
+            "/node",
+            "/api/v1/nothing",
+            "/node/v1/nothing",
+            "/api/v2/sessions",
+        ] {
             let response = client
                 .get(format!("http://{addr}{path}"))
                 .send()
@@ -12526,14 +13532,13 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         let body: ErrorBody = response.json().await.unwrap();
         assert_eq!(body.error.code, "method_not_allowed");
-        // A pane path keeps the bare 404 a browser expects.
+        // A path outside the API is the front end's.
         let response = client
             .get(format!("http://{addr}/nothing"))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(response.bytes().await.unwrap().is_empty());
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -12546,20 +13551,6 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let schema: Value = response.json().await.unwrap();
         assert!(schema["$defs"]["CrewFrame"].is_object());
-    }
-
-    #[tokio::test]
-    async fn an_oversized_avatar_upload_answers_in_the_error_format() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let response = reqwest::Client::new()
-            .put(format!("http://{addr}/api/v1/personas/coder/avatar"))
-            .body(vec![0u8; AVATAR_UPLOAD_MAX_BYTES + 1])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(error_code(response).await, "invalid_body");
     }
 
     #[tokio::test]

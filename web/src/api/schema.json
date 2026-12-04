@@ -1,0 +1,4446 @@
+{
+  "$defs": {
+    "ActivityAt": {
+      "description": "One loop activity and when the loop recorded it.",
+      "oneOf": [
+        {
+          "properties": {
+            "phase": {
+              "const": "wake_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "phase": {
+              "const": "wake_dropped",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "phase": {
+              "const": "request_sent",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "model",
+            "provider"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "latency_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "phase": {
+              "const": "first_token",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "latency_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "phase": {
+              "const": "response_complete",
+              "type": "string"
+            },
+            "stop_reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "stop_reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "phase": {
+              "const": "tool_started",
+              "type": "string"
+            },
+            "target": {
+              "description": "What the call works on, read from its arguments: the path a file\ntool reads or writes, the first line of a shell command, a search\npattern, a URL, a skill, a persona to spawn, or a child to message.\nA client says \"editing winsw.ts\" from the event alone. Skipped when\nNone, so a call with no target serializes as it did before.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "phase",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "elapsed_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "phase": {
+              "const": "tool_finished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "name",
+            "ok",
+            "elapsed_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "attempt": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "phase": {
+              "const": "empty_retry",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "attempt",
+            "limit",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "input_tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "phase": {
+              "const": "compaction_started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "phase",
+            "input_tokens"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "phase": {
+              "const": "compaction_finished",
+              "type": "string"
+            },
+            "retired_messages": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "phase",
+            "retired_messages"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at_ms"
+      ],
+      "type": "object"
+    },
+    "AddMcpServerRequest": {
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/McpAuth"
+        },
+        "bearer_token": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "oauth_client_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oauth_client_secret": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "url",
+        "auth"
+      ],
+      "type": "object"
+    },
+    "AddMessageRequest": {
+      "properties": {
+        "answers": {
+          "default": null,
+          "description": "The reader's answer to each question of the open question, one per\nquestion.",
+          "items": {
+            "$ref": "#/$defs/ReaderAnswer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "content": {
+          "default": "",
+          "description": "The message, or a text answer to the open question. Ignored when\n`answers` is given.",
+          "type": "string"
+        },
+        "redirect": {
+          "default": false,
+          "description": "A new instruction rather than an answer: while a surfaced child ask\nis pending, an answer routes mechanically to the origin leaf, and a\nredirect wakes the root model to decide the pending ask's fate. With\nno pending ask the flag changes nothing. Ignored when `answers` is\ngiven.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AddSkillRepoRequest": {
+      "properties": {
+        "ref": {
+          "default": null,
+          "description": "The branch, tag, or sha to track; the host's default branch when\nabsent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
+    "Ask": {
+      "description": "A question a session asked: the `ask` block of its thread.",
+      "properties": {
+        "answer": {
+          "description": "The answer as the session whose question it is received it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answers": {
+          "description": "The reader's answer to each question, in order, when the reader\nanswered the questions one by one. Empty otherwise.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "child_id": {
+          "description": "The direct child whose question this ask carries: a session that\nsurfaced a child's question waits with this block at the end of\nits thread, and its model reads the name to know which child it\ncan message to answer, deny, or cancel the question. None for a\nquestion the session asks on its own behalf.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "description": "The session whose own question this is: the asking session for\nits own question, or the origin leaf of the pending-ask binding for\none it passes on. The loop stamps it, never the model. None on an\nask stored before the field existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/Question"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "questions",
+        "answers"
+      ],
+      "type": "object"
+    },
+    "Block": {
+      "description": "One piece of a turn's transcript. A message carries exactly one block, so\ntool calls, results, questions and text all append as separate messages.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "args": true,
+            "continues_completion": {
+              "description": "True when an earlier call from the same completion precedes this\none. The loop records each call just before it runs, so a\ncompletion's calls sit apart, each followed by its result, and\nnothing else in the transcript says where one completion ends and\nthe next begins. Serialization reads this to send a completion back\nas the one assistant message the model wrote. Skipped when false,\nso a completion's first call serializes byte-identically to the\ntranscript format before the flag; a call stored before the flag\nreads as false.",
+              "type": "boolean"
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "tool_call",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name",
+            "args"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content": true,
+            "id": {
+              "type": "string"
+            },
+            "is_error": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "tool_result",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "name",
+            "is_error",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Ask",
+          "description": "A question the session asked, with its answers once given.",
+          "properties": {
+            "kind": {
+              "const": "ask",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "summary",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "How full the context was when a completion finished: that completion's\ninput tokens, the window the loop measures them against, and the count\nthat fires the next compaction. The loop appends one once the count\nreaches half the window, so the model can see how full it is — and so can\nthe reader — and decide to compact, clear, or write something down before\nit loses it. It is a message and not an activity because the model has to\nread it: an activity reaches the reader alone.",
+          "properties": {
+            "compact_at": {
+              "description": "The input-token count at which the loop compacts the thread.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "context_size",
+              "type": "string"
+            },
+            "tokens": {
+              "description": "The last completion's reported input tokens.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "window": {
+              "description": "The context window those tokens are measured against.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "tokens",
+            "window",
+            "compact_at"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The record of a context clear: the session discarded the thread above\nthis point and continued from `instructions`. The row is durable and\nvisible, and the loop archives it with the history it closes, so the\nmodel's next window starts after it while the reader's transcript keeps\neverything. An empty `instructions` is the reader's clear: no prompt was\nwritten, and the session waits for the reader's next message.",
+          "properties": {
+            "instructions": {
+              "description": "The prompt the session continues from: the first row of its next\nwindow, and the task it picks the work up with. Empty when the\nreader cleared the context: nothing was written for the session to\nanswer, and the reader's next message starts the new thread.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "context_cleared",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why the session cleared its context, in the words it gave. The\nreason is required: a clear must say what it is for.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "instructions"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model's thinking for one completion, when the provider streams it\napart from the reply. It is kept because a thinking model may require\nit back: DeepSeek rejects a request whose in-flight turn does not\nreplay the reasoning that produced its assistant messages.",
+          "properties": {
+            "kind": {
+              "const": "reasoning",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One authored event a child session wrote into its parent's thread: a\ncompletion report, a question, or a failure notice, attributed by\nsession id. The child's own transcript stays on the child session.",
+          "properties": {
+            "child_id": {
+              "type": "string"
+            },
+            "event_kind": {
+              "$ref": "#/$defs/ChildEventKind",
+              "description": "Report, ask, or failure. The outer enum already uses `kind` as its\nserde tag, so this field is renamed on the wire."
+            },
+            "kind": {
+              "const": "child_event",
+              "type": "string"
+            },
+            "origin": {
+              "description": "The origin leaf of an ask event: the session whose own question the\nevent carries — the authoring session itself when it asked its own\nquestion, or the origin leaf of the question it re-raised when it\nsurfaced a child's question upward. The authoring loop stamps it\nmechanically; the model never supplies it. Reports and failures\ncarry no question, so the field is None there. A parent binds a\nsurfaced question to this preserved leaf, so the answer routes to\nthe true origin no matter how the raise chain interleaves. Skipped\nwhen None, so a report or failure serializes byte-identically to\nthe pre-origin transcript format.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "child_id",
+            "event_kind",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BranchPullRequest": {
+      "description": "The answer of `GET /api/v1/sessions/{id}/pull-request`.",
+      "properties": {
+        "can_open": {
+          "description": "Whether `POST /api/v1/sessions/{id}/pull-request` can open one: GitHub\nwas asked, the branch is on `origin`, and it has no open or draft\npull request.",
+          "type": "boolean"
+        },
+        "pull_request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PullRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The branch's newest pull request. None when it has none."
+        },
+        "unavailable": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrUnavailable"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why nothing can be read. None when GitHub was asked."
+        }
+      },
+      "required": [
+        "can_open"
+      ],
+      "type": "object"
+    },
+    "ChangeDecisionRequest": {
+      "description": "The body of `POST /api/v1/decisions/{id}/change`.",
+      "properties": {
+        "instruction": {
+          "description": "What the root should do instead.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "instruction"
+      ],
+      "type": "object"
+    },
+    "ChangedFile": {
+      "description": "A file the branch changed since its fork point, committed or not, with its\nline counts against the fork point. Without a fork point the counts are\nagainst `HEAD`.",
+      "properties": {
+        "added": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "$ref": "#/$defs/FileOp"
+        },
+        "path": {
+          "description": "Relative to the top of the working copy.",
+          "type": "string"
+        },
+        "removed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uncommitted": {
+          "description": "Whether the file also has changes that are not committed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "op",
+        "added",
+        "removed",
+        "uncommitted"
+      ],
+      "type": "object"
+    },
+    "Check": {
+      "description": "One check run on the pull request's head commit.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/CheckState"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "type": "object"
+    },
+    "CheckState": {
+      "enum": [
+        "running",
+        "passed",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ChildEventKind": {
+      "description": "What a child session authored to its parent: a completion report, a\nquestion the parent answers, denies, or passes up (ask gating, S6), or a\nfailure notice (crash reporting, S8). The event channel carries all three\nfrom the start.",
+      "oneOf": [
+        {
+          "const": "report",
+          "description": "The child ended its turn without an ask: its final words, reporting\nwhat it did.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "The child asked its parent a question.",
+          "type": "string"
+        },
+        {
+          "const": "failure",
+          "description": "The child's turn failed; the parent decides what to do with it.",
+          "type": "string"
+        }
+      ]
+    },
+    "CommitInfo": {
+      "description": "One commit.",
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "pushed": {
+          "default": false,
+          "description": "Whether a branch on `origin` already holds the commit. Always false for\nthe main branch's commits, which are read from `origin` itself.",
+          "type": "boolean"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "time_secs": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sha",
+        "subject",
+        "author",
+        "time_secs"
+      ],
+      "type": "object"
+    },
+    "CreateSessionRequest": {
+      "description": "The body of `POST /api/v1/sessions`: a root session on `node`, working on\nwhat `source` names.",
+      "properties": {
+        "mcp_servers": {
+          "default": [],
+          "description": "The MCP servers the session may borrow, by name. Defaults to none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "node": {
+          "default": null,
+          "description": "The node the session runs on. With none, the control plane picks the\nup node with the fewest sessions that have not stopped. A `dir`\nsource names a folder on one node, so it needs a node.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "persona": {
+          "default": null,
+          "description": "Persona the session runs under; the control plane's `default_persona`\nis used when none is given.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/SessionSource"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "CrewDelta": {
+      "description": "Live output a member's loop broadcast, which a client adds to the\nmember's live paragraph.",
+      "properties": {
+        "member": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "member",
+        "text"
+      ],
+      "type": "object"
+    },
+    "CrewEnded": {
+      "description": "The body of the `ended` frame, which is empty.",
+      "type": "object"
+    },
+    "CrewFrame": {
+      "description": "One frame of a crew stream. `event` is the frame's SSE `event:` field,\nand `data` its JSON body.",
+      "oneOf": [
+        {
+          "description": "The whole crew, first on every connection.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/CrewView"
+            },
+            "event": {
+              "const": "snapshot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Every member of the tree.",
+          "properties": {
+            "data": {
+              "items": {
+                "$ref": "#/$defs/Member"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "members",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The summed cost of every member, after a `members` frame that\nchanged it.",
+          "properties": {
+            "data": {
+              "format": "double",
+              "type": "number"
+            },
+            "event": {
+              "const": "cost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An item added, or an item an event changed.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/Item"
+            },
+            "event": {
+              "const": "item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The root's task list.",
+          "properties": {
+            "data": {
+              "items": {
+                "$ref": "#/$defs/TodoItem"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "tasks",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The entry of one path a tool result changed.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/FileChange"
+            },
+            "event": {
+              "const": "file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The leading edit.",
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NowEdit"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "event": {
+              "const": "now",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The reader's open question.",
+          "properties": {
+            "data": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CrewQuestion"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "event": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The tree's decisions with their counts.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TreeDecisions"
+            },
+            "event": {
+              "const": "decisions",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/CrewDelta"
+            },
+            "event": {
+              "const": "delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The root's session is gone, and the server closes the stream.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/CrewEnded"
+            },
+            "event": {
+              "const": "ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CrewQuestion": {
+      "description": "The reader's open question, as a client draws it.",
+      "properties": {
+        "caption": {
+          "description": "The question's first line, for a one-line notice.",
+          "type": "string"
+        },
+        "item_id": {
+          "description": "The question item in the root's thread.",
+          "type": "string"
+        },
+        "origin": {
+          "description": "The member whose own question it is.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The members from the origin to the root.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/Question"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "item_id",
+        "origin",
+        "path",
+        "caption",
+        "questions"
+      ],
+      "type": "object"
+    },
+    "CrewView": {
+      "description": "A crew as the client API serves it.",
+      "properties": {
+        "cost": {
+          "description": "The summed cost of every member.",
+          "format": "double",
+          "type": "number"
+        },
+        "decisions": {
+          "$ref": "#/$defs/TreeDecisions",
+          "description": "The tree's decisions with their counts. The open question is not one\nof them: `question` holds it."
+        },
+        "files": {
+          "description": "Newest change first.",
+          "items": {
+            "$ref": "#/$defs/FileChange"
+          },
+          "type": "array"
+        },
+        "items": {
+          "description": "Oldest first.",
+          "items": {
+            "$ref": "#/$defs/Item"
+          },
+          "type": "array"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/Member"
+          },
+          "type": "array"
+        },
+        "now": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NowEdit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrewQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "root_id": {
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TodoItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "root_id",
+        "members",
+        "items",
+        "tasks",
+        "files",
+        "decisions",
+        "cost"
+      ],
+      "type": "object"
+    },
+    "Decision": {
+      "description": "One decision of a session tree.",
+      "properties": {
+        "can_change": {
+          "type": "boolean"
+        },
+        "can_keep": {
+          "type": "boolean"
+        },
+        "created_at_ms": {
+          "description": "When the decision was recorded, in unix milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "description": "The files the decision changed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "made": {
+          "$ref": "#/$defs/DecisionMade"
+        },
+        "needs_reader": {
+          "description": "An agent made it alone and the reader has not kept or changed it.",
+          "type": "boolean"
+        },
+        "options_considered": {
+          "description": "The other options the agent looked at, or the options the question\noffered.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "root_id": {
+          "description": "The root of the tree the decision belongs to.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session that made the decision with `decide`, or the session\nwhose ask block the reader answered.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/DecisionState"
+        },
+        "title": {
+          "type": "string"
+        },
+        "why": {
+          "description": "The agent's reason, or the reader's answer.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "root_id",
+        "session_id",
+        "title",
+        "why",
+        "options_considered",
+        "files",
+        "made",
+        "state",
+        "created_at_ms",
+        "needs_reader",
+        "can_keep",
+        "can_change"
+      ],
+      "type": "object"
+    },
+    "DecisionMade": {
+      "description": "Who made a decision.",
+      "oneOf": [
+        {
+          "const": "alone",
+          "description": "An agent made it with the `decide` tool, without asking the reader.",
+          "type": "string"
+        },
+        {
+          "const": "with_reader",
+          "description": "The reader made it by answering a question.",
+          "type": "string"
+        }
+      ]
+    },
+    "DecisionMessageRequest": {
+      "description": "The body of `POST /api/v1/decisions/{id}/messages`.",
+      "properties": {
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "DecisionState": {
+      "description": "What the reader did with a decision.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "Made alone and not yet reviewed.",
+          "type": "string"
+        },
+        {
+          "const": "kept",
+          "description": "The reader kept it. A decision made with the reader starts kept.",
+          "type": "string"
+        },
+        {
+          "const": "changed",
+          "description": "The reader asked the root to change it.",
+          "type": "string"
+        }
+      ]
+    },
+    "Diff": {
+      "description": "The lines an edit changed, up to a cap, and how many more it changed.",
+      "properties": {
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/DiffLine"
+          },
+          "type": "array"
+        },
+        "more": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lines",
+        "more"
+      ],
+      "type": "object"
+    },
+    "DiffLine": {
+      "properties": {
+        "added": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "added",
+        "text"
+      ],
+      "type": "object"
+    },
+    "DiffLineKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "context",
+            "added",
+            "removed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "hunk",
+          "description": "A hunk header, such as `@@ -40,7 +40,17 @@ fn heartbeat_loop`.",
+          "type": "string"
+        }
+      ]
+    },
+    "DiffQuery": {
+      "description": "The query of `GET /api/v1/sessions/{id}/changes/diff`.",
+      "properties": {
+        "path": {
+          "description": "The file, relative to the top of the working copy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "DirEntry": {
+      "properties": {
+        "is_repo": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "is_repo"
+      ],
+      "type": "object"
+    },
+    "DirListing": {
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/DirEntry"
+          },
+          "type": "array"
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "DirsQuery": {
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EditMessageRequest": {
+      "description": "The body of `POST /api/v1/sessions/{id}/changes/messages`.",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "description": "The file the message is about.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "The body of every error response from the control plane's routes.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorDetail"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorDetail": {
+      "properties": {
+        "code": {
+          "description": "What went wrong, in snake case, for a client to branch on.",
+          "type": "string"
+        },
+        "message": {
+          "description": "What went wrong, for a person to read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "Event": {
+      "description": "Durable events replayed over SSE. `Delta` is not part of this enum; text\nstreaming is delivered live only and is not stored.\n\nEvery variant carries `at_ms` in unix milliseconds UTC: the moment the\nstore appended the event, or, for `Activity`, the phase transition the\nloop recorded. It is optional because events stored before the stamp\nexisted carry no such field; serde reads a missing stamp as `None`.",
+      "oneOf": [
+        {
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "message",
+              "type": "string"
+            },
+            "message": {
+              "$ref": "#/$defs/Message"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "interrupt_cause": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/InterruptCause"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Why the session was interrupted, on the event that interrupts it.\nNone on every other state change: the session row keeps the cause\nit last recorded."
+            },
+            "kind": {
+              "const": "state",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/SessionState"
+            }
+          },
+          "required": [
+            "kind",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "permission",
+              "type": "string"
+            },
+            "permission": {
+              "$ref": "#/$defs/Permission"
+            }
+          },
+          "required": [
+            "kind",
+            "permission"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "persona",
+              "type": "string"
+            },
+            "persona": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "persona"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cached_input_tokens": {
+              "default": null,
+              "description": "How many of `input_tokens` the provider read from its prompt\ncache. `None` when the provider did not report it, and on events\nstored before the count was recorded.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "call_kind": {
+              "type": "string"
+            },
+            "cost": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "input_tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "model_call",
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            },
+            "output_tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "model",
+            "provider",
+            "call_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A phase transition of the agent loop, stamped with `at_ms` so a client\ncan order the session's history. The loop emits one per change; no\nphase carries token or cost counts, which stay on `ModelCall`.",
+          "oneOf": [
+            {
+              "properties": {
+                "phase": {
+                  "const": "wake_started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "phase": {
+                  "const": "wake_dropped",
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "model": {
+                  "type": "string"
+                },
+                "phase": {
+                  "const": "request_sent",
+                  "type": "string"
+                },
+                "provider": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "model",
+                "provider"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "latency_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "const": "first_token",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "latency_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "phase": {
+                  "const": "response_complete",
+                  "type": "string"
+                },
+                "stop_reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "stop_reason"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "phase": {
+                  "const": "tool_started",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "What the call works on, read from its arguments: the path a file\ntool reads or writes, the first line of a shell command, a search\npattern, a URL, a skill, a persona to spawn, or a child to message.\nA client says \"editing winsw.ts\" from the event alone. Skipped when\nNone, so a call with no target serializes as it did before.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "phase",
+                "name"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "elapsed_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "phase": {
+                  "const": "tool_finished",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "name",
+                "ok",
+                "elapsed_ms"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "limit": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "const": "empty_retry",
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "attempt",
+                "limit",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "input_tokens": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "phase": {
+                  "const": "compaction_started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "input_tokens"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "phase": {
+                  "const": "compaction_finished",
+                  "type": "string"
+                },
+                "retired_messages": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "phase",
+                "retired_messages"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "activity",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "at_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The root session's task list, as `todowrite` last replaced it. Each\nitem is the call's own object: `id`, `content`, `status`, and the\noptional `kind` and `owner`.",
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "items": {
+              "items": true,
+              "type": "array"
+            },
+            "kind": {
+              "const": "todos",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A note the loop recorded for the user: something it handled that the\nuser should see, such as a selected MCP server being unavailable.",
+          "properties": {
+            "kind": {
+              "const": "warning",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A decision recorded or changed: the whole record as it stands now.",
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "decision": {
+              "$ref": "#/$defs/Decision"
+            },
+            "kind": {
+              "const": "decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "decision"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventFrame": {
+      "description": "A durable event with its `seq`: the body of an `event` frame of a\nsession's events, and one event of a history page.",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/Event"
+        },
+        "seq": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "event"
+      ],
+      "type": "object"
+    },
+    "EventsQuery": {
+      "properties": {
+        "after": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tail": {
+          "description": "Replay only the newest this-many messages, with the events between\nthem, when the request carries no cursor. The stream then opens with a\n`history` frame saying where the replay starts, so the client can ask\n`/api/v1/sessions/{id}/events/history` for what came before it.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Exchange": {
+      "description": "One order, report or question between two parties, as a member's newest\nline shows it.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/FlowKind"
+        },
+        "text": {
+          "description": "The first line of its text, cut to `QUESTION_CAPTION_CHARS`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "FileChange": {
+      "description": "One path the crew changed, with every change to it summed.",
+      "properties": {
+        "at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "by": {
+          "description": "The member that changed it last.",
+          "type": "string"
+        },
+        "diff": {
+          "$ref": "#/$defs/Diff",
+          "description": "The newest edit's or write's diff; empty when only shell runs\nchanged it."
+        },
+        "lines": {
+          "description": "Lines added and removed, summed over the changes that counted them.\nNone when only shell runs changed the path: they report no counts.",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          ],
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/$defs/FileOp"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "op",
+        "by",
+        "diff"
+      ],
+      "type": "object"
+    },
+    "FileDiff": {
+      "description": "One file's diff against the fork point, uncommitted changes included. The\nexecutor's `git_diff` call answers it.",
+      "properties": {
+        "binary": {
+          "description": "Whether git reports the file as binary, which has no lines to show.",
+          "type": "boolean"
+        },
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/FileDiffLine"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "truncated": {
+          "description": "Whether the diff has more lines than `lines` holds.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "lines",
+        "truncated",
+        "binary"
+      ],
+      "type": "object"
+    },
+    "FileDiffLine": {
+      "description": "One line of a file's unified diff, with its line numbers in the old and\nthe new file.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DiffLineKind"
+        },
+        "new_line": {
+          "description": "None for a removed line and a hunk header.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "old_line": {
+          "description": "None for an added line and a hunk header.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The line without its `+`, `-` or space marker.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "FileOp": {
+      "enum": [
+        "created",
+        "edited",
+        "deleted"
+      ],
+      "type": "string"
+    },
+    "FlowKind": {
+      "description": "What passes between two parties of a tree.",
+      "oneOf": [
+        {
+          "enum": [
+            "order",
+            "report",
+            "failure",
+            "answer"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "A child's question to its parent.",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "A member's own question.",
+          "type": "string"
+        }
+      ]
+    },
+    "FoldCall": {
+      "description": "One call a folded line lists: the tool and what it works on.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "HistoryMarker": {
+      "description": "Where a tail replay starts: `before` is the `seq` of its first event, and\n`more` says whether the session has older events to ask for.",
+      "properties": {
+        "before": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "more": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "more"
+      ],
+      "type": "object"
+    },
+    "HistoryPage": {
+      "properties": {
+        "events": {
+          "description": "The page's events, oldest first.",
+          "items": {
+            "$ref": "#/$defs/EventFrame"
+          },
+          "type": "array"
+        },
+        "more": {
+          "description": "Whether the session has events older than the page.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "events",
+        "more"
+      ],
+      "type": "object"
+    },
+    "HistoryQuery": {
+      "properties": {
+        "before": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "messages": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "before"
+      ],
+      "type": "object"
+    },
+    "InterruptCause": {
+      "description": "Why a session was interrupted, recorded on the session so stop semantics\ncan tell a user-requested halt from a crash.",
+      "oneOf": [
+        {
+          "const": "user",
+          "description": "The user interrupted the session.",
+          "type": "string"
+        },
+        {
+          "const": "crash",
+          "description": "A crash interrupted the session: a control-plane restart, or a turn\nthat failed on its own.",
+          "type": "string"
+        }
+      ]
+    },
+    "Item": {
+      "description": "One item of the crew's threads.",
+      "oneOf": [
+        {
+          "description": "A user-role text: the reader's message in the root's thread, an order\nfrom the parent in a child's.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "received",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The member's own text.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The tool calls the member made between two messages.",
+          "properties": {
+            "calls": {
+              "description": "The first `MAX_FOLD_CALLS` calls, and how many came after them.",
+              "items": {
+                "$ref": "#/$defs/FoldCall"
+              },
+              "type": "array"
+            },
+            "more_calls": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "tools",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text",
+            "calls",
+            "more_calls"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An `edit` or `file_write` call. The counts are None until its result\narrives, and stay None when the call failed.",
+          "properties": {
+            "added": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "diff": {
+              "$ref": "#/$defs/Diff"
+            },
+            "failed": {
+              "type": "boolean"
+            },
+            "path": {
+              "type": "string"
+            },
+            "removed": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "path",
+            "failed",
+            "diff"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Order",
+          "properties": {
+            "type": {
+              "const": "order",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The member's own question. `raised_from` names the direct child whose\nquestion it passes on, and `origin` the leaf that first asked it.\n`path` lists the members from the origin to the root.",
+          "properties": {
+            "answer": {
+              "description": "The answer as the asking member received it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "answers": {
+              "description": "The reader's answer to each question, in order, when the reader\nanswered them one by one. Empty otherwise.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "origin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "questions": {
+              "items": {
+                "$ref": "#/$defs/Question"
+              },
+              "type": "array"
+            },
+            "raised_from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "questions",
+            "path",
+            "answers"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A child's report, question or failure to its parent.",
+          "properties": {
+            "child": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/ChildEventKind"
+            },
+            "origin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "report",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "child",
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The reader's answer to a question in the root's thread, delivered to\nits flow's member. Only the flow draws it: the thread draws the answer\nunder its question.",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "answer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The reader rejected the question on screen.",
+          "properties": {
+            "type": {
+              "const": "rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The member cleared its context, for the reason it gave.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "cleared",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A decision of the member, as it stands now.",
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/Decision"
+            },
+            "type": {
+              "const": "decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "decision"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "author": {
+          "description": "The member whose words or calls the item holds.",
+          "type": "string"
+        },
+        "from": {
+          "$ref": "#/$defs/Party"
+        },
+        "id": {
+          "description": "The `seq` of the event that created the item.",
+          "type": "string"
+        },
+        "threads": {
+          "description": "The members whose threads draw the item. The first is the member that\nwrote the event.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "to": {
+          "$ref": "#/$defs/Party"
+        }
+      },
+      "required": [
+        "id",
+        "author",
+        "threads"
+      ],
+      "type": "object"
+    },
+    "LiveDelta": {
+      "description": "Live output the session's loop broadcast, which the store does not keep.",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "McpAuth": {
+      "description": "A configured MCP server's authentication kind.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No authentication.",
+          "type": "string"
+        },
+        {
+          "const": "bearer",
+          "description": "A static bearer token (or a custom header value) sent on every\nrequest.",
+          "type": "string"
+        },
+        {
+          "const": "oauth",
+          "description": "The MCP authorization spec's auth-code flow with PKCE.",
+          "type": "string"
+        }
+      ]
+    },
+    "McpAuthorization": {
+      "properties": {
+        "authorize_url": {
+          "description": "The URL the browser must navigate to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "authorize_url"
+      ],
+      "type": "object"
+    },
+    "McpServer": {
+      "description": "A configured MCP server as listed and returned by the registry routes.\nSecret values are deliberately absent; the store's load-with-secrets\nshape is separate so a list can never leak them.",
+      "properties": {
+        "added_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "auth": {
+          "$ref": "#/$defs/McpAuth"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "oauth_authorized": {
+          "description": "True when an OAuth access token is stored; the token itself is never\nreturned.",
+          "type": "boolean"
+        },
+        "oauth_expires_at_secs": {
+          "description": "The stored access token's expiry, seconds since the unix epoch.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reauthorize_url": {
+          "default": null,
+          "description": "The URL the operator must visit to re-authorize the server after an\n`insufficient_scope` challenge. The connection manager holds it for as\nlong as its flow is pending; the store never holds it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at_secs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "url",
+        "enabled",
+        "auth",
+        "oauth_authorized",
+        "added_at_secs"
+      ],
+      "type": "object"
+    },
+    "Member": {
+      "description": "One session of a tree as the crew shows it.",
+      "properties": {
+        "brief": {
+          "description": "The first line of the session's prompt, for a member with no summary.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cost": {
+          "format": "double",
+          "type": "number"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "interrupt_cause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InterruptCause"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exchange"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The newest order the member received or report it sent; for the\nroot, the reader's newest message. None until the crew's items name\none."
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "description": "The persona's name, numbered when the crew has more than one member\nof that persona.",
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission"
+        },
+        "persona": {
+          "type": "string"
+        },
+        "session_state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "status": {
+          "$ref": "#/$defs/MemberStatus"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "persona",
+        "name",
+        "node",
+        "dir",
+        "model",
+        "permission",
+        "cost",
+        "created_at_secs",
+        "session_state",
+        "status"
+      ],
+      "type": "object"
+    },
+    "MemberState": {
+      "description": "Which ring and colour a member shows.",
+      "oneOf": [
+        {
+          "enum": [
+            "needs_you",
+            "working",
+            "waiting",
+            "idle"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "A crash interrupted the session.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemberStatus": {
+      "description": "A member's status, ready to draw.",
+      "properties": {
+        "caption": {
+          "description": "What the member does now, in a few words.",
+          "type": "string"
+        },
+        "since_ms": {
+          "description": "When the member's newest activity happened.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/MemberState"
+        },
+        "word": {
+          "$ref": "#/$defs/StateWord"
+        }
+      },
+      "required": [
+        "state",
+        "word",
+        "caption"
+      ],
+      "type": "object"
+    },
+    "Message": {
+      "properties": {
+        "block": {
+          "$ref": "#/$defs/Block"
+        },
+        "role": {
+          "$ref": "#/$defs/Role"
+        }
+      },
+      "required": [
+        "role",
+        "block"
+      ],
+      "type": "object"
+    },
+    "ModelCall": {
+      "description": "One recorded model call. `started_at_secs` is when the call was appended.",
+      "properties": {
+        "cached_input_tokens": {
+          "description": "How many of `input_tokens` the provider read from its prompt cache.\n`None` when the provider did not report it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cost": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "started_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "model",
+        "provider",
+        "kind",
+        "started_at_secs"
+      ],
+      "type": "object"
+    },
+    "ModelCallSummary": {
+      "description": "One session's recorded model calls, oldest first, with their aggregates.\nToken and cost fields are summed with None counted as zero.",
+      "properties": {
+        "calls": {
+          "items": {
+            "$ref": "#/$defs/ModelCall"
+          },
+          "type": "array"
+        },
+        "compaction_calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "completion_calls": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_cached_input_tokens": {
+          "description": "How many of `total_input_tokens` the provider read from its prompt\ncache, over the calls that reported it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_cost": {
+          "format": "double",
+          "type": "number"
+        },
+        "total_input_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "total_input_tokens",
+        "total_cached_input_tokens",
+        "total_output_tokens",
+        "total_cost",
+        "completion_calls",
+        "compaction_calls"
+      ],
+      "type": "object"
+    },
+    "NodeHealth": {
+      "properties": {
+        "control_plane_version": {
+          "description": "The version the control plane runs, so a client can show whether the\nnode runs the same one without a second request.",
+          "type": "string"
+        },
+        "last_seen_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "sessions": {
+          "description": "How many sessions on the node have not stopped. The registry holds no\nsessions, so it leaves this 0 and the nodes route counts them from\nthe store.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "up": {
+          "type": "boolean"
+        },
+        "update_status": {
+          "$ref": "#/$defs/UpdateStatus"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "update_status",
+        "up",
+        "last_seen_secs",
+        "control_plane_version",
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "NodeUpdateRequest": {
+      "description": "A demand that a node apply the control plane's version. The control plane\nfills in its own version; only the force flag travels from the CLI.",
+      "properties": {
+        "force": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "NowEdit": {
+      "description": "The edit or write the Files view leads with: the newest one, running or\nfinished.",
+      "properties": {
+        "by": {
+          "type": "string"
+        },
+        "finished": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "tail": {
+          "description": "The last two lines of the text it writes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "by",
+        "path",
+        "tail",
+        "finished"
+      ],
+      "type": "object"
+    },
+    "OpenPullRequestRequest": {
+      "description": "The body of `POST /api/v1/sessions/{id}/pull-request`.",
+      "properties": {
+        "body": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "body"
+      ],
+      "type": "object"
+    },
+    "Order": {
+      "description": "A `spawn` or `message_child` call: an order from a session to its child.\nIts item's flow goes to the persona a spawn starts until the result names\nthe child.",
+      "properties": {
+        "child": {
+          "description": "The child; None until the spawn's result names it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OrderOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set by the child's newest event after the order, or by a failed call."
+        },
+        "persona": {
+          "description": "The persona a spawn starts.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "OrderOutcome": {
+      "description": "How an order ended, read from the child's next event after it.",
+      "enum": [
+        "done",
+        "asked",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "Party": {
+      "description": "One side of an exchange between the reader and the agents of a tree.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "you",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "member",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A persona a spawn starts, before the result names the child.",
+          "properties": {
+            "kind": {
+              "const": "persona",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PatchSkillRepoRequest": {
+      "description": "The fields `PATCH /api/v1/skills/repos/{repo}` changes. A field left out\nkeeps its stored value.",
+      "properties": {
+        "enabled": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Permission": {
+      "enum": [
+        "read_only",
+        "read_write"
+      ],
+      "type": "string"
+    },
+    "PersonaSummary": {
+      "description": "One configured persona as the clients need it: the name for the dropdown\nvalue, the description to show beside it, the model and permission its\nsessions run with, and whether it is the default.",
+      "properties": {
+        "default": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "model",
+        "permission",
+        "default"
+      ],
+      "type": "object"
+    },
+    "PrState": {
+      "enum": [
+        "draft",
+        "open",
+        "merged",
+        "closed"
+      ],
+      "type": "string"
+    },
+    "PrUnavailable": {
+      "description": "Why a branch's pull request cannot be read or opened.",
+      "oneOf": [
+        {
+          "const": "no_token",
+          "description": "The `GITHUB_TOKEN` secret is not stored.",
+          "type": "string"
+        },
+        {
+          "const": "not_github",
+          "description": "The working copy's `origin` is not a GitHub repository.",
+          "type": "string"
+        },
+        {
+          "const": "no_branch",
+          "description": "`HEAD` is detached, so there is no branch to read.",
+          "type": "string"
+        }
+      ]
+    },
+    "PullRequest": {
+      "description": "A branch's newest pull request.",
+      "properties": {
+        "checks": {
+          "description": "The head commit's checks, read for an open or draft pull request.",
+          "items": {
+            "$ref": "#/$defs/Check"
+          },
+          "type": "array"
+        },
+        "checks_state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "All checks together: a failure wins, then a check still running. None\nwhen there are no checks."
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "None when nobody has approved or asked for changes."
+        },
+        "state": {
+          "$ref": "#/$defs/PrState"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "title",
+        "url",
+        "state",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "PushEndpoint": {
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
+      "type": "object"
+    },
+    "PushPublicKey": {
+      "properties": {
+        "public_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "public_key"
+      ],
+      "type": "object"
+    },
+    "PushResult": {
+      "description": "The answer of `POST /api/v1/sessions/{id}/push`.",
+      "properties": {
+        "output": {
+          "description": "What `git push` printed, with every secret value replaced.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "output"
+      ],
+      "type": "object"
+    },
+    "Question": {
+      "description": "One part of an ask.",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "message",
+        "options"
+      ],
+      "type": "object"
+    },
+    "QuestionOption": {
+      "description": "One answer an agent offers for a question.",
+      "properties": {
+        "detail": {
+          "description": "Why the option matters: what it costs and what it gives.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "recommended": {
+          "description": "The option the agent would pick. At most one option of a question is\nrecommended.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "Reader": {
+      "description": "What `PUT /api/v1/reader` answers.",
+      "properties": {
+        "seen_at_ms": {
+          "description": "When the reader last left the Work list, in unix milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seen_at_ms"
+      ],
+      "type": "object"
+    },
+    "ReaderAnswer": {
+      "description": "The reader's answer to one question: an option of the question by its\nindex, or the reader's own words.",
+      "properties": {
+        "option": {
+          "description": "The chosen option's index, from 0.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "question": {
+          "description": "The question's index, from 0.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "description": "The reader's own words, instead of an option.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    },
+    "ReviewState": {
+      "enum": [
+        "approved",
+        "changes_requested"
+      ],
+      "type": "string"
+    },
+    "Role": {
+      "enum": [
+        "user",
+        "assistant"
+      ],
+      "type": "string"
+    },
+    "SecretInfo": {
+      "description": "One stored secret as a client sees it. The value is never part of it.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "last_used_at_secs": {
+          "description": "When a tool call last used the secret, if one has.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "updated_at_secs": {
+          "description": "When the value was last set.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "uses": {
+          "description": "How many tool calls have used the secret.",
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "created_at_secs",
+        "updated_at_secs",
+        "uses"
+      ],
+      "type": "object"
+    },
+    "Session": {
+      "properties": {
+        "allowed_tools": {
+          "default": "*",
+          "description": "The persona's allowed-tools spec, resolved onto the session at\ncreation: `\"*\"` for every canonical tool, or a list of tool names.",
+          "type": "string"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "git_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "interrupt_cause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InterruptCause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why the session was last interrupted: by the user, or by a crash.\nRecorded when the session becomes interrupted and kept when it later\nresumes, so stop semantics can still tell a user-requested halt from\na crash. The next interruption replaces it. None for a session that\nhas never been interrupted."
+        },
+        "mcp_servers": {
+          "default": "",
+          "description": "The MCP servers the session may borrow, as a comma-separated list of\nenabled server names. Empty means none.",
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "owner_id": {
+          "default": "",
+          "description": "The tree root's session id; a root session owns itself. Every session\nin one tree shares this id, which is how list and metering views group\nthem. A missing owner on the wire means the session predates the tree.",
+          "type": "string"
+        },
+        "parent_id": {
+          "default": null,
+          "description": "The session that spawned this one. None for a root session; a child\nruns on its parent's node and working copy as a session of its own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission"
+        },
+        "persona": {
+          "default": null,
+          "description": "The persona this session runs under, resolved by name at creation.\nNone for sessions created before personas existed; they run on the\nharness contract alone, and a persona without a prompt contributes no\nrole layer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "summary": {
+          "default": null,
+          "description": "The model's short description of the session: what it is for and what\nit is doing now. The loop writes it when the session goes idle. It is\na field of the session, never a transcript message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "node",
+        "dir",
+        "model",
+        "permission",
+        "state",
+        "created_at_secs"
+      ],
+      "type": "object"
+    },
+    "SessionChanges": {
+      "description": "A session's working copy against the main branch.",
+      "properties": {
+        "added": {
+          "description": "Lines added and removed in every file.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "branch": {
+          "description": "The checked-out branch. None when `HEAD` is detached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "can_push": {
+          "description": "Whether Push can run: the working copy has an `origin` and a branch.",
+          "type": "boolean"
+        },
+        "commits": {
+          "description": "Commits since the fork point, newest first.",
+          "items": {
+            "$ref": "#/$defs/CommitInfo"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "Each changed file against the fork point, committed or not, at most\n`MAX_CHANGED_FILES`; `added` and `removed` count these files only.",
+          "items": {
+            "$ref": "#/$defs/ChangedFile"
+          },
+          "type": "array"
+        },
+        "main_ref": {
+          "description": "The ref the changes are counted against, such as `origin/main`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not_pushed": {
+          "description": "Commits no branch on `origin` holds.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uncommitted": {
+          "description": "Files with changes that are not committed, counted up to\n`MAX_DIRTY_FILES`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "added",
+        "removed",
+        "files",
+        "commits",
+        "not_pushed",
+        "uncommitted",
+        "can_push"
+      ],
+      "type": "object"
+    },
+    "SessionEventsFrame": {
+      "description": "One frame of a session's events. `event` is the frame's SSE `event:`\nfield, and `data` its JSON body.",
+      "oneOf": [
+        {
+          "description": "A durable event. Its `seq` is also the frame's SSE id.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/EventFrame"
+            },
+            "event": {
+              "const": "event",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/LiveDelta"
+            },
+            "event": {
+              "const": "delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/HistoryMarker"
+            },
+            "event": {
+              "const": "history",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionSource": {
+      "description": "What a new session works on: a fresh clone of a repository, or a\ndirectory that already exists on the node.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "clone": {
+              "properties": {
+                "ref": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repo_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "repo_url"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "clone"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dir": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "dir"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionState": {
+      "enum": [
+        "creating",
+        "running",
+        "waiting_for_input",
+        "interrupted",
+        "stopped"
+      ],
+      "type": "string"
+    },
+    "SessionView": {
+      "description": "A session as the session list serves it: the row, then its overview.",
+      "properties": {
+        "active_at_ms": {
+          "default": null,
+          "description": "When the session's newest loop activity other than a dropped wake\nhappened, in unix milliseconds. A dropped wake did no work, and a\nrestart drops one for every stopped session.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActivityAt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The session's newest loop activity."
+        },
+        "allowed_tools": {
+          "default": "*",
+          "description": "The persona's allowed-tools spec, resolved onto the session at\ncreation: `\"*\"` for every canonical tool, or a list of tool names.",
+          "type": "string"
+        },
+        "asking": {
+          "default": false,
+          "description": "Whether the session's newest message is a question with no answer.",
+          "type": "boolean"
+        },
+        "cost": {
+          "default": 0.0,
+          "description": "The summed cost of the session's metered model calls.",
+          "format": "double",
+          "type": "number"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "git_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "interrupt_cause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InterruptCause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why the session was last interrupted: by the user, or by a crash.\nRecorded when the session becomes interrupted and kept when it later\nresumes, so stop semantics can still tell a user-requested halt from\na crash. The next interruption replaces it. None for a session that\nhas never been interrupted."
+        },
+        "mcp_servers": {
+          "default": "",
+          "description": "The MCP servers the session may borrow, as a comma-separated list of\nenabled server names. Empty means none.",
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "owner_id": {
+          "default": "",
+          "description": "The tree root's session id; a root session owns itself. Every session\nin one tree shares this id, which is how list and metering views group\nthem. A missing owner on the wire means the session predates the tree.",
+          "type": "string"
+        },
+        "parent_id": {
+          "default": null,
+          "description": "The session that spawned this one. None for a root session; a child\nruns on its parent's node and working copy as a session of its own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission"
+        },
+        "persona": {
+          "default": null,
+          "description": "The persona this session runs under, resolved by name at creation.\nNone for sessions created before personas existed; they run on the\nharness contract alone, and a persona without a prompt contributes no\nrole layer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "summary": {
+          "default": null,
+          "description": "The model's short description of the session: what it is for and what\nit is doing now. The loop writes it when the session goes idle. It is\na field of the session, never a transcript message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tasks": {
+          "$ref": "#/$defs/TaskCounts",
+          "default": {
+            "done": 0,
+            "in_progress": 0,
+            "total": 0
+          },
+          "description": "The session's task list, counted by status."
+        }
+      },
+      "required": [
+        "id",
+        "node",
+        "dir",
+        "model",
+        "permission",
+        "state",
+        "created_at_secs"
+      ],
+      "type": "object"
+    },
+    "SessionWithStatus": {
+      "description": "A session with its overview and its status, as the client session list\nserves it.",
+      "properties": {
+        "active_at_ms": {
+          "default": null,
+          "description": "When the session's newest loop activity other than a dropped wake\nhappened, in unix milliseconds. A dropped wake did no work, and a\nrestart drops one for every stopped session.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActivityAt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The session's newest loop activity."
+        },
+        "allowed_tools": {
+          "default": "*",
+          "description": "The persona's allowed-tools spec, resolved onto the session at\ncreation: `\"*\"` for every canonical tool, or a list of tool names.",
+          "type": "string"
+        },
+        "asking": {
+          "default": false,
+          "description": "Whether the session's newest message is a question with no answer.",
+          "type": "boolean"
+        },
+        "cost": {
+          "default": 0.0,
+          "description": "The summed cost of the session's metered model calls.",
+          "format": "double",
+          "type": "number"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "git_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "interrupt_cause": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InterruptCause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why the session was last interrupted: by the user, or by a crash.\nRecorded when the session becomes interrupted and kept when it later\nresumes, so stop semantics can still tell a user-requested halt from\na crash. The next interruption replaces it. None for a session that\nhas never been interrupted."
+        },
+        "mcp_servers": {
+          "default": "",
+          "description": "The MCP servers the session may borrow, as a comma-separated list of\nenabled server names. Empty means none.",
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string"
+        },
+        "owner_id": {
+          "default": "",
+          "description": "The tree root's session id; a root session owns itself. Every session\nin one tree shares this id, which is how list and metering views group\nthem. A missing owner on the wire means the session predates the tree.",
+          "type": "string"
+        },
+        "parent_id": {
+          "default": null,
+          "description": "The session that spawned this one. None for a root session; a child\nruns on its parent's node and working copy as a session of its own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission"
+        },
+        "persona": {
+          "default": null,
+          "description": "The persona this session runs under, resolved by name at creation.\nNone for sessions created before personas existed; they run on the\nharness contract alone, and a persona without a prompt contributes no\nrole layer.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "status": {
+          "$ref": "#/$defs/MemberStatus"
+        },
+        "summary": {
+          "default": null,
+          "description": "The model's short description of the session: what it is for and what\nit is doing now. The loop writes it when the session goes idle. It is\na field of the session, never a transcript message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tasks": {
+          "$ref": "#/$defs/TaskCounts",
+          "default": {
+            "done": 0,
+            "in_progress": 0,
+            "total": 0
+          },
+          "description": "The session's task list, counted by status."
+        }
+      },
+      "required": [
+        "id",
+        "node",
+        "dir",
+        "model",
+        "permission",
+        "state",
+        "created_at_secs",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SetSecretRequest": {
+      "description": "The body of `PUT /api/v1/secrets/{name}`.",
+      "properties": {
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "SinceYouLeft": {
+      "description": "What changed since the reader last left the Work list.",
+      "properties": {
+        "cost": {
+          "description": "The cost of the model calls recorded since then.",
+          "format": "double",
+          "type": "number"
+        },
+        "decisions_alone": {
+          "description": "Decisions agents made without the reader since then.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "finished": {
+          "description": "Trees that went quiet since then: to review or parked now, with their\nnewest activity after `seen_at_ms`.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "need_you": {
+          "description": "Trees that need the reader now.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "parked_after_days": {
+          "description": "How many quiet days park a tree, so a client can name the rule.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seen_at_ms": {
+          "description": "When the reader last left the Work list, in unix milliseconds. None\nuntil the reader has left it once; the counts then cover all time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "finished",
+        "need_you",
+        "decisions_alone",
+        "cost",
+        "parked_after_days"
+      ],
+      "type": "object"
+    },
+    "SkillRepo": {
+      "description": "A skill repo row as listed: the tracked ref, the commit currently indexed\n(`sha`), and the package count the management UI shows per repo.",
+      "properties": {
+        "added_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "string"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "package_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "type": "string"
+        },
+        "sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at_secs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repo",
+        "host",
+        "enabled",
+        "added_at_secs",
+        "package_count"
+      ],
+      "type": "object"
+    },
+    "StateWord": {
+      "description": "The word of a member's state pill. On the wire it is the word itself.",
+      "oneOf": [
+        {
+          "enum": [
+            "working",
+            "waiting",
+            "stopped"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "needs you",
+          "description": "The root asks the reader.",
+          "type": "string"
+        },
+        {
+          "const": "asks you",
+          "description": "The leaf of the question the root passed to the reader.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "A child with nothing to do: it has reported.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "A root with nothing to do.",
+          "type": "string"
+        }
+      ]
+    },
+    "SubscriptionBody": {
+      "description": "A subscription the front end posts, in the shape `PushSubscription.toJSON()`\ngives it.",
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        },
+        "keys": {
+          "$ref": "#/$defs/SubscriptionKeys"
+        }
+      },
+      "required": [
+        "endpoint",
+        "keys"
+      ],
+      "type": "object"
+    },
+    "SubscriptionKeys": {
+      "properties": {
+        "auth": {
+          "type": "string"
+        },
+        "p256dh": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "p256dh",
+        "auth"
+      ],
+      "type": "object"
+    },
+    "TaskCounts": {
+      "description": "A task list counted by status.",
+      "properties": {
+        "done": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "in_progress": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "done",
+        "in_progress"
+      ],
+      "type": "object"
+    },
+    "TodoItem": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "description": "The child session the task is assigned to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/TodoStatus"
+        }
+      },
+      "required": [
+        "content",
+        "status"
+      ],
+      "type": "object"
+    },
+    "TodoStatus": {
+      "enum": [
+        "todo",
+        "in_progress",
+        "done"
+      ],
+      "type": "string"
+    },
+    "TreeCard": {
+      "description": "One session tree as Home shows it.",
+      "properties": {
+        "active_at_ms": {
+          "description": "When the tree last did any work, in unix milliseconds: the newest\n`active_at_ms` of any member, else the root's creation.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cost": {
+          "description": "The summed cost of every member.",
+          "format": "double",
+          "type": "number"
+        },
+        "group": {
+          "$ref": "#/$defs/TreeGroup"
+        },
+        "members": {
+          "description": "The root first, then the others in the order they were created.",
+          "items": {
+            "$ref": "#/$defs/Member"
+          },
+          "type": "array"
+        },
+        "node_up": {
+          "description": "Whether the root's node is connected and sending heartbeats.",
+          "type": "boolean"
+        },
+        "open_decisions": {
+          "description": "The decisions agents of the tree made without the reader that the\nreader has not yet kept or changed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "question": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TreeQuestion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "root": {
+          "$ref": "#/$defs/Member"
+        },
+        "tasks": {
+          "$ref": "#/$defs/TaskCounts",
+          "description": "The root's task list, counted."
+        }
+      },
+      "required": [
+        "root",
+        "members",
+        "group",
+        "tasks",
+        "cost",
+        "node_up",
+        "active_at_ms",
+        "open_decisions"
+      ],
+      "type": "object"
+    },
+    "TreeDecisions": {
+      "description": "A tree's decisions, newest first, with the counts a client shows.",
+      "properties": {
+        "decisions": {
+          "description": "At most `MAX_TREE_DECISIONS`, newest first.",
+          "items": {
+            "$ref": "#/$defs/Decision"
+          },
+          "type": "array"
+        },
+        "made_alone": {
+          "description": "The decisions agents made without the reader.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "need_you": {
+          "description": "The decisions that need the reader: made alone and still open.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "decisions",
+        "need_you",
+        "made_alone"
+      ],
+      "type": "object"
+    },
+    "TreeGroup": {
+      "description": "Which group Home shows a tree in.",
+      "oneOf": [
+        {
+          "const": "needs_you",
+          "description": "The root asks the reader. A child's question reaches the reader\nthrough the root.",
+          "type": "string"
+        },
+        {
+          "const": "working",
+          "description": "A member is running or being created.",
+          "type": "string"
+        },
+        {
+          "const": "to_review",
+          "description": "Quiet for less than the parked threshold: the reader has work to look\nat.",
+          "type": "string"
+        },
+        {
+          "const": "parked",
+          "description": "Quiet for the parked threshold or longer.",
+          "type": "string"
+        }
+      ]
+    },
+    "TreeQuestion": {
+      "description": "The reader's open question in a tree, as a Home card names it.",
+      "properties": {
+        "caption": {
+          "description": "The question's first line.",
+          "type": "string"
+        },
+        "origin": {
+          "description": "The member whose own question it is.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "origin",
+        "caption"
+      ],
+      "type": "object"
+    },
+    "TreesQuery": {
+      "description": "The query of `GET /api/v1/trees`.",
+      "properties": {
+        "q": {
+          "default": null,
+          "description": "Text the summary or prompt of any session of a tree contains,\nignoring case. Absent or blank lists every tree.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "UpdateDecisionRequest": {
+      "description": "The body of `PATCH /api/v1/decisions/{id}`.",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/DecisionState",
+          "description": "The state the reader moves the decision to. Only `kept` is taken\nhere: a change goes through `POST /api/v1/decisions/{id}/change`,\nwhich also tells the root what to change."
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "UpdateMcpServerRequest": {
+      "description": "The fields `PATCH /api/v1/mcp/servers/{name}` changes. A field left out\nkeeps its stored value.",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAuth"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "bearer_token": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "oauth_client_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oauth_client_secret": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "UpdateSessionRequest": {
+      "description": "The fields `PATCH /api/v1/sessions/{id}` changes.",
+      "properties": {
+        "permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Permission"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "persona": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "UpdateStatus": {
+      "description": "The node's update state as of its last poll. The node computes it from the\ncontrol plane's version, its own version, its update config, and the\noutcome of its last update attempt.",
+      "oneOf": [
+        {
+          "enum": [
+            "up-to-date",
+            "updating",
+            "ahead",
+            "disabled"
+          ],
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "failed": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "failed"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "no-release",
+          "description": "The node could not update to the announced version because the release\nfeed serves no archive for it.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Every type the client routes under /api/v1 take or send, each under its name in $defs. A frame type (CrewFrame, SessionEventsFrame) describes one Server-Sent Events frame as {event, data}: event is the frame's SSE event: field, not a JSON field, and data is the frame's JSON body, the whole of the SSE data: field.",
+  "title": "Bosun client API"
+}

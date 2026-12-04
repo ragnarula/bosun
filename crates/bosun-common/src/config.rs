@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use serde::Deserialize;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -36,8 +35,12 @@ pub struct ControlConfig {
     /// a server that needs OAuth cannot be authorised until this is set, and
     /// a wrong value fails the flow with a clear error.
     pub oauth_redirect_uri: Option<String>,
-    /// How long the project map keeps a merged branch, in hours.
-    pub merged_branch_hours: u64,
+    /// Origins other than the control plane's own that may call the client
+    /// API, such as a desktop shell's. Empty allows the same origin only.
+    pub cors_origins: Vec<String>,
+    /// How many days a tree that needs nothing and does nothing stays to
+    /// review before it is parked.
+    pub parked_after_days: u64,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -139,7 +142,8 @@ impl Default for ControlConfig {
             default_persona: None,
             github_token: None,
             oauth_redirect_uri: None,
-            merged_branch_hours: 24,
+            cors_origins: Vec::new(),
+            parked_after_days: 3,
         }
     }
 }
@@ -236,7 +240,7 @@ impl Default for NodeConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CliConfig {
     pub cp_url: String,
@@ -272,20 +276,6 @@ where
     toml::from_str(&text).with_context(|| format!("failed to parse config from {}", path.display()))
 }
 
-/// Write a config file, creating the parent directory.
-pub fn save_config<T>(path: &Path, config: &T) -> Result<(), anyhow::Error>
-where
-    T: Serialize,
-{
-    let text = toml::to_string(config).context("failed to serialize config")?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    std::fs::write(path, text)
-        .with_context(|| format!("failed to write config to {}", path.display()))
-}
-
 /// Path to the CLI config file: `$XDG_CONFIG_HOME` or `$HOME/.config`, then
 /// `bosun/config.toml`.
 pub fn cli_config_path() -> PathBuf {
@@ -304,10 +294,6 @@ fn cli_config_path_with(xdg_config_home: Option<PathBuf>, home: Option<PathBuf>)
 
 pub fn load_cli_config() -> Result<CliConfig, anyhow::Error> {
     load_config_if_exists(&cli_config_path())
-}
-
-pub fn save_cli_config(config: &CliConfig) -> Result<(), anyhow::Error> {
-    save_config(&cli_config_path(), config)
 }
 
 #[cfg(test)]
@@ -347,14 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn merged_branch_hours_defaults_to_a_day() {
-        let config: ControlConfig = toml::from_str("").unwrap();
-        assert_eq!(config.merged_branch_hours, 24);
-        let config: ControlConfig = toml::from_str("merged_branch_hours = 168").unwrap();
-        assert_eq!(config.merged_branch_hours, 168);
-    }
-
-    #[test]
     fn github_token_defaults_to_none_and_parses_a_value() {
         let config: ControlConfig = toml::from_str("").unwrap();
         assert_eq!(config.github_token, None);
@@ -373,6 +351,23 @@ mod tests {
             config.oauth_redirect_uri.as_deref(),
             Some("http://127.0.0.1:8090/mcp/oauth/callback")
         );
+    }
+
+    #[test]
+    fn parked_after_days_defaults_to_three() {
+        let config: ControlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.parked_after_days, 3);
+        let config: ControlConfig = toml::from_str("parked_after_days = 7").unwrap();
+        assert_eq!(config.parked_after_days, 7);
+    }
+
+    #[test]
+    fn cors_origins_defaults_to_empty_and_parses_a_list() {
+        let config: ControlConfig = toml::from_str("").unwrap();
+        assert!(config.cors_origins.is_empty());
+        let config: ControlConfig =
+            toml::from_str("cors_origins = [\"tauri://localhost\"]").unwrap();
+        assert_eq!(config.cors_origins, ["tauri://localhost"]);
     }
 
     #[test]
@@ -727,17 +722,5 @@ mod tests {
         let path = dir.path().join("bad.toml");
         std::fs::write(&path, "not = = valid").unwrap();
         assert!(load_config_if_exists::<CliConfig>(&path).is_err());
-    }
-
-    #[test]
-    fn save_and_load_config_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join("config.toml");
-        let config = CliConfig {
-            cp_url: "http://10.0.0.5:8090".into(),
-        };
-        save_config(&path, &config).unwrap();
-        let loaded: CliConfig = load_config_if_exists(&path).unwrap();
-        assert_eq!(loaded.cp_url, "http://10.0.0.5:8090");
     }
 }

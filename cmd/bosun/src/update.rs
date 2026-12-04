@@ -136,10 +136,9 @@ async fn control_plane_version(
 
 /// Demands an update from each named node: enqueues an `Update` command that
 /// carries `force`; the control plane fills in its own version. The command
-/// is applied on the node's next poll, and the outcome appears in
-/// `bosun nodes` — an ahead or disabled node may refuse asynchronously. The
-/// update notice is deliberately not printed here: the S6 spec says the
-/// `update` command itself never announces a newer control plane.
+/// is applied on the node's next poll, and the outcome appears in the node
+/// list at `/api/v1/nodes` — an ahead or disabled node may refuse
+/// asynchronously.
 pub(crate) async fn update_nodes(
     client: &reqwest::Client,
     cp_url: &str,
@@ -171,9 +170,11 @@ pub(crate) async fn update_nodes(
 
 /// The message printed once a node update is enqueued. The enqueue is not the
 /// outcome: the node applies the command on its next poll and reports through
-/// `bosun nodes`, where a refusal shows up asynchronously.
+/// the node list, where a refusal shows up asynchronously.
 fn enqueued_message(node: &str) -> String {
-    format!("update command queued for node {node}; the outcome appears in \"bosun nodes\"")
+    format!(
+        "update command queued for node {node}; the outcome appears in the node list at /api/v1/nodes"
+    )
 }
 
 /// Reads the control plane's announced version, gates on the versions, fetches
@@ -1083,40 +1084,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn update_nodes_does_not_print_the_update_notice() {
-        // A control plane announcing a newer version would print the notice
-        // on any other command; the S6 spec says `update` itself never does.
-        let (port, _requests) =
-            node_update_server(StatusCode::ACCEPTED, Some(&newer_version())).await;
-        let previous = crate::UPDATE_NOTICE_PRINTED.load(AtomicOrdering::Relaxed);
-        crate::UPDATE_NOTICE_PRINTED.store(false, AtomicOrdering::Relaxed);
-
-        update_nodes(
-            &reqwest::Client::new(),
-            &format!("http://127.0.0.1:{port}"),
-            &["node-a".into()],
-            true,
-        )
-        .await
-        .expect("the update should be accepted");
-
-        assert!(
-            !crate::UPDATE_NOTICE_PRINTED.load(AtomicOrdering::Relaxed),
-            "the update command itself must never print the update notice"
-        );
-        crate::UPDATE_NOTICE_PRINTED.store(previous, AtomicOrdering::Relaxed);
-    }
-
     #[test]
-    fn enqueued_message_points_at_bosun_nodes_for_the_outcome() {
+    fn enqueued_message_points_at_the_node_list_for_the_outcome() {
         let message = enqueued_message("node-a");
         assert!(
             message.contains("update command queued for node node-a"),
             "{message}"
         );
         assert!(
-            message.contains("bosun nodes"),
+            message.contains("/api/v1/nodes"),
             "the message must say where the outcome appears: {message}"
         );
     }

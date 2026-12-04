@@ -5,6 +5,8 @@
 
 > Superseded in part by `2026-11-12-client-api.md`: the control plane derives the chain of command and Flow, not the client, and serves them on the crew stream with each member's status; "every fact comes from `tree-events` and `GET /sessions`" no longer holds. The crew holds the newest 500 messages of the tree, not 300. The drawing rules stand.
 
+> Superseded in part by `2026-12-03-api-first-one-binary-react-front-end.md`: the pane and the terminal client are removed. The crew stream stands.
+
 ## Context
 
 A session tree is a root session and the sessions it spawned, at any depth: every descendant carries the root's id in `sessions.owner_id` and its direct parent's id in `parent_id`. The agent-tree ADR (`2026-09-03-agent-tree.md`) makes children watch-only. The reader's messages, interrupts and setting changes go to the root, every instruction to a child is its parent's `spawn` or `message_child` call, and a child answers its parent with one authored `ChildEvent`: a report, a question or a failure. A question climbs the tree one parent at a time, and the reader's answer is appended to the asking leaf's thread with no model passing it on.

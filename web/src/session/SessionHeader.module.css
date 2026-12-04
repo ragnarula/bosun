@@ -1,0 +1,185 @@
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--color-border-soft);
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target);
+  font-size: var(--text-md);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.button {
+  min-width: var(--touch-target);
+  height: var(--touch-target);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--text-md);
+  cursor: pointer;
+}
+
+.danger {
+  color: var(--color-red);
+  font-weight: 600;
+}
+
+.more {
+  font-size: 18px;
+}
+
+.menu {
+  display: flex;
+  flex-direction: column;
+  align-self: flex-end;
+  min-width: 220px;
+  padding: var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: 0 6px 20px rgb(18 22 28 / 8%);
+}
+
+.menu > button,
+.choices > button {
+  min-height: var(--touch-target);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu > button:hover,
+.choices > button:hover {
+  background: var(--color-selected);
+}
+
+.menu > button.danger {
+  color: var(--color-red);
+}
+
+.choices {
+  display: flex;
+  flex-direction: column;
+  margin-left: var(--space-3);
+  border-left: 1px solid var(--color-border-soft);
+}
+
+.choices > button[aria-pressed="true"] {
+  font-weight: 600;
+}
+
+.note {
+  margin: 0 var(--space-3);
+  color: var(--color-faint);
+}
+
+.error {
+  margin: 0;
+  color: var(--color-red);
+  font-size: var(--text-md);
+}
+
+.title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  color: var(--color-text-soft);
+  font-size: var(--text-md);
+}
+
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.files {
+  color: var(--color-text-soft);
+}
+
+.decisions {
+  color: var(--color-text-soft);
+}
+
+.decisions b {
+  color: var(--color-accent);
+}
+
+.active {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-faint);
+  font-size: var(--text-sm);
+}
+
+.views {
+  display: flex;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.views a {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--touch-target);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--color-muted);
+  font-size: var(--text-md);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.views a[aria-current="page"] {
+  background: var(--color-selected);
+  color: var(--color-text);
+}
+
+/* On a laptop the sidebar holds a tree's agents and edits. */
+@media (min-width: 900px) {
+  .views {
+    display: none;
+  }
+}
