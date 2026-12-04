@@ -73,6 +73,12 @@ export function EditsView({ root }: { root: Member }) {
             <div className={styles.facts}>
               <Summary changes={data} />
               {data.branch && <p className={styles.branch}>{data.branch}</p>}
+              {data.base === "whole_history" && (
+                <p className={styles.faint}>
+                  No main branch has a commit in common with this branch, so
+                  every commit on the branch is shown.
+                </p>
+              )}
               <PullRequestFacts read={pullRequest.data} />
             </div>
             <div className={styles.actions}>
@@ -145,12 +151,14 @@ export function EditsView({ root }: { root: Member }) {
                     <span
                       aria-hidden="true"
                       className={
-                        commit.pushed ? styles.pushed : styles.notPushed
+                        commit.pushed || !data.has_origin
+                          ? styles.pushed
+                          : styles.notPushed
                       }
                     />
                     <span>
                       {commit.subject}
-                      {!commit.pushed && (
+                      {data.has_origin && !commit.pushed && (
                         <span className={styles.faint}> · not pushed</span>
                       )}
                     </span>
@@ -185,6 +193,7 @@ function Summary({ changes }: { changes: SessionChanges }) {
 }
 
 const UNAVAILABLE_TEXT = {
+  no_origin: "The working copy has no origin, so there are no checks.",
   not_github: "The origin is not on GitHub, so there are no checks.",
   no_branch: "The working copy is not on a branch.",
 } as const;
@@ -398,6 +407,12 @@ function DiffLines({ diff, error }: { diff?: FileDiff; error?: string }) {
   }
   return (
     <div aria-label={`Diff of ${diff.path}`} className={styles.diff}>
+      {diff.lines.some((line) => line.uncommitted) && (
+        <span className={styles.legend}>
+          <span aria-hidden="true" className={styles.swatch} />
+          Not committed yet
+        </span>
+      )}
       {diff.lines.map((line, index) =>
         line.kind === "hunk" ? (
           <span key={index} className={styles.hunk}>
@@ -406,8 +421,13 @@ function DiffLines({ diff, error }: { diff?: FileDiff; error?: string }) {
         ) : (
           <span
             key={index}
-            className={`${styles.line} ${styles[line.kind] ?? ""}`}
+            className={`${styles.line} ${styles[line.kind] ?? ""} ${
+              line.uncommitted ? styles.uncommitted : ""
+            }`}
           >
+            {line.uncommitted && (
+              <span className="visually-hidden">not committed: </span>
+            )}
             <span aria-hidden="true" className={styles.number}>
               {line.old_line}
             </span>

@@ -128,6 +128,7 @@ pub(crate) async fn open_pull_request(
     let target = match github_target(&state, &git, TokenUse::Counted).await? {
         Ok(target) => target,
         Err(PrUnavailable::NoToken) => return Err(ApiError::GithubTokenMissing),
+        Err(PrUnavailable::NoOrigin) => return Err(ApiError::NoOrigin { id }),
         Err(PrUnavailable::NotGithub) => return Err(ApiError::NotOnGithub { id }),
         Err(PrUnavailable::NoBranch) => return Err(ApiError::NoBranch { id }),
     };
@@ -295,7 +296,10 @@ async fn github_target(
     let Some(branch) = git.branch.clone() else {
         return Ok(Err(PrUnavailable::NoBranch));
     };
-    let Some((owner, name)) = git.origin.as_deref().and_then(github_repo) else {
+    let Some(origin) = git.origin.as_deref() else {
+        return Ok(Err(PrUnavailable::NoOrigin));
+    };
+    let Some((owner, name)) = github_repo(origin) else {
         return Ok(Err(PrUnavailable::NotGithub));
     };
     let token = match token_use {
@@ -910,10 +914,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_pull_request_says_why_it_cannot_be_read() {
-        let read = |origin: &'static str, token: bool| async move {
+        let read = |origin: Option<&'static str>, token: bool| async move {
             let dir = tempdir().unwrap();
             let state = test_state(&dir);
-            fake_node(&state, Some(git_state_reply(origin)));
+            let mut git = git_state_reply("");
+            git.origin = origin.map(str::to_string);
+            fake_node(&state, Some(git));
             state.store.create_session(&session("s1")).await.unwrap();
             if token {
                 with_token(&state.store).await;
@@ -929,13 +935,14 @@ mod tests {
             body.unavailable
         };
         assert_eq!(
-            read("git@github.com:o/r.git", false).await,
+            read(Some("git@github.com:o/r.git"), false).await,
             Some(PrUnavailable::NoToken)
         );
         assert_eq!(
-            read("git@gitlab.com:o/r.git", true).await,
+            read(Some("git@gitlab.com:o/r.git"), true).await,
             Some(PrUnavailable::NotGithub)
         );
+        assert_eq!(read(None, true).await, Some(PrUnavailable::NoOrigin));
     }
 
     #[tokio::test]

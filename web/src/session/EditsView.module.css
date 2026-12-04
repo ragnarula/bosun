@@ -231,6 +231,30 @@
   color: #7f1d1d;
 }
 
+/* After the added and removed rules, so a line not yet committed shows its
+   own colour while keeping its marker and text colour. */
+.line.uncommitted {
+  background: var(--color-uncommitted-soft);
+  box-shadow: inset 3px 0 0 var(--color-uncommitted);
+}
+
+.legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  color: var(--color-faint);
+  font-family: var(--font-sans);
+}
+
+.swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--color-uncommitted-soft);
+  box-shadow: inset 3px 0 0 var(--color-uncommitted);
+}
+
 .number {
   flex: 0 0 auto;
   width: 36px;

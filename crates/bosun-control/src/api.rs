@@ -273,6 +273,8 @@ pub enum ApiError {
     PathInvalid { path: String },
     #[error("session {id} is not on a branch")]
     NoBranch { id: String },
+    #[error("the working copy of session {id} has no origin")]
+    NoOrigin { id: String },
     #[error("the origin of session {id} is not a GitHub repository")]
     NotOnGithub { id: String },
     #[error("the pull request title is empty")]
@@ -390,6 +392,7 @@ impl ApiError {
             | ApiError::GithubTokenMissing
             | ApiError::NoWorkingCopy { .. }
             | ApiError::NoBranch { .. }
+            | ApiError::NoOrigin { .. }
             | ApiError::NotOnGithub { .. }
             | ApiError::RepoAlreadyExists { .. }
             | ApiError::McpServerAlreadyExists { .. } => StatusCode::CONFLICT,
@@ -472,6 +475,7 @@ impl ApiError {
             ApiError::NoWorkingCopy { .. } => "no_working_copy",
             ApiError::PathInvalid { .. } => "path_invalid",
             ApiError::NoBranch { .. } => "no_branch",
+            ApiError::NoOrigin { .. } => "no_origin",
             ApiError::NotOnGithub { .. } => "not_on_github",
             ApiError::TitleEmpty => "title_empty",
             ApiError::PushFailed { .. } => "push_failed",
@@ -13970,6 +13974,7 @@ pub(crate) mod tests {
             ApiError::NoWorkingCopy { id: id() },
             ApiError::PathInvalid { path: id() },
             ApiError::NoBranch { id: id() },
+            ApiError::NoOrigin { id: id() },
             ApiError::NotOnGithub { id: id() },
             ApiError::TitleEmpty,
             ApiError::PushFailed { output: id() },
@@ -14041,6 +14046,7 @@ pub(crate) mod tests {
             | ApiError::NoWorkingCopy { .. }
             | ApiError::PathInvalid { .. }
             | ApiError::NoBranch { .. }
+            | ApiError::NoOrigin { .. }
             | ApiError::NotOnGithub { .. }
             | ApiError::TitleEmpty
             | ApiError::PushFailed { .. }

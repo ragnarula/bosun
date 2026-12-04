@@ -45,8 +45,8 @@ pub struct DirtyFile {
 }
 
 /// A file the branch changed since its fork point, committed or not, with its
-/// line counts against the fork point. Without a fork point the counts are
-/// against `HEAD`.
+/// line counts against the fork point. Without a fork point, as when there is
+/// no main branch, the counts are against the empty tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChangedFile {
     /// Relative to the top of the working copy.
@@ -82,13 +82,17 @@ pub struct GitState {
     pub branch_on_origin: bool,
     /// None in a repository with no commits.
     pub head: Option<String>,
-    /// The merge base of `HEAD` and the main branch.
+    /// The merge base of `HEAD` and the main branch. None when there is no
+    /// main branch or no common commit, and then every commit of `HEAD` is
+    /// the branch's.
     pub fork: Option<String>,
     pub ahead: u32,
     pub behind: u32,
-    /// Commits since the fork point, newest first.
+    /// Commits since the fork point, or every commit of `HEAD` without one,
+    /// newest first.
     pub commits: Vec<CommitInfo>,
-    /// Files changed since the fork point, committed or not, at most
+    /// Files changed since the fork point, or since the empty tree without
+    /// one, committed or not, at most
     /// `MAX_CHANGED_FILES`.
     pub files: Vec<ChangedFile>,
     /// At most `MAX_DIRTY_FILES`.
@@ -118,10 +122,15 @@ pub struct FileDiffLine {
     pub new_line: Option<u32>,
     /// The line without its `+`, `-` or space marker.
     pub text: String,
+    /// Whether the line is added or removed in the working tree, not in a
+    /// commit. Every line of an untracked file is.
+    #[serde(default)]
+    pub uncommitted: bool,
 }
 
-/// One file's diff against the fork point, uncommitted changes included. The
-/// executor's `git_diff` call answers it.
+/// One file's diff from the fork point, or from the empty tree when there is
+/// none, to the working tree, so committed and uncommitted changes
+/// show together. The executor's `git_diff` call answers it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FileDiff {
     pub path: String,

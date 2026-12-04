@@ -1,6 +1,8 @@
 //! Reads a working copy's git state: the branch, its
 //! commits since the main branch, what is not committed, and the main
-//! branch's newest commits; and one file's diff against the fork point.
+//! branch's newest commits; and one file's diff from the fork point to the
+//! working tree. Without a fork point, as in a repository with no main
+//! branch, the whole history of `HEAD` is the branch's work.
 //! Every command is a read, and every argument is passed to git separately,
 //! never through a shell.
 
@@ -122,19 +124,22 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
             .await?
             .map(|out| parse_counts(&out))
             .unwrap_or((0, 0));
-            let commits = match &fork {
-                Some(fork) => {
-                    log(
-                        &root,
-                        &[&format!("-{MAX_LANE_COMMITS}"), &format!("{fork}..HEAD")],
-                    )
-                    .await?
-                }
-                None => Vec::new(),
+            let range = match &fork {
+                Some(fork) => format!("{fork}..HEAD"),
+                None => "HEAD".to_string(),
             };
+            let commits = log(&root, &[&format!("-{MAX_LANE_COMMITS}"), &range]).await?;
             (fork, ahead, behind, commits)
         }
-        _ => (None, 0, 0, Vec::new()),
+        (Some(_), None) => {
+            let ahead = git(&root, &["rev-list", "--count", "HEAD"])
+                .await?
+                .and_then(|out| out.trim().parse().ok())
+                .unwrap_or(0);
+            let commits = log(&root, &[&format!("-{MAX_LANE_COMMITS}"), "HEAD"]).await?;
+            (None, ahead, 0, commits)
+        }
+        (None, _) => (None, 0, 0, Vec::new()),
     };
     let commits = if origin.is_some() && !commits.is_empty() {
         let unpushed: HashSet<String> = git(
@@ -160,8 +165,8 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
     } else {
         commits
     };
-    let base = fork.as_deref().or(head.as_deref());
-    let files = changed_files(&root, base, &dirty).await?;
+    let base = diff_base(&root, head.as_deref(), fork.clone()).await?;
+    let files = changed_files(&root, base.as_deref(), &dirty).await?;
 
     let remote_branches = if origin.is_some() {
         git(
@@ -220,10 +225,10 @@ pub async fn read_git_state(dir: &Path) -> Result<Option<GitState>, ToolError> {
 }
 
 /// The diff of `path`, relative to the top of the working copy `dir` belongs
-/// to, against the fork point with the main branch, uncommitted changes
-/// included, at most `max_lines` lines. Without a fork point the diff is
-/// against `HEAD`, and an untracked file is all added. None when `dir` is not
-/// in a git working copy.
+/// to, from the fork point with the main branch to the working tree, at most
+/// `max_lines` lines, with each line that is not committed marked. Without a
+/// fork point the diff is from the empty tree, and an untracked file is all
+/// added. None when `dir` is not in a git working copy.
 pub async fn read_file_diff(
     dir: &Path,
     path: &str,
@@ -250,6 +255,7 @@ pub async fn read_file_diff(
             .map(|sha| sha.trim().to_string()),
         _ => None,
     };
+    let base = diff_base(&root, head.as_deref(), fork).await?;
     // `git diff` reads the file in the working tree, so a path through a link
     // that leaves the working copy is refused before it runs. A deleted file
     // has nothing to follow.
@@ -276,42 +282,241 @@ pub async fn read_file_diff(
     .await?
     .is_some_and(|out| !out.is_empty());
 
-    let diff_args = ["diff", "--no-color", "--no-ext-diff", "--no-renames"];
-    let mut args: Vec<&str> = diff_args.to_vec();
-    match fork.as_deref().or(head.as_deref()) {
-        Some(base) if !untracked => args.extend([base, "--", path]),
-        _ => args.extend(["--no-index", "--", "/dev/null", path]),
-    }
+    let diff = match (&base, &head) {
+        (Some(base), Some(head)) if !untracked => {
+            let diff = read_diff(&root, &[base, "--", path], path, max_lines).await?;
+            if diff.lines.is_empty() && !diff.binary {
+                // The working tree undoes the branch's change to the file, as
+                // when it deletes a file the branch added, so the net diff is
+                // empty; the change from `HEAD` is what is left to show.
+                let mut diff = read_diff(&root, &[head, "--", path], path, max_lines).await?;
+                mark_all_uncommitted(&mut diff);
+                diff
+            } else {
+                let mut diff = diff;
+                mark_uncommitted(&root, base, head, path, &mut diff).await?;
+                diff
+            }
+        }
+        _ => {
+            let mut diff = read_diff(
+                &root,
+                &["--no-index", "--", "/dev/null", path],
+                path,
+                max_lines,
+            )
+            .await?;
+            mark_all_uncommitted(&mut diff);
+            diff
+        }
+    };
+    Ok(Some(diff))
+}
 
+/// `git diff` with `args` for `path`, at most `max_lines` lines.
+async fn read_diff(
+    root: &Path,
+    args: &[&str],
+    path: &str,
+    max_lines: usize,
+) -> Result<FileDiff, ToolError> {
+    let mut full = vec!["diff", "--no-color", "--no-ext-diff", "--no-renames"];
+    full.extend_from_slice(args);
+    let mut diff = DiffReader::new(path, max_lines);
+    read_lines(root, &full, |line| diff.push(line)).await?;
+    Ok(diff.finish())
+}
+
+fn mark_all_uncommitted(diff: &mut FileDiff) {
+    for line in &mut diff.lines {
+        line.uncommitted = line.kind != DiffLineKind::Hunk;
+    }
+}
+
+/// Runs git in `root` and hands each line of its output to `take` until
+/// `take` answers false, then stops git, so a long output is never held
+/// whole.
+async fn read_lines(
+    root: &Path,
+    args: &[&str],
+    mut take: impl FnMut(&str) -> bool,
+) -> Result<(), ToolError> {
     let mut child = tokio::process::Command::new("git")
-        .args(&args)
-        .current_dir(&root)
+        .args(args)
+        .current_dir(root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("failed to run git diff in {}", root.display()))?;
-    let stdout = child.stdout.take().context("git diff has no stdout")?;
+        .with_context(|| format!("failed to run git in {}", root.display()))?;
+    let stdout = child.stdout.take().context("git has no stdout")?;
     let mut reader = tokio::io::BufReader::new(stdout);
-    let mut diff = DiffReader::new(path, max_lines);
     let mut line = Vec::new();
-    loop {
+    let stopped = loop {
         line.clear();
         let read = reader
             .read_until(b'\n', &mut line)
             .await
-            .context("failed to read git diff")?;
-        if read == 0 || !diff.push(&String::from_utf8_lossy(&line)) {
-            break;
+            .context("failed to read git's output")?;
+        if read == 0 {
+            break false;
         }
-    }
-    let diff = diff.finish();
-    if diff.truncated {
+        if !take(&String::from_utf8_lossy(&line)) {
+            break true;
+        }
+    };
+    if stopped {
         let _ = child.kill().await;
     } else {
         let _ = child.wait().await;
     }
-    Ok(Some(diff))
+    Ok(())
+}
+
+/// The tree a branch's changes are counted from: the fork point, or the empty
+/// tree when `HEAD` has no fork point, so every commit counts. None in a
+/// repository with no commits.
+async fn diff_base(
+    root: &Path,
+    head: Option<&str>,
+    fork: Option<String>,
+) -> Result<Option<String>, ToolError> {
+    if head.is_none() {
+        return Ok(None);
+    }
+    if fork.is_some() {
+        return Ok(fork);
+    }
+    // Asked of git, since the empty tree's name depends on the hash the
+    // repository uses.
+    Ok(git(root, &["hash-object", "-t", "tree", "/dev/null"])
+        .await?
+        .map(|sha| sha.trim().to_string()))
+}
+
+/// Marks each added or removed line of `diff`, a diff from `base` to the
+/// working tree, that differs between `head` and the working tree. A removed
+/// line is found in `head` through the diff from `base` to `head`. Where a
+/// file repeats identical lines, git may align the three diffs differently,
+/// so a mark can land on another of the identical lines; the marks are for
+/// display only.
+async fn mark_uncommitted(
+    root: &Path,
+    base: &str,
+    head: &str,
+    path: &str,
+    diff: &mut FileDiff,
+) -> Result<(), ToolError> {
+    let last_removed = diff
+        .lines
+        .iter()
+        .filter(|line| line.kind == DiffLineKind::Removed)
+        .filter_map(|line| line.old_line)
+        .max()
+        .unwrap_or(0);
+    let last_added = diff
+        .lines
+        .iter()
+        .filter(|line| line.kind == DiffLineKind::Added)
+        .filter_map(|line| line.new_line)
+        .max()
+        .unwrap_or(0);
+    let committed = if base == head || last_removed == 0 {
+        Vec::new()
+    } else {
+        hunks(root, &[base, head, "--", path], last_removed, 0).await?
+    };
+    let head_lines: Vec<Option<u32>> = diff
+        .lines
+        .iter()
+        .map(|line| match (line.kind, line.old_line) {
+            (DiffLineKind::Removed, Some(old_line)) => head_line(&committed, old_line),
+            _ => None,
+        })
+        .collect();
+    let last_head = head_lines.iter().flatten().copied().max().unwrap_or(0);
+    let uncommitted = hunks(root, &[head, "--", path], last_head, last_added).await?;
+    for (line, head_line) in diff.lines.iter_mut().zip(head_lines) {
+        line.uncommitted = match (line.kind, line.new_line, head_line) {
+            (DiffLineKind::Added, Some(new_line), _) => {
+                uncommitted.iter().any(|hunk| hunk.adds(new_line))
+            }
+            (DiffLineKind::Removed, _, Some(head_line)) => {
+                uncommitted.iter().any(|hunk| hunk.removes(head_line))
+            }
+            _ => false,
+        };
+    }
+    Ok(())
+}
+
+/// The line ranges of one hunk of a diff with no context lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hunk {
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+}
+
+impl Hunk {
+    fn adds(&self, new_line: u32) -> bool {
+        (self.new_start..self.new_start + self.new_count).contains(&new_line)
+    }
+
+    fn removes(&self, old_line: u32) -> bool {
+        (self.old_start..self.old_start + self.old_count).contains(&old_line)
+    }
+
+    /// Whether the hunk ends before old line `old_line`. A hunk that removes
+    /// nothing adds its lines after its `old_start`.
+    fn before(&self, old_line: u32) -> bool {
+        if self.old_count == 0 {
+            self.old_start < old_line
+        } else {
+            self.old_start + self.old_count <= old_line
+        }
+    }
+}
+
+/// The hunks of `git diff -U0` with `args`, read until one starts after old
+/// line `last_old` and new line `last_new`. Hunks come in order, so none
+/// after that one touches a line up to those.
+async fn hunks(
+    root: &Path,
+    args: &[&str],
+    last_old: u32,
+    last_new: u32,
+) -> Result<Vec<Hunk>, ToolError> {
+    let mut full = vec!["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0"];
+    full.extend_from_slice(args);
+    let mut hunks = Vec::new();
+    read_lines(root, &full, |line| {
+        let Some(hunk) = line.strip_prefix("@@").and_then(parse_hunk) else {
+            return true;
+        };
+        if hunk.old_start > last_old && hunk.new_start > last_new {
+            return false;
+        }
+        hunks.push(hunk);
+        true
+    })
+    .await?;
+    Ok(hunks)
+}
+
+/// Where old line `old_line` is in the new file of the diff `hunks`. None when
+/// a hunk removes it.
+fn head_line(hunks: &[Hunk], old_line: u32) -> Option<u32> {
+    if hunks.iter().any(|hunk| hunk.removes(old_line)) {
+        return None;
+    }
+    let shift: i64 = hunks
+        .iter()
+        .filter(|hunk| hunk.before(old_line))
+        .map(|hunk| i64::from(hunk.new_count) - i64::from(hunk.old_count))
+        .sum();
+    u32::try_from(i64::from(old_line) + shift).ok()
 }
 
 /// Reads `git diff` output one line at a time into a [`FileDiff`], keeping
@@ -356,6 +561,7 @@ impl DiffReader {
                 old_line: None,
                 new_line: None,
                 text: raw.to_string(),
+                uncommitted: false,
             }
         } else if !self.in_hunk {
             if raw.starts_with("Binary files ") {
@@ -369,6 +575,7 @@ impl DiffReader {
                 old_line: None,
                 new_line: Some(self.new_line - 1),
                 text: text.to_string(),
+                uncommitted: false,
             }
         } else if let Some(text) = raw.strip_prefix('-') {
             self.old_line += 1;
@@ -377,6 +584,7 @@ impl DiffReader {
                 old_line: Some(self.old_line - 1),
                 new_line: None,
                 text: text.to_string(),
+                uncommitted: false,
             }
         } else if let Some(text) = raw.strip_prefix(' ') {
             self.old_line += 1;
@@ -386,6 +594,7 @@ impl DiffReader {
                 old_line: Some(self.old_line - 1),
                 new_line: Some(self.new_line - 1),
                 text: text.to_string(),
+                uncommitted: false,
             }
         } else {
             // `\ No newline at end of file`, or the next file's header.
@@ -410,11 +619,28 @@ impl DiffReader {
 /// The first old and new line numbers of a hunk header after its `@@`:
 /// ` -40,7 +40,17 @@ fn heartbeat_loop`.
 fn parse_hunk_header(header: &str) -> Option<(u32, u32)> {
+    let hunk = parse_hunk(header)?;
+    Some((hunk.old_start, hunk.new_start))
+}
+
+/// The ranges of a hunk header after its `@@`. A range with no count has one
+/// line.
+fn parse_hunk(header: &str) -> Option<Hunk> {
     let mut ranges = header.split_whitespace();
     let old = ranges.next()?.strip_prefix('-')?;
     let new = ranges.next()?.strip_prefix('+')?;
-    let start = |range: &str| range.split(',').next()?.parse().ok();
-    Some((start(old)?, start(new)?))
+    let range = |range: &str| -> Option<(u32, u32)> {
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let (old_start, old_count) = range(old)?;
+    let (new_start, new_count) = range(new)?;
+    Some(Hunk {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
 }
 
 /// Each file that differs from `base`, in the working tree or in a commit,
@@ -869,6 +1095,7 @@ u UU N... 100644 100644 100644 100644 f1 f2 f3 both.rs\0\
                 (DiffLineKind::Added, None, Some(3), "three"),
             ]
         );
+        assert_eq!(uncommitted_text(&diff), [(DiffLineKind::Added, "three")]);
         assert!(!diff.truncated && !diff.binary);
     }
 
@@ -990,5 +1217,254 @@ u UU N... 100644 100644 100644 100644 f1 f2 f3 both.rs\0\
         assert_eq!(side.main_ref.as_deref(), Some("main"));
         assert_eq!(side.origin, None);
         assert!(side.commits.iter().all(|c| !c.pushed));
+    }
+
+    /// A repository started with `git init` on a branch, with no main branch
+    /// and no `origin`, as an agent leaves a new project.
+    fn repository_with_no_base(base: &Path) -> PathBuf {
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "bosun/benchmark"]);
+        commit(&repo, "a.txt", "one\n", "First");
+        commit(&repo, "b.txt", "two\nthree\n", "Second");
+        repo
+    }
+
+    #[tokio::test]
+    async fn with_no_base_branch_the_whole_history_is_the_branch() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = repository_with_no_base(base.path());
+        std::fs::write(repo.join("a.txt"), "one\nmore\n").unwrap();
+
+        let state = read_git_state(&repo).await.unwrap().unwrap();
+
+        assert_eq!(
+            (state.main_ref.as_deref(), state.fork.as_deref()),
+            (None, None)
+        );
+        assert_eq!(state.branch.as_deref(), Some("bosun/benchmark"));
+        assert_eq!(
+            state
+                .commits
+                .iter()
+                .map(|c| c.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["Second", "First"]
+        );
+        assert_eq!(state.ahead, 2);
+        let file = |path: &str, added, uncommitted| ChangedFile {
+            path: path.into(),
+            op: FileOp::Created,
+            added,
+            removed: 0,
+            uncommitted,
+        };
+        assert_eq!(
+            state.files,
+            [file("a.txt", 2, true), file("b.txt", 2, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_no_base_branch_a_diff_is_against_the_empty_tree() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = repository_with_no_base(base.path());
+
+        let diff = read_file_diff(&repo, "b.txt", 100).await.unwrap().unwrap();
+
+        assert_eq!(
+            kinds_and_text(&diff),
+            [
+                (DiffLineKind::Hunk, None, None, "@@ -0,0 +1,2 @@"),
+                (DiffLineKind::Added, None, Some(1), "two"),
+                (DiffLineKind::Added, None, Some(2), "three"),
+            ]
+        );
+        assert!(diff.lines.iter().all(|line| !line.uncommitted));
+    }
+
+    fn uncommitted_text(diff: &FileDiff) -> Vec<(DiffLineKind, &str)> {
+        diff.lines
+            .iter()
+            .filter(|line| line.uncommitted)
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect()
+    }
+
+    /// The fork point holds `one two three`; a commit removes `one` and adds
+    /// `x`; the working tree then removes `three` and adds `y`.
+    #[tokio::test]
+    async fn a_diff_marks_the_lines_that_are_not_committed() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a.txt", "one\ntwo\nthree\n", "First");
+        run(&repo, &["checkout", "-q", "-b", "feature"]);
+        commit(&repo, "a.txt", "two\nthree\nx\n", "Second");
+        std::fs::write(repo.join("a.txt"), "two\nx\ny\n").unwrap();
+
+        let diff = read_file_diff(&repo, "a.txt", 100).await.unwrap().unwrap();
+
+        assert_eq!(
+            kinds_and_text(&diff)[1..],
+            [
+                (DiffLineKind::Removed, Some(1), None, "one"),
+                (DiffLineKind::Context, Some(2), Some(1), "two"),
+                (DiffLineKind::Removed, Some(3), None, "three"),
+                (DiffLineKind::Added, None, Some(2), "x"),
+                (DiffLineKind::Added, None, Some(3), "y"),
+            ]
+        );
+        assert_eq!(
+            uncommitted_text(&diff),
+            [(DiffLineKind::Removed, "three"), (DiffLineKind::Added, "y")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untracked_file_is_all_uncommitted() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = repository_with_no_base(base.path());
+        std::fs::write(repo.join("new.txt"), "x\ny\n").unwrap();
+
+        let diff = read_file_diff(&repo, "new.txt", 100)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            uncommitted_text(&diff),
+            [(DiffLineKind::Added, "x"), (DiffLineKind::Added, "y")]
+        );
+    }
+
+    #[tokio::test]
+    async fn with_no_base_branch_a_file_deleted_in_the_working_tree_shows_its_removal() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = repository_with_no_base(base.path());
+        std::fs::remove_file(repo.join("b.txt")).unwrap();
+
+        let state = read_git_state(&repo).await.unwrap().unwrap();
+        let diff = read_file_diff(&repo, "b.txt", 100).await.unwrap().unwrap();
+
+        assert!(state.files.contains(&ChangedFile {
+            path: "b.txt".into(),
+            op: FileOp::Deleted,
+            added: 0,
+            removed: 2,
+            uncommitted: true,
+        }));
+        assert_eq!(
+            uncommitted_text(&diff),
+            [
+                (DiffLineKind::Removed, "two"),
+                (DiffLineKind::Removed, "three")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_the_branch_added_and_the_working_tree_deleted_shows_its_removal() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+        commit(&clone, "g.txt", "x\ny\n", "Add g");
+        std::fs::remove_file(clone.join("g.txt")).unwrap();
+
+        let state = read_git_state(&clone).await.unwrap().unwrap();
+        let diff = read_file_diff(&clone, "g.txt", 100).await.unwrap().unwrap();
+
+        assert!(
+            state
+                .files
+                .iter()
+                .any(|file| file.path == "g.txt" && file.op == FileOp::Deleted)
+        );
+        assert_eq!(
+            uncommitted_text(&diff),
+            [(DiffLineKind::Removed, "x"), (DiffLineKind::Removed, "y")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_staged_change_is_not_committed() {
+        let base = tempfile::tempdir().unwrap();
+        let clone = branch_with_an_edit(base.path());
+        run(&clone, &["add", "a.txt"]);
+
+        let diff = read_file_diff(&clone, "a.txt", 100).await.unwrap().unwrap();
+
+        assert_eq!(uncommitted_text(&diff), [(DiffLineKind::Added, "three")]);
+    }
+
+    #[tokio::test]
+    async fn a_main_branch_with_no_common_commit_gives_the_whole_history() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a.txt", "one\n", "On main");
+        run(&repo, &["checkout", "-q", "--orphan", "side"]);
+        run(&repo, &["rm", "-q", "-rf", "."]);
+        commit(&repo, "b.txt", "two\n", "On side");
+
+        let state = read_git_state(&repo).await.unwrap().unwrap();
+
+        assert_eq!(state.main_ref.as_deref(), Some("main"));
+        assert_eq!(state.fork, None);
+        assert_eq!(
+            state
+                .commits
+                .iter()
+                .map(|c| c.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["On side"]
+        );
+        assert_eq!(
+            state
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), f.op))
+                .collect::<Vec<_>>(),
+            [("b.txt", FileOp::Created)]
+        );
+    }
+
+    /// Line 2 changes in a commit, lines 3 and 9 in the working tree; the
+    /// diff is cut after the removal of line 3.
+    #[tokio::test]
+    async fn a_cut_diff_marks_the_lines_it_shows() {
+        let base = tempfile::tempdir().unwrap();
+        let repo = base.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        let text = |changed: &[usize]| -> String {
+            (1..=10)
+                .map(|n| {
+                    if changed.contains(&n) {
+                        format!("L{n}\n")
+                    } else {
+                        format!("l{n}\n")
+                    }
+                })
+                .collect()
+        };
+        commit(&repo, "a.txt", &text(&[]), "First");
+        run(&repo, &["checkout", "-q", "-b", "feature"]);
+        commit(&repo, "a.txt", &text(&[2]), "Second");
+        std::fs::write(repo.join("a.txt"), text(&[2, 3, 9])).unwrap();
+
+        let diff = read_file_diff(&repo, "a.txt", 4).await.unwrap().unwrap();
+
+        assert!(diff.truncated);
+        assert_eq!(
+            kinds_and_text(&diff)[1..],
+            [
+                (DiffLineKind::Context, Some(1), Some(1), "l1"),
+                (DiffLineKind::Removed, Some(2), None, "l2"),
+                (DiffLineKind::Removed, Some(3), None, "l3"),
+            ]
+        );
+        assert_eq!(uncommitted_text(&diff), [(DiffLineKind::Removed, "l3")]);
     }
 }

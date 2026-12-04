@@ -25,6 +25,8 @@
   --color-green-soft: #e7f5ec;
   --color-red: #b91c1c;
   --color-red-soft: #fdecec;
+  --color-uncommitted: #b45309;
+  --color-uncommitted-soft: #fdf3dc;
 
   --color-state-needs-you: #f5a524;
   --color-state-working: #14b8a6;

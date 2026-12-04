@@ -13,13 +13,29 @@ use crate::git_state::GitState;
 /// with.
 pub const GITHUB_TOKEN_SECRET: &str = "GITHUB_TOKEN";
 
+/// What a session's changes are counted from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangesBase {
+    /// The fork point with the main branch.
+    ForkPoint,
+    /// The empty tree, since `HEAD` shares no commit with a main branch or
+    /// there is none: every commit of `HEAD` is the branch's.
+    WholeHistory,
+    /// Nothing: the repository has no commits, so only uncommitted files
+    /// count.
+    NoCommits,
+}
+
 /// A session's working copy against the main branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionChanges {
     /// The checked-out branch. None when `HEAD` is detached.
     pub branch: Option<String>,
-    /// The ref the changes are counted against, such as `origin/main`.
+    /// The main branch's ref, such as `origin/main`.
     pub main_ref: Option<String>,
+    /// What the counts, files and commits are counted from.
+    pub base: ChangesBase,
     /// Lines added and removed in every file.
     pub added: u32,
     pub removed: u32,
@@ -28,6 +44,9 @@ pub struct SessionChanges {
     pub files: Vec<ChangedFile>,
     /// Commits since the fork point, newest first.
     pub commits: Vec<CommitInfo>,
+    /// Whether the working copy has an `origin`. Without one, no commit is
+    /// counted as not pushed.
+    pub has_origin: bool,
     /// Commits no branch on `origin` holds.
     pub not_pushed: u32,
     /// Files with changes that are not committed, counted up to
@@ -39,8 +58,20 @@ pub struct SessionChanges {
 
 impl SessionChanges {
     pub fn from_git_state(state: GitState) -> Self {
-        let not_pushed = state.commits.iter().filter(|c| !c.pushed).count() as u32;
+        let has_origin = state.origin.is_some();
+        let not_pushed = if has_origin {
+            state.commits.iter().filter(|c| !c.pushed).count() as u32
+        } else {
+            0
+        };
+        let base = match (&state.head, &state.fork) {
+            (None, _) => ChangesBase::NoCommits,
+            (Some(_), Some(_)) => ChangesBase::ForkPoint,
+            (Some(_), None) => ChangesBase::WholeHistory,
+        };
         Self {
+            base,
+            has_origin,
             can_push: state.origin.is_some() && state.branch.is_some(),
             added: state.files.iter().map(|file| file.added).sum(),
             removed: state.files.iter().map(|file| file.removed).sum(),
@@ -107,6 +138,8 @@ pub struct PullRequest {
 pub enum PrUnavailable {
     /// The `GITHUB_TOKEN` secret is not stored.
     NoToken,
+    /// The working copy has no `origin`.
+    NoOrigin,
     /// The working copy's `origin` is not a GitHub repository.
     NotGithub,
     /// `HEAD` is detached, so there is no branch to read.
@@ -262,6 +295,37 @@ mod tests {
         let mut detached = git_state();
         detached.branch = None;
         assert!(!SessionChanges::from_git_state(detached).can_push);
+    }
+
+    #[test]
+    fn a_copy_with_no_origin_has_nothing_to_push() {
+        let mut no_origin = git_state();
+        no_origin.origin = None;
+        let changes = SessionChanges::from_git_state(no_origin);
+        assert_eq!(changes.not_pushed, 0);
+        assert!(!changes.has_origin);
+        assert!(SessionChanges::from_git_state(git_state()).has_origin);
+    }
+
+    #[test]
+    fn changes_say_what_they_are_counted_from() {
+        assert_eq!(
+            SessionChanges::from_git_state(git_state()).base,
+            ChangesBase::ForkPoint
+        );
+        let mut no_fork = git_state();
+        no_fork.fork = None;
+        assert_eq!(
+            SessionChanges::from_git_state(no_fork).base,
+            ChangesBase::WholeHistory
+        );
+        let mut no_commits = git_state();
+        no_commits.fork = None;
+        no_commits.head = None;
+        assert_eq!(
+            SessionChanges::from_git_state(no_commits).base,
+            ChangesBase::NoCommits
+        );
     }
 
     #[test]

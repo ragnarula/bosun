@@ -23,6 +23,8 @@ import { EditsView, FileEdit } from "./EditsView";
 const changes: SessionChanges = {
   branch: "fix/heartbeat-retry",
   main_ref: "origin/main",
+  base: "fork_point",
+  has_origin: true,
   added: 119,
   removed: 31,
   files: [
@@ -79,13 +81,17 @@ const diff: FileDiff = {
   binary: false,
 };
 
-function answer(read: BranchPullRequest) {
+function answer(
+  read: BranchPullRequest,
+  current: SessionChanges = changes,
+  fileDiff: FileDiff = diff,
+) {
   return (call: Call): Response | undefined => {
-    if (call.path === "/sessions/root/changes") return json(changes);
+    if (call.path === "/sessions/root/changes") return json(current);
     if (call.path === "/sessions/root/pull-request" && call.method === "GET") {
       return json(read);
     }
-    if (call.path === "/sessions/root/changes/diff") return json(diff);
+    if (call.path === "/sessions/root/changes/diff") return json(fileDiff);
     if (call.path === "/sessions/root/push") {
       return json({ output: "To github.com:o/r.git" });
     }
@@ -258,5 +264,62 @@ describe("EditsView", () => {
     expect(
       await screen.findByText(/Add the GITHUB_TOKEN secret in/),
     ).toBeTruthy();
+  });
+
+  it("says when every commit is shown and the copy has no origin", async () => {
+    stubFetch(
+      answer(
+        { unavailable: "no_origin", pull_request: null, can_open: false },
+        {
+          ...changes,
+          base: "whole_history",
+          has_origin: false,
+          not_pushed: 0,
+          can_push: false,
+        },
+      ),
+    );
+    renderView();
+    expect(
+      await screen.findByText(
+        "No main branch has a commit in common with this branch, so every commit on the branch is shown.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/not pushed/)).toBe(null);
+    expect(
+      await screen.findByText(
+        "The working copy has no origin, so there are no checks.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("marks the lines that are not committed and explains the mark", async () => {
+    stubFetch(
+      answer(pullRequest, changes, {
+        ...diff,
+        lines: [
+          ...diff.lines,
+          {
+            kind: "added",
+            old_line: null,
+            new_line: 43,
+            text: "Ok(beat) => {",
+            uncommitted: true,
+          },
+        ],
+      }),
+    );
+    renderView();
+    const details = (await screen.findByText("node/health.rs")).closest(
+      "details",
+    ) as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+
+    const uncommitted = await within(details).findByText("Ok(beat) => {");
+    expect(uncommitted.parentElement?.textContent).toContain("not committed");
+    const committed = within(details).getByText("match beat {");
+    expect(committed.parentElement?.textContent).not.toContain("not committed");
+    expect(within(details).getByText("Not committed yet")).toBeTruthy();
   });
 });

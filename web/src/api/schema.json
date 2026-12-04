@@ -599,7 +599,7 @@
       "type": "object"
     },
     "ChangedFile": {
-      "description": "A file the branch changed since its fork point, committed or not, with its\nline counts against the fork point. Without a fork point the counts are\nagainst `HEAD`.",
+      "description": "A file the branch changed since its fork point, committed or not, with its\nline counts against the fork point. Without a fork point, as when there is\nno main branch, the counts are against the empty tree.",
       "properties": {
         "added": {
           "format": "uint32",
@@ -631,6 +631,26 @@
         "uncommitted"
       ],
       "type": "object"
+    },
+    "ChangesBase": {
+      "description": "What a session's changes are counted from.",
+      "oneOf": [
+        {
+          "const": "fork_point",
+          "description": "The fork point with the main branch.",
+          "type": "string"
+        },
+        {
+          "const": "whole_history",
+          "description": "The empty tree, since `HEAD` shares no commit with a main branch or\nthere is none: every commit of `HEAD` is the branch's.",
+          "type": "string"
+        },
+        {
+          "const": "no_commits",
+          "description": "Nothing: the repository has no commits, so only uncommitted files\ncount.",
+          "type": "string"
+        }
+      ]
     },
     "Check": {
       "description": "One check run on the pull request's head commit.",
@@ -1963,7 +1983,7 @@
       "type": "object"
     },
     "FileDiff": {
-      "description": "One file's diff against the fork point, uncommitted changes included. The\nexecutor's `git_diff` call answers it.",
+      "description": "One file's diff from the fork point, or from the empty tree when there is\nnone, to the working tree, so committed and uncommitted changes\nshow together. The executor's `git_diff` call answers it.",
       "properties": {
         "binary": {
           "description": "Whether git reports the file as binary, which has no lines to show.",
@@ -2018,6 +2038,11 @@
         "text": {
           "description": "The line without its `+`, `-` or space marker.",
           "type": "string"
+        },
+        "uncommitted": {
+          "default": false,
+          "description": "Whether the line is added or removed in the working tree, not in a\ncommit. Every line of an untracked file is.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -3101,6 +3126,11 @@
           "type": "string"
         },
         {
+          "const": "no_origin",
+          "description": "The working copy has no `origin`.",
+          "type": "string"
+        },
+        {
           "const": "not_github",
           "description": "The working copy's `origin` is not a GitHub repository.",
           "type": "string"
@@ -3456,6 +3486,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "base": {
+          "$ref": "#/$defs/ChangesBase",
+          "description": "What the counts, files and commits are counted from."
+        },
         "branch": {
           "description": "The checked-out branch. None when `HEAD` is detached.",
           "type": [
@@ -3481,8 +3515,12 @@
           },
           "type": "array"
         },
+        "has_origin": {
+          "description": "Whether the working copy has an `origin`. Without one, no commit is\ncounted as not pushed.",
+          "type": "boolean"
+        },
         "main_ref": {
-          "description": "The ref the changes are counted against, such as `origin/main`.",
+          "description": "The main branch's ref, such as `origin/main`.",
           "type": [
             "string",
             "null"
@@ -3507,10 +3545,12 @@
         }
       },
       "required": [
+        "base",
         "added",
         "removed",
         "files",
         "commits",
+        "has_origin",
         "not_pushed",
         "uncommitted",
         "can_push"

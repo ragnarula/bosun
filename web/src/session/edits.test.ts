@@ -9,6 +9,8 @@ function commit(subject: string, pushed: boolean) {
 const changes: SessionChanges = {
   branch: "fix/heartbeat",
   main_ref: "origin/main",
+  base: "fork_point",
+  has_origin: true,
   added: 212,
   removed: 48,
   files: [],
