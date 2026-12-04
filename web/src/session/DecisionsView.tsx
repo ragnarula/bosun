@@ -33,9 +33,6 @@ export function DecisionsView({ crew }: { crew: CrewView }) {
 
   return (
     <section aria-label="Decisions" className={styles.view}>
-      <Link to={paths.session(rootId)} className={styles.back}>
-        ‹ Transcript
-      </Link>
       <h2 className={styles.heading}>Decisions</h2>
       <div className={styles.bar}>
         <p className={styles.summary}>

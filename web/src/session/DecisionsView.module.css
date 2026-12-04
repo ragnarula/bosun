@@ -7,12 +7,6 @@
   margin: 0 auto;
 }
 
-.back {
-  font-size: var(--text-md);
-  font-weight: 500;
-  text-decoration: none;
-}
-
 .heading {
   margin: calc(-1 * var(--space-2)) 0 0;
   font-size: 20px;

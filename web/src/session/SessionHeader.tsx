@@ -234,7 +234,6 @@ export function SessionHeader({
 
 function Facts({ crew, root }: { crew: CrewView; root: Member }) {
   const done = crew.tasks.filter((task) => task.status === "done").length;
-  const needYou = crew.decisions.need_you;
   const now = useNow(MINUTE_MS);
   // A subagent that is idle or stopped has nothing in hand; one that waits
   // for its own child or needs the reader is still on its order.
@@ -259,15 +258,6 @@ function Facts({ crew, root }: { crew: CrewView; root: Member }) {
             <span style={{ width: `${(100 * done) / crew.tasks.length}%` }} />
           </span>
         </span>
-      )}
-      {needYou > 0 && (
-        <Link
-          to={paths.session(root.id, "decisions")}
-          className={`${styles.fact} ${styles.decisions}`}
-        >
-          <b>{count(needYou, "decision")}</b> {needYou === 1 ? "needs" : "need"}{" "}
-          you
-        </Link>
       )}
       {crew.files.length > 0 && (
         <Link to={paths.session(root.id, "edits")} className={styles.fact}>

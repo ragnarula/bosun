@@ -154,23 +154,6 @@ afterEach(() => {
 });
 
 describe("SessionPage", () => {
-  it("links the decisions that need the reader from the header", () => {
-    renderPage(
-      "root",
-      crewOf({
-        decisions: {
-          decisions: [decision(1)],
-          need_you: 1,
-          settled: 0,
-          made_alone: 1,
-        },
-      }),
-    );
-
-    const link = screen.getByRole("link", { name: "1 decision needs you" });
-    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
-  });
-
   it("shows the decisions that need the reader on the Decisions tab", () => {
     renderPage(
       "root",

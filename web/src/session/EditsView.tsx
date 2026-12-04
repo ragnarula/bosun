@@ -60,9 +60,6 @@ export function EditsView({ root }: { root: Member }) {
 
   return (
     <section aria-label="Edits" className={styles.view}>
-      <Link to={paths.session(root.id)} className={styles.back}>
-        ‹ Transcript
-      </Link>
       <h2 className={styles.heading}>Edits</h2>
       {data === undefined ? (
         <p className={styles.note}>
