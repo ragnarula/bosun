@@ -15,7 +15,9 @@ import type {
   Member,
   SessionChanges,
 } from "../api/types";
+import { ago } from "../data/duration";
 import { usePullRequest } from "../data/queries";
+import { useNow } from "../data/useNow";
 import type { Polled } from "../data/usePoll";
 import { useApi } from "../platform/context";
 import { paths } from "../routes";
@@ -32,6 +34,8 @@ import {
 import styles from "./EditsView.module.css";
 import { count } from "./threadBlocks";
 
+const NOW_INTERVAL_MS = 30_000;
+
 const CHECK_WORDS: Record<CheckState, string> = {
   running: "Running",
   passed: "Passed",
@@ -46,7 +50,9 @@ const CHECK_DOTS = {
 
 /** The root's working copy against the main branch: the counts, the checks,
  * Push and Open PR, each file's diff and a chat about it, and the commits.
- * `changes` is the root's changes, read by the caller. */
+ * `changes` is the root's changes, read by the caller. The view asks for a
+ * fresh read when it opens, on Refresh and after a push, since the control plane reads the
+ * working copy again by itself only after an agent changes it. */
 export function EditsView({
   root,
   changes,
@@ -57,13 +63,32 @@ export function EditsView({
   const api = useApi();
   const actions = editsActions(api, root.id);
   const pullRequest = usePullRequest(root.id);
-  const { busy, error, run } = useAction(() => {
-    changes.reload();
-    pullRequest.reload();
-  });
+  const { busy, error, run } = useAction();
   const [pushOutput, setPushOutput] = useState<string>();
   const [opening, setOpening] = useState(false);
+  const now = useNow(NOW_INTERVAL_MS);
   const data = changes.data;
+
+  /** Shows the working copy as it is now, and the pull request again,
+   * which a push can change. */
+  async function readNow() {
+    changes.set(await actions.refresh());
+    pullRequest.reload();
+  }
+
+  const refreshOnOpen = useEffectEvent(() => {
+    let stopped = false;
+    actions.refresh().then(
+      (fresh) => {
+        if (!stopped) changes.set(fresh);
+      },
+      () => undefined,
+    );
+    return () => {
+      stopped = true;
+    };
+  });
+  useEffect(() => refreshOnOpen(), [root.id]);
 
   return (
     <section aria-label="Edits" className={styles.view}>
@@ -87,8 +112,17 @@ export function EditsView({
                 </p>
               )}
               <PullRequestFacts read={pullRequest.data} />
+              <p className={styles.faint}>Read {ago(now - data.read_at_ms)}</p>
             </div>
             <div className={styles.actions}>
+              <button
+                type="button"
+                className={styles.link}
+                disabled={busy !== undefined}
+                onClick={() => void run("Refresh", readNow)}
+              >
+                {busy === "Refresh" ? "Refreshing…" : "Refresh"}
+              </button>
               <button
                 type="button"
                 className={styles.secondary}
@@ -96,7 +130,11 @@ export function EditsView({
                 onClick={() =>
                   void run("Push", async () => {
                     setPushOutput(undefined);
-                    setPushOutput((await actions.push()).output);
+                    try {
+                      setPushOutput((await actions.push()).output);
+                    } finally {
+                      await readNow().catch(() => undefined);
+                    }
                   })
                 }
               >
@@ -127,6 +165,7 @@ export function EditsView({
                 const opened = await run("Open PR", () =>
                   actions.openPullRequest(title, body),
                 );
+                pullRequest.reload();
                 if (opened) setOpening(false);
               }}
             />

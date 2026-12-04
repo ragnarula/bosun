@@ -141,6 +141,7 @@ export function sessionChanges(files: ChangedFile[]): SessionChanges {
     not_pushed: 0,
     uncommitted: files.length,
     can_push: true,
+    read_at_ms: Date.now(),
   };
 }
 

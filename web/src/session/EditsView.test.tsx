@@ -63,6 +63,7 @@ const changes: SessionChanges = {
   not_pushed: 1,
   uncommitted: 1,
   can_push: true,
+  read_at_ms: Date.now(),
 };
 
 const pullRequest: BranchPullRequest = {
@@ -173,6 +174,30 @@ describe("EditsView", () => {
     expect(screen.queryByRole("button", { name: "Open PR" })).toBe(null);
     expect(screen.getByText("not committed")).toBeTruthy();
     expect(screen.getByText("Commits · 2, 1 not pushed")).toBeTruthy();
+  });
+
+  it("shows a fresh read when it opens and on Refresh, and says when it was read", async () => {
+    let fresh = 0;
+    const calls = stubFetch((call) => {
+      if (call.path === "/sessions/root/changes" && call.search) {
+        fresh += 1;
+        return json({ ...changes, branch: `fresh-${fresh}` });
+      }
+      return answer(pullRequest)(call);
+    });
+    renderView();
+    const changesCalls = () =>
+      calls.filter((call) => call.path === "/sessions/root/changes");
+
+    expect(await screen.findByText("fresh-1")).toBeTruthy();
+    expect(screen.getByText("Read just now")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("fresh-2")).toBeTruthy();
+    expect(
+      changesCalls()
+        .map((call) => call.search ?? "poll")
+        .sort(),
+    ).toEqual(["?refresh=true", "?refresh=true", "poll"]);
   });
 
   it("reads a file's diff when it opens and chats about the file", async () => {

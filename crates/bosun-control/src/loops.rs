@@ -25,6 +25,7 @@ use tokio::sync::broadcast;
 use tracing::debug;
 
 use crate::commands::CommandQueue;
+use crate::git_state_cache::GitStateCache;
 use crate::registry::NodeRegistry;
 use crate::spawn::ChildSessionSpawner;
 use crate::tools::TunnelToolExecutor;
@@ -56,6 +57,9 @@ pub struct AgentRegistry {
     /// registry starts. Set from the config at boot; `new` leaves it on, the
     /// default an absent config field gets.
     pub nudge: bool,
+    /// The newest `git_state` read of each working copy. The loops' tool
+    /// calls mark it stale, and the Edits routes answer from it.
+    pub git_states: Arc<GitStateCache>,
 }
 
 impl AgentRegistry {
@@ -73,6 +77,7 @@ impl AgentRegistry {
             spawner: RwLock::new(None),
             mcp: None,
             nudge: true,
+            git_states: Arc::default(),
         }
     }
 
@@ -120,6 +125,7 @@ impl AgentRegistry {
             tools: Arc::new(TunnelToolExecutor {
                 tunnels,
                 store: tool_store,
+                git_states: self.git_states.clone(),
             }),
             delta_sink: Arc::new(LiveSink { tx: sender }),
             compact_at_input_tokens: COMPACT_AT_INPUT_TOKENS,

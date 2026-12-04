@@ -64,7 +64,7 @@ const changes = sessionChanges([changedFile("node/health.rs", 88, 31)]);
 
 const noCrew: OpenCrew = {
   state: { ...initialCrewState, missing: false },
-  changes: { reload: () => {} },
+  changes: { reload: () => {}, set: () => {} },
 };
 
 function renderSidebar(
@@ -189,7 +189,7 @@ describe("Sidebar", () => {
       false,
       {
         state: { ...initialCrewState, crew, missing: false },
-        changes: { data: changes, reload: () => {} },
+        changes: { data: changes, reload: () => {}, set: () => {} },
       },
       "/work/s/tester",
     );
@@ -212,7 +212,11 @@ describe("Sidebar", () => {
       false,
       {
         state: { ...initialCrewState, crew, missing: false },
-        changes: { error: new Error("not a git repository"), reload: () => {} },
+        changes: {
+          error: new Error("not a git repository"),
+          reload: () => {},
+          set: () => {},
+        },
       },
       "/work/s/heartbeat",
     );

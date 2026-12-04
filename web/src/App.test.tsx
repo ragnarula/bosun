@@ -137,7 +137,7 @@ describe("the open tree's changes", () => {
     return within(sidebar).findByRole("link", { name });
   }
 
-  it("are read once for the header, the sidebar and Edits", async () => {
+  it("are read once for the header, the sidebar and Edits, which asks for a fresh read", async () => {
     const calls = stubServer();
     renderAt("/work/s/a/edits");
     // The trees answer before the crew's snapshot, as on a direct load.
@@ -154,7 +154,13 @@ describe("the open tree's changes", () => {
     ).toBeTruthy();
     const edits = screen.getByRole("region", { name: "Edits" });
     expect(within(edits).getByText(/in 2 files/)).toBeTruthy();
-    expect(changesCalls(calls, "a")).toHaveLength(1);
+    // The shared read, and Edits' fresh read when it opens.
+    await waitFor(() => expect(changesCalls(calls, "a")).toHaveLength(2));
+    expect(
+      changesCalls(calls, "a").filter(
+        (call) => call.search === "?refresh=true",
+      ),
+    ).toHaveLength(1);
   });
 
   it("are read once for each tree the reader moves between", async () => {

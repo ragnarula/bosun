@@ -14,6 +14,8 @@ import { count } from "./threadBlocks";
 export function editsActions(api: ApiClient, id: string) {
   const path = `/sessions/${encodeURIComponent(id)}`;
   return {
+    /** Reads the working copy now, or waits for the read already running. */
+    refresh: () => api.get<SessionChanges>(`${path}/changes?refresh=true`),
     diff: (file: string) =>
       api.get<FileDiff>(
         `${path}/changes/diff?path=${encodeURIComponent(file)}`,

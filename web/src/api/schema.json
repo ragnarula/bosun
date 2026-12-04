@@ -652,6 +652,17 @@
         }
       ]
     },
+    "ChangesQuery": {
+      "description": "The query of `GET /api/v1/sessions/{id}/changes`.",
+      "properties": {
+        "refresh": {
+          "default": false,
+          "description": "Read the working copy now, or wait for the read already running,\ninstead of answering from the last read.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "Check": {
       "description": "One check run on the pull request's head commit.",
       "properties": {
@@ -3532,6 +3543,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "read_at_ms": {
+          "description": "When the control plane started the read of the working copy these\nchanges come from, in milliseconds since the unix epoch. The control\nplane answers from its last read until an agent changes the working\ncopy, so changes made outside the agents show only after a refresh.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "removed": {
           "format": "uint32",
           "minimum": 0,
@@ -3553,7 +3570,8 @@
         "has_origin",
         "not_pushed",
         "uncommitted",
-        "can_push"
+        "can_push",
+        "read_at_ms"
       ],
       "type": "object"
     },

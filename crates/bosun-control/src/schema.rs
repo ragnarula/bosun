@@ -10,6 +10,7 @@ use bosun_common::crew::SinceYouLeft;
 use bosun_common::crew::TreeCard;
 use bosun_common::decision::TreeDecisions;
 use bosun_common::edits::BranchPullRequest;
+use bosun_common::edits::ChangesQuery;
 use bosun_common::edits::DiffQuery;
 use bosun_common::edits::EditMessageRequest;
 use bosun_common::edits::OpenPullRequestRequest;
@@ -79,6 +80,7 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<UpdateDecisionRequest>();
     generator.subschema_for::<ChangeDecisionRequest>();
     generator.subschema_for::<DecisionMessageRequest>();
+    generator.subschema_for::<ChangesQuery>();
     generator.subschema_for::<DiffQuery>();
     generator.subschema_for::<EditMessageRequest>();
     generator.subschema_for::<OpenPullRequestRequest>();

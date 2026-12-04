@@ -22,6 +22,7 @@ const changes: SessionChanges = {
   not_pushed: 1,
   uncommitted: 1,
   can_push: true,
+  read_at_ms: 0,
 };
 
 describe("edits", () => {

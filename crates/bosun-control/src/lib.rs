@@ -4,6 +4,7 @@ pub mod cors;
 pub(crate) mod crew;
 mod edits;
 mod extract;
+pub mod git_state_cache;
 pub mod loops;
 pub mod mcp_client;
 pub mod mcp_manager;

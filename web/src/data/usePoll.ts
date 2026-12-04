@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useEffectEvent, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 
 export interface Polled<T> {
   /** The newest value a load returned, kept while later loads fail. */
@@ -7,6 +13,11 @@ export interface Polled<T> {
   error?: unknown;
   /** Loads again at once, keeping the value until the load answers. */
   reload: () => void;
+  /** Replaces the value with one another request read. Polling goes on, and
+   * a load that was running when the value was set is dropped, with its
+   * error, since it may have read before that request. A value set for a key
+   * the hook no longer polls is dropped. */
+  set: (data: T) => void;
 }
 
 /** Calls `load` at once and then `intervalMs` after each call finishes, while
@@ -25,6 +36,20 @@ export function usePoll<T>(
   }>({ key: null });
   const [generation, setGeneration] = useState(0);
   const reload = useCallback(() => setGeneration((old) => old + 1), []);
+  const sets = useRef(0);
+  // A `set` kept from an earlier render may answer after the key changed.
+  const currentKey = useRef(key);
+  useEffect(() => {
+    currentKey.current = key;
+  }, [key]);
+  const set = useCallback(
+    (data: T) => {
+      if (key !== currentKey.current) return;
+      sets.current += 1;
+      setState({ key, data });
+    },
+    [key],
+  );
   const loadOnce = useEffectEvent(load);
 
   useEffect(() => {
@@ -36,11 +61,12 @@ export function usePoll<T>(
     async function tick() {
       timer = undefined;
       inFlight = true;
+      const setsBefore = sets.current;
       try {
         const data = await loadOnce();
-        if (!stopped) setState({ key, data });
+        if (!stopped && sets.current === setsBefore) setState({ key, data });
       } catch (error) {
-        if (!stopped) {
+        if (!stopped && sets.current === setsBefore) {
           setState((old) => ({
             key,
             data: old.key === key ? old.data : undefined,
@@ -73,6 +99,6 @@ export function usePoll<T>(
   }, [key, intervalMs, generation]);
 
   return state.key === key && key !== null
-    ? { data: state.data, error: state.error, reload }
-    : { reload };
+    ? { data: state.data, error: state.error, reload, set }
+    : { reload, set };
 }

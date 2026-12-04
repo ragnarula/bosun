@@ -115,7 +115,7 @@ function renderPage(
                     id={id}
                     view="chat"
                     state={{ crew, live: {}, ended: false, missing: false }}
-                    changes={{ data: changes, reload: () => {} }}
+                    changes={{ data: changes, reload: () => {}, set: () => {} }}
                   />
                 }
               />

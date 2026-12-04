@@ -41,6 +41,34 @@ describe("usePoll", () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
+  it("takes a value another request read and keeps polling", async () => {
+    const load = vi.fn().mockResolvedValue("polled");
+    const { result } = renderHook(() => usePoll("trees", load, 1000));
+    await flush();
+
+    act(() => result.current.set("fresh"));
+    expect(result.current.data).toBe("fresh");
+    expect(result.current.error).toBe(undefined);
+
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toBe("polled");
+  });
+
+  it("drops a load that was running when a value was set", async () => {
+    let answer: (value: string) => void = () => {};
+    const load = vi.fn(
+      () => new Promise<string>((resolve) => (answer = resolve)),
+    );
+    const { result } = renderHook(() => usePoll("trees", load, 1000));
+    await flush();
+
+    act(() => result.current.set("fresh"));
+    answer("older");
+    await flush();
+    expect(result.current.data).toBe("fresh");
+  });
+
   it("stops while the page is hidden and loads at once when it shows", async () => {
     const load = vi.fn().mockResolvedValue("value");
     renderHook(() => usePoll("trees", load, 1000));
@@ -113,6 +141,37 @@ describe("usePoll", () => {
     await act(async () => answerOld("old value"));
 
     expect(result.current.data).toBe("new value");
+  });
+
+  it("drops a value set for a key it no longer polls", async () => {
+    const load = vi.fn((key: string) => Promise.resolve(`${key} value`));
+    const { result, rerender } = renderHook(
+      ({ key }) => usePoll(key, () => load(key), 1000),
+      { initialProps: { key: "old" } },
+    );
+    await flush();
+    const setOld = result.current.set;
+    rerender({ key: "new" });
+    act(() => setOld("old fresh"));
+    await flush();
+
+    expect(result.current.data).toBe("new value");
+  });
+
+  it("drops the error of a load that was running when a value was set", async () => {
+    let fail: (error: Error) => void = () => {};
+    const load = vi.fn(
+      () => new Promise<string>((_, reject) => (fail = reject)),
+    );
+    const { result } = renderHook(() => usePoll("trees", load, 1000));
+    await flush();
+
+    act(() => result.current.set("fresh"));
+    fail(new Error("older"));
+    await flush();
+
+    expect(result.current.data).toBe("fresh");
+    expect(result.current.error).toBeUndefined();
   });
 
   it("stops polling once unmounted", async () => {

@@ -18,8 +18,9 @@ const TREES_INTERVAL_MS = 5_000;
 const NODES_INTERVAL_MS = 15_000;
 const SETUP_INTERVAL_MS = 60_000;
 const SINCE_INTERVAL_MS = 30_000;
-// Each read of the changes runs git on the node, and each read of the pull
-// request costs up to four GitHub requests.
+// The control plane answers the changes from its last read until an agent
+// changes the working copy, and each read of the pull request costs up to
+// four GitHub requests.
 const CHANGES_INTERVAL_MS = 15_000;
 const PULL_REQUEST_INTERVAL_MS = 60_000;
 const SEARCH_DELAY_MS = 250;
@@ -107,8 +108,8 @@ export function useSecrets() {
   );
 }
 
-/** Session `id`'s changes, read from its working copy. An `id` of `null`
- * loads nothing. */
+/** Session `id`'s changes, from the control plane's last read of its working
+ * copy. An `id` of `null` loads nothing. */
 export function useChanges(id: string | null) {
   const api = useApi();
   return usePoll(

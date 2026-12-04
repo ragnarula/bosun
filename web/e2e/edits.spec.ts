@@ -28,6 +28,7 @@ const changes = {
   not_pushed: 1,
   uncommitted: 1,
   can_push: true,
+  read_at_ms: Date.now(),
 };
 
 const pullRequest = {

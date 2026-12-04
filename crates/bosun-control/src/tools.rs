@@ -28,6 +28,8 @@ use tokio::sync::mpsc;
 use tracing::debug;
 use tracing::warn;
 
+use crate::git_state_cache::GitStateCache;
+use crate::git_state_cache::WorkingCopy;
 use crate::tunnel::TunnelError;
 use crate::tunnel::TunnelRegistry;
 
@@ -38,6 +40,8 @@ use crate::tunnel::TunnelRegistry;
 pub struct TunnelToolExecutor {
     pub tunnels: Arc<TunnelRegistry>,
     pub store: Store,
+    /// Marked stale when a call may have changed the session's working copy.
+    pub git_states: Arc<GitStateCache>,
 }
 
 impl ToolExecutor for TunnelToolExecutor {
@@ -51,7 +55,20 @@ impl ToolExecutor for TunnelToolExecutor {
     ) -> Pin<Box<dyn Future<Output = Result<ToolOutcome, ToolError>> + Send>> {
         let tunnels = self.tunnels.clone();
         let store = self.store.clone();
+        let git_states = self.git_states.clone();
         Box::pin(async move {
+            // The guard marks the working copy when the call ends, fails, or
+            // is dropped by an interrupt, since each may have changed files.
+            let _changed = if WORKING_COPY_TOOLS.contains(&name.as_str()) {
+                store
+                    .get_session(&session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|session| git_states.agent_change_guard(WorkingCopy::of(&session)))
+            } else {
+                None
+            };
             Ok(call_tool(
                 &tunnels,
                 &store,
@@ -110,6 +127,9 @@ pub async fn call_executor(
     )
     .await
 }
+
+/// The model's tools that can change files in the working copy.
+const WORKING_COPY_TOOLS: &[&str] = &["shell", "file_write", "edit"];
 
 /// The tools whose `secrets` argument a model's call may use.
 const MODEL_SECRET_TOOLS: &[&str] = &["shell"];
@@ -375,6 +395,9 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::git_state_cache::Freshness;
+    use crate::git_state_cache::MIN_READ_INTERVAL;
+    use crate::git_state_cache::tests::git_read;
 
     /// A node side that speaks the typed tool protocol. It reads each opened
     /// connection's operation and answers with canned frames, recording
@@ -474,6 +497,10 @@ mod tests {
                                 .await;
                                 Some(ToolMsg::Done { exit_code })
                             }
+                            "edit" if args["hang"] == true => {
+                                std::future::pending::<()>().await;
+                                None
+                            }
                             "git_push" => Some(ToolMsg::Result {
                                 content: json!({ "env": env.0.keys().collect::<Vec<_>>() }),
                             }),
@@ -508,12 +535,69 @@ mod tests {
             TunnelToolExecutor {
                 tunnels: Arc::new(tunnels),
                 store,
+                git_states: Arc::default(),
             },
             session_id,
             node,
             cancels,
             permissions,
         )
+    }
+
+    /// Whether the cached git state of the stub node's working copy is read
+    /// again once the interval has passed after a call to `tool` with
+    /// `args`, which is dropped if it has not answered within 200 ms.
+    async fn a_call_marks_the_git_state_stale(tool: &str, args: Value) -> bool {
+        let (executor, session_id, node, _cancels, _permissions) = stub_node().await;
+        let copy = WorkingCopy {
+            node,
+            dir: "/work".into(),
+        };
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, ()>(git_read(0))
+        };
+        let t0 = std::time::Instant::now();
+        let cached = Freshness::Cached;
+        let git_states = executor.git_states.clone();
+        git_states
+            .read(copy.clone(), t0, cached, read())
+            .await
+            .unwrap();
+
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+        let call = executor.call(session_id, "run-1".into(), tool.into(), args, delta_tx);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), call).await;
+        let due = t0 + MIN_READ_INTERVAL;
+        git_states.read(copy, due, cached, read()).await.unwrap();
+        reads.load(std::sync::atomic::Ordering::SeqCst) == 2
+    }
+
+    #[tokio::test]
+    async fn a_writing_call_marks_the_working_copys_git_state_stale() {
+        for tool in ["shell", "file_write", "edit"] {
+            assert!(
+                a_call_marks_the_git_state_stale(tool, json!({})).await,
+                "{tool}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_writing_call_marks_the_working_copys_git_state_stale() {
+        let hangs = json!({ "hang": true });
+        assert!(a_call_marks_the_git_state_stale("edit", hangs).await);
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_leaves_the_working_copys_git_state_current() {
+        for tool in ["file_read", "grep", "glob", "history_read", "echo"] {
+            assert!(
+                !a_call_marks_the_git_state_stale(tool, json!({})).await,
+                "{tool}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -862,6 +946,7 @@ mod tests {
         let executor = TunnelToolExecutor {
             tunnels: Arc::new(TunnelRegistry::new()),
             store,
+            git_states: Arc::default(),
         };
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 

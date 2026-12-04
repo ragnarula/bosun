@@ -54,10 +54,15 @@ pub struct SessionChanges {
     pub uncommitted: u32,
     /// Whether Push can run: the working copy has an `origin` and a branch.
     pub can_push: bool,
+    /// When the control plane started the read of the working copy these
+    /// changes come from, in milliseconds since the unix epoch. The control
+    /// plane answers from its last read until an agent changes the working
+    /// copy, so changes made outside the agents show only after a refresh.
+    pub read_at_ms: u64,
 }
 
 impl SessionChanges {
-    pub fn from_git_state(state: GitState) -> Self {
+    pub fn from_git_state(state: &GitState, read_at_ms: u64) -> Self {
         let has_origin = state.origin.is_some();
         let not_pushed = if has_origin {
             state.commits.iter().filter(|c| !c.pushed).count() as u32
@@ -77,10 +82,11 @@ impl SessionChanges {
             removed: state.files.iter().map(|file| file.removed).sum(),
             uncommitted: state.dirty.len() as u32,
             not_pushed,
-            branch: state.branch,
-            main_ref: state.main_ref,
-            files: state.files,
-            commits: state.commits,
+            branch: state.branch.clone(),
+            main_ref: state.main_ref.clone(),
+            files: state.files.clone(),
+            commits: state.commits.clone(),
+            read_at_ms,
         }
     }
 }
@@ -195,6 +201,15 @@ pub struct PushResult {
     pub output: String,
 }
 
+/// The query of `GET /api/v1/sessions/{id}/changes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangesQuery {
+    /// Read the working copy now, or wait for the read already running,
+    /// instead of answering from the last read.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
 /// The query of `GET /api/v1/sessions/{id}/changes/diff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffQuery {
@@ -271,7 +286,7 @@ mod tests {
 
     #[test]
     fn changes_list_the_commits_and_files_with_their_totals() {
-        let changes = SessionChanges::from_git_state(git_state());
+        let changes = SessionChanges::from_git_state(&git_state(), 0);
         assert_eq!(changes.branch.as_deref(), Some("fix/heartbeat"));
         assert_eq!((changes.added, changes.removed), (119, 31));
         assert_eq!(
@@ -291,39 +306,39 @@ mod tests {
     fn a_copy_with_no_origin_or_no_branch_cannot_push() {
         let mut no_origin = git_state();
         no_origin.origin = None;
-        assert!(!SessionChanges::from_git_state(no_origin).can_push);
+        assert!(!SessionChanges::from_git_state(&no_origin, 0).can_push);
         let mut detached = git_state();
         detached.branch = None;
-        assert!(!SessionChanges::from_git_state(detached).can_push);
+        assert!(!SessionChanges::from_git_state(&detached, 0).can_push);
     }
 
     #[test]
     fn a_copy_with_no_origin_has_nothing_to_push() {
         let mut no_origin = git_state();
         no_origin.origin = None;
-        let changes = SessionChanges::from_git_state(no_origin);
+        let changes = SessionChanges::from_git_state(&no_origin, 0);
         assert_eq!(changes.not_pushed, 0);
         assert!(!changes.has_origin);
-        assert!(SessionChanges::from_git_state(git_state()).has_origin);
+        assert!(SessionChanges::from_git_state(&git_state(), 0).has_origin);
     }
 
     #[test]
     fn changes_say_what_they_are_counted_from() {
         assert_eq!(
-            SessionChanges::from_git_state(git_state()).base,
+            SessionChanges::from_git_state(&git_state(), 0).base,
             ChangesBase::ForkPoint
         );
         let mut no_fork = git_state();
         no_fork.fork = None;
         assert_eq!(
-            SessionChanges::from_git_state(no_fork).base,
+            SessionChanges::from_git_state(&no_fork, 0).base,
             ChangesBase::WholeHistory
         );
         let mut no_commits = git_state();
         no_commits.fork = None;
         no_commits.head = None;
         assert_eq!(
-            SessionChanges::from_git_state(no_commits).base,
+            SessionChanges::from_git_state(&no_commits, 0).base,
             ChangesBase::NoCommits
         );
     }
