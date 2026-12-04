@@ -7,6 +7,7 @@ import { Composer } from "../session/Composer";
 import { DecisionsLink } from "../session/DecisionsLink";
 import { DecisionsView } from "../session/DecisionsView";
 import { EditsView } from "../session/EditsView";
+import { FollowEnd } from "../session/FollowEnd";
 import { openQuestion } from "../session/openQuestion";
 import { LogView } from "../session/LogView";
 import { SessionHeader } from "../session/SessionHeader";
@@ -73,17 +74,25 @@ export function SessionPage({
             ) : (
               <section aria-label="Chat with the lead" className={styles.chat}>
                 <DecisionsLink rootId={root.id} decisions={crew.decisions} />
-                <Thread
-                  crew={crew}
-                  live={live}
-                  memberId={crew.root_id}
-                  hiddenId={question?.id}
-                />
-                {ended ? (
-                  <p className={styles.note}>This session has ended.</p>
-                ) : (
-                  <Composer crew={crew} />
-                )}
+                <FollowEnd
+                  dock={
+                    ended
+                      ? undefined
+                      : (jumpToEnd) => (
+                          <Composer crew={crew} onSend={jumpToEnd} />
+                        )
+                  }
+                >
+                  <Thread
+                    crew={crew}
+                    live={live}
+                    memberId={crew.root_id}
+                    hiddenId={question?.id}
+                  />
+                  {ended && (
+                    <p className={styles.note}>This session has ended.</p>
+                  )}
+                </FollowEnd>
               </section>
             )}
           </>

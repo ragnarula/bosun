@@ -1,0 +1,45 @@
+/* The content and the dock lay out as if they were children of the parent. */
+.follow {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+}
+
+/* Focus lands on the transcript only after a jump without a message box. */
+.follow:focus {
+  outline: none;
+}
+
+.content {
+  display: contents;
+}
+
+.dock {
+  position: sticky;
+  bottom: calc(
+    var(--tab-bar-height) + env(safe-area-inset-bottom) + var(--space-2)
+  );
+}
+
+@media (min-width: 900px) {
+  .dock {
+    bottom: var(--space-4);
+  }
+}
+
+.jump {
+  position: absolute;
+  bottom: calc(100% + var(--space-2));
+  left: 50%;
+  transform: translateX(-50%);
+  min-height: var(--touch-target);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: 22px;
+  background: var(--color-surface);
+  box-shadow: 0 6px 20px rgb(18 22 28 / 8%);
+  color: var(--color-text);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}

@@ -5,6 +5,7 @@ import { paths } from "../routes";
 import { StatusDot } from "../shell/StatusDot";
 import { TopBar } from "../shell/TopBar";
 import styles from "./AgentScreen.module.css";
+import { FollowEnd } from "./FollowEnd";
 import { LogView } from "./LogView";
 import { Thread } from "./Thread";
 import { ViewSwitch, type ThreadOrLog } from "./ViewSwitch";
@@ -44,7 +45,9 @@ export function AgentScreen({
         </header>
         {shown === "thread" ? (
           <section aria-label={`Thread of ${agent.name}`}>
-            <Thread crew={crew} live={live} memberId={agent.id} />
+            <FollowEnd>
+              <Thread crew={crew} live={live} memberId={agent.id} />
+            </FollowEnd>
           </section>
         ) : (
           <LogView sessionId={agent.id} />

@@ -3,6 +3,7 @@ import { openStream, type FrameHandlers } from "../api/stream";
 import type { HistoryPage, SessionEventsFrame } from "../api/types";
 import { useApi, usePlatform } from "../platform/context";
 import { describeEvent } from "./describeEvent";
+import { FollowEnd } from "./FollowEnd";
 import styles from "./LogView.module.css";
 import {
   canLoadEarlier,
@@ -68,41 +69,43 @@ export function LogView({ sessionId }: { sessionId: string }) {
 
   return (
     <section aria-label="Log" className={styles.log}>
-      {canLoadEarlier(state) && (
-        <button
-          type="button"
-          className={styles.earlier}
-          disabled={loading}
-          onClick={() => void loadEarlier()}
-        >
-          {loading ? "Loading…" : "Load earlier events"}
-        </button>
-      )}
-      {error && <p role="alert">{error}</p>}
-      <ol className={styles.lines}>
-        {state.events.map(({ seq, event }) => {
-          const { label, text } = describeEvent(event);
-          return (
-            <li key={seq} className={styles.line}>
-              <span className={styles.time}>
-                {clock("at_ms" in event ? event.at_ms : undefined)}
-              </span>
-              <span className={styles.label}>{label}</span>
-              <span className={styles.text}>{text}</span>
-            </li>
-          );
-        })}
-        {state.live && (
-          <li className={styles.line}>
-            <span className={styles.time} />
-            <span className={styles.label}>writing</span>
-            <span className={styles.text}>{state.live}</span>
-          </li>
+      <FollowEnd>
+        {canLoadEarlier(state) && (
+          <button
+            type="button"
+            className={styles.earlier}
+            disabled={loading}
+            onClick={() => void loadEarlier()}
+          >
+            {loading ? "Loading…" : "Load earlier events"}
+          </button>
         )}
-      </ol>
-      {state.events.length === 0 && !state.live && (
-        <p className={styles.empty}>No events yet.</p>
-      )}
+        {error && <p role="alert">{error}</p>}
+        <ol className={styles.lines}>
+          {state.events.map(({ seq, event }) => {
+            const { label, text } = describeEvent(event);
+            return (
+              <li key={seq} className={styles.line}>
+                <span className={styles.time}>
+                  {clock("at_ms" in event ? event.at_ms : undefined)}
+                </span>
+                <span className={styles.label}>{label}</span>
+                <span className={styles.text}>{text}</span>
+              </li>
+            );
+          })}
+          {state.live && (
+            <li className={styles.line}>
+              <span className={styles.time} />
+              <span className={styles.label}>writing</span>
+              <span className={styles.text}>{state.live}</span>
+            </li>
+          )}
+        </ol>
+        {state.events.length === 0 && !state.live && (
+          <p className={styles.empty}>No events yet.</p>
+        )}
+      </FollowEnd>
     </section>
   );
 }

@@ -8,8 +8,15 @@ import { openQuestion, type QuestionItem } from "./openQuestion";
 import { PartCount, RecommendedMark } from "./QuestionParts";
 
 /** Where the reader writes to the lead. While the lead asks the reader a
- * question, it is the question with its options. */
-export function Composer({ crew }: { crew: CrewView }) {
+ * question, it is the question with its options. `onSend` runs as the reader
+ * sends a message or an answer. */
+export function Composer({
+  crew,
+  onSend,
+}: {
+  crew: CrewView;
+  onSend?: () => void;
+}) {
   const question = openQuestion(crew);
   // The stream closes the question a moment after the answer is sent; until
   // then the card stays closed for the question already answered.
@@ -20,14 +27,21 @@ export function Composer({ crew }: { crew: CrewView }) {
         key={question.id}
         crew={crew}
         question={question}
+        onSend={onSend}
         onDone={() => setAnswered(question.id)}
       />
     );
   }
-  return <MessageBox rootId={crew.root_id} />;
+  return <MessageBox rootId={crew.root_id} onSend={onSend} />;
 }
 
-function MessageBox({ rootId }: { rootId: string }) {
+function MessageBox({
+  rootId,
+  onSend,
+}: {
+  rootId: string;
+  onSend?: () => void;
+}) {
   const api = useApi();
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
@@ -36,6 +50,7 @@ function MessageBox({ rootId }: { rootId: string }) {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (sending || text.trim() === "") return;
+    onSend?.();
     setSending(true);
     setError(undefined);
     try {
@@ -100,10 +115,12 @@ function readerAnswer(choice: Choice, question: number): ReaderAnswer | null {
 function QuestionCard({
   crew,
   question,
+  onSend,
   onDone,
 }: {
   crew: CrewView;
   question: QuestionItem;
+  onSend?: () => void;
   onDone: () => void;
 }) {
   const api = useApi();
@@ -146,6 +163,7 @@ function QuestionCard({
       onSubmit={(event) => {
         event.preventDefault();
         if (complete) {
+          onSend?.();
           void act(() =>
             actions.answer(answers.filter((answer) => answer !== null)),
           );
