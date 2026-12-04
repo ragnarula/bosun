@@ -1,6 +1,7 @@
 import { useOutletContext } from "react-router";
-import type { NodeHealth, TreeCard } from "../api/types";
+import type { NodeHealth, SessionChanges, TreeCard } from "../api/types";
 import type { CrewStream } from "../data/useCrew";
+import type { Polled } from "../data/usePoll";
 
 /** What `AppShell` polls and streams, shared with the screen it shows so the
  * screen does not open the same routes again. `undefined` means not loaded
@@ -8,16 +9,18 @@ import type { CrewStream } from "../data/useCrew";
 export interface ShellData {
   trees: TreeCard[] | undefined;
   nodes: NodeHealth[] | undefined;
-  /** The crew of the open session's tree, from its stream. */
+  /** The crew of the open session's tree, from its stream, and its root's
+   * changes. */
   openCrew: OpenCrew;
 }
 
-/** The tree whose crew stream is open, and what it has sent. */
+/** What the open session's tree has sent on its crew stream. */
 export interface OpenCrew {
-  /** The id the stream was opened with: the tree's root once the trees
-   * are loaded, else the open session. `null` when no session is open. */
-  streamId: string | null;
   state: CrewStream;
+  /** The working copy's changes of the crew's root, read once per interval
+   * for the header, the sidebar and Edits, because each read runs git on the
+   * node. Nothing is read until the crew names its root. */
+  changes: Polled<SessionChanges>;
 }
 
 export function useShellData(): ShellData {

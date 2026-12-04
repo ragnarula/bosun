@@ -15,7 +15,8 @@ import type {
   Member,
   SessionChanges,
 } from "../api/types";
-import { useChanges, usePullRequest } from "../data/queries";
+import { usePullRequest } from "../data/queries";
+import type { Polled } from "../data/usePoll";
 import { useApi } from "../platform/context";
 import { paths } from "../routes";
 import { useAction } from "../setup/useAction";
@@ -44,11 +45,17 @@ const CHECK_DOTS = {
 } as const;
 
 /** The root's working copy against the main branch: the counts, the checks,
- * Push and Open PR, each file's diff and a chat about it, and the commits. */
-export function EditsView({ root }: { root: Member }) {
+ * Push and Open PR, each file's diff and a chat about it, and the commits.
+ * `changes` is the root's changes, read by the caller. */
+export function EditsView({
+  root,
+  changes,
+}: {
+  root: Member;
+  changes: Polled<SessionChanges>;
+}) {
   const api = useApi();
   const actions = editsActions(api, root.id);
-  const changes = useChanges(root.id);
   const pullRequest = usePullRequest(root.id);
   const { busy, error, run } = useAction(() => {
     changes.reload();

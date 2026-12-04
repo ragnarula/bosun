@@ -15,6 +15,7 @@ import type {
   FileDiff,
   SessionChanges,
 } from "../api/types";
+import { useChanges } from "../data/queries";
 import { PlatformContext } from "../platform/context";
 import { json, stubFetch, type Call } from "../testing/fakeFetch";
 import { member, testPlatform } from "../testing/fixtures";
@@ -113,13 +114,20 @@ function answer(
   };
 }
 
+function ReadChanges() {
+  return (
+    <EditsView
+      root={member("root", { summary: "Add retry with backoff" })}
+      changes={useChanges("root")}
+    />
+  );
+}
+
 function renderView() {
   render(
     <PlatformContext value={testPlatform}>
       <MemoryRouter>
-        <EditsView
-          root={member("root", { summary: "Add retry with backoff" })}
-        />
+        <ReadChanges />
       </MemoryRouter>
     </PlatformContext>,
   );

@@ -1,7 +1,9 @@
 import type {
+  ChangedFile,
   Decision,
   Member,
   NodeHealth,
+  SessionChanges,
   TreeCard,
   TreeDecisions,
 } from "../api/types";
@@ -124,3 +126,28 @@ export const keptMoves = {
   can_keep: false,
   can_change: true,
 } as const;
+
+/** A working copy on a branch with `files` changed and nothing committed. */
+export function sessionChanges(files: ChangedFile[]): SessionChanges {
+  return {
+    branch: "work",
+    main_ref: "origin/main",
+    base: "no_commits",
+    has_origin: true,
+    added: files.reduce((sum, file) => sum + file.added, 0),
+    removed: files.reduce((sum, file) => sum + file.removed, 0),
+    files,
+    commits: [],
+    not_pushed: 0,
+    uncommitted: files.length,
+    can_push: true,
+  };
+}
+
+export function changedFile(
+  path: string,
+  added: number,
+  removed: number,
+): ChangedFile {
+  return { path, op: "edited", added, removed, uncommitted: true };
+}

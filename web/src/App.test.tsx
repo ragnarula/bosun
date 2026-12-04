@@ -1,12 +1,29 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { PlatformContext } from "./platform/context";
 import { FakeEventSource } from "./testing/fakeEventSource";
 import type { Platform } from "./platform/platform";
-import { member, testPlatform, tree } from "./testing/fixtures";
+import type { Member } from "./api/types";
+import { json, stubFetch, type Call } from "./testing/fakeFetch";
+import {
+  changedFile,
+  member,
+  noDecisions,
+  sessionChanges,
+  testPlatform,
+  tree,
+} from "./testing/fixtures";
 
 function renderAt(path: string, platform: Platform = testPlatform) {
   render(
@@ -19,6 +36,7 @@ function renderAt(path: string, platform: Platform = testPlatform) {
 }
 
 beforeEach(() => {
+  FakeEventSource.created = [];
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
     "fetch",
@@ -75,5 +93,82 @@ describe("the app badge", () => {
       setBadge: (count) => void badges.push(count),
     });
     await waitFor(() => expect(badges.at(-1)).toBe(2));
+  });
+});
+
+function crewOf(root: Member) {
+  return JSON.stringify({
+    root_id: root.id,
+    decisions: noDecisions,
+    cost: 0,
+    members: [root],
+    items: [],
+    tasks: [],
+    files: [],
+  });
+}
+
+function changesCalls(calls: Call[], id: string) {
+  return calls.filter((call) => call.path === `/sessions/${id}/changes`);
+}
+
+describe("the open tree's changes", () => {
+  const a = member("a", { summary: "Build the service" });
+  const b = member("b", { summary: "Fix the tests" });
+  const changes = {
+    a: sessionChanges([
+      changedFile("src/a.rs", 690, 0),
+      changedFile("src/b.rs", 4, 0),
+    ]),
+    b: sessionChanges([changedFile("src/c.rs", 5, 2)]),
+  };
+
+  function stubServer() {
+    return stubFetch((call) => {
+      if (call.path === "/trees") return json([tree(a), tree(b)]);
+      if (call.path === "/sessions/a/changes") return json(changes.a);
+      if (call.path === "/sessions/b/changes") return json(changes.b);
+      return json([]);
+    });
+  }
+
+  async function sidebarRow(name: RegExp) {
+    const sidebar = await screen.findByRole("navigation", { name: "Sessions" });
+    return within(sidebar).findByRole("link", { name });
+  }
+
+  it("are read once for the header, the sidebar and Edits", async () => {
+    const calls = stubServer();
+    renderAt("/work/s/a/edits");
+    // The trees answer before the crew's snapshot, as on a direct load.
+    await sidebarRow(/Build the service/);
+    act(() => FakeEventSource.last().emit("snapshot", crewOf(a)));
+
+    const header = await screen.findByRole("link", {
+      name: "+694 −0 in 2 files",
+    });
+    expect(header.getAttribute("href")).toBe("/work/s/a/edits");
+    const sidebar = screen.getByRole("navigation", { name: "Sessions" });
+    expect(
+      within(sidebar).getByRole("button", { name: /Edits \+694 −0/ }),
+    ).toBeTruthy();
+    const edits = screen.getByRole("region", { name: "Edits" });
+    expect(within(edits).getByText(/in 2 files/)).toBeTruthy();
+    expect(changesCalls(calls, "a")).toHaveLength(1);
+  });
+
+  it("are read once for each tree the reader moves between", async () => {
+    const calls = stubServer();
+    renderAt("/work/s/a");
+    await sidebarRow(/Build the service/);
+    act(() => FakeEventSource.last().emit("snapshot", crewOf(a)));
+    await screen.findByRole("link", { name: "+694 −0 in 2 files" });
+
+    fireEvent.click(await sidebarRow(/Fix the tests/));
+    act(() => FakeEventSource.last().emit("snapshot", crewOf(b)));
+    await screen.findByRole("link", { name: "+5 −2 in 1 file" });
+
+    expect(changesCalls(calls, "a")).toHaveLength(1);
+    expect(changesCalls(calls, "b")).toHaveLength(1);
   });
 });

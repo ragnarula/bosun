@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, NavLink, useMatch } from "react-router";
-import type { FileChange, NodeHealth, TreeCard } from "../api/types";
-import { useCrewSnapshot, useTreeSearch } from "../data/queries";
+import type { ChangedFile, NodeHealth, TreeCard } from "../api/types";
+import { useChanges, useTreeSearch } from "../data/queries";
 import { usePlatform } from "../platform/context";
 import { paths, patterns } from "../routes";
 import { Disclosure } from "./Disclosure";
@@ -148,24 +148,29 @@ function TreeRow({ tree, openCrew }: { tree: TreeCard; openCrew: OpenCrew }) {
           <span className="visually-hidden">{tree.root.status.word}</span>
         </NavLink>
       </div>
-      {open && <TreeDetails tree={tree} openCrew={openCrew} />}
+      {open && (
+        <TreeDetails tree={tree} isCurrent={isCurrent} openCrew={openCrew} />
+      )}
     </div>
   );
 }
 
 function TreeDetails({
   tree,
+  isCurrent,
   openCrew,
 }: {
   tree: TreeCard;
+  /** Whether the tree holds the open session. */
+  isCurrent: boolean;
   openCrew: OpenCrew;
 }) {
   const onEdits = useMatch(patterns.edits)?.params.id === tree.root.id;
-  // The open tree's crew comes from the shell's stream; any other tree the
-  // reader opens here is polled.
-  const streamed = openCrew.streamId === tree.root.id;
-  const polled = useCrewSnapshot(streamed ? null : tree.root.id);
-  const crew = streamed ? openCrew.state.crew : polled.data;
+  // The open tree's changes come from the shell, and show nothing while its
+  // crew loads. An expanded tree that is not open reads its working copy's
+  // changes itself: one git call on its node per interval.
+  const polled = useChanges(isCurrent ? null : tree.root.id);
+  const changes = isCurrent ? openCrew.changes.data : polled.data;
   const agents = tree.members.filter((member) => member.id !== tree.root.id);
   const active = agents.filter(
     (agent) => agent.status.state === "working",
@@ -193,25 +198,25 @@ function TreeDetails({
           </NavLink>
         ))}
       </Disclosure>
-      {crew && (
+      {changes && (
         <Disclosure
           key={String(onEdits)}
           label="Edits"
-          note={crew.files.length > 0 ? lineCounts(crew.files) : undefined}
+          note={changes.files.length > 0 ? lineCounts(changes) : undefined}
           initiallyOpen={onEdits}
         >
-          {crew.files.length === 0 && (
+          {changes.files.length === 0 && (
             <span className={styles.empty}>No edits</span>
           )}
-          <FileList rootId={tree.root.id} files={crew.files} />
+          <FileList rootId={tree.root.id} files={changes.files} />
         </Disclosure>
       )}
     </div>
   );
 }
 
-function FileList({ rootId, files }: { rootId: string; files: FileChange[] }) {
-  const byDir = new Map<string, FileChange[]>();
+function FileList({ rootId, files }: { rootId: string; files: ChangedFile[] }) {
+  const byDir = new Map<string, ChangedFile[]>();
   for (const file of files) {
     const dir = file.path.slice(0, file.path.lastIndexOf("/") + 1);
     byDir.set(dir, [...(byDir.get(dir) ?? []), file]);
@@ -226,16 +231,9 @@ function FileList({ rootId, files }: { rootId: string; files: FileChange[] }) {
           title={file.path}
           className={dir ? `${styles.file} ${styles.inDir}` : styles.file}
         >
-          <span className={styles.title}>{file.path.slice(dir.length)}</span>
-          {file.lines && (
-            <>
-              {" "}
-              <span className={styles.added}>
-                +{Number(file.lines[0])}
-              </span>{" "}
-              <span className={styles.removed}>−{Number(file.lines[1])}</span>
-            </>
-          )}
+          <span className={styles.title}>{file.path.slice(dir.length)}</span>{" "}
+          <span className={styles.added}>+{file.added}</span>{" "}
+          <span className={styles.removed}>−{file.removed}</span>
         </Link>
       ))}
     </div>

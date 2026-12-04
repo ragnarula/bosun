@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useParams } from "react-router";
+import type { SessionChanges } from "../api/types";
 import type { CrewStream } from "../data/useCrew";
+import type { Polled } from "../data/usePoll";
 import type { SessionView } from "../routes";
 import { AgentScreen } from "../session/AgentScreen";
 import { Composer } from "../session/Composer";
@@ -26,19 +28,30 @@ const VIEW_TITLES: Record<SessionView, string> = {
 export function SessionScreen({ view }: { view: SessionView }) {
   const { id = "" } = useParams();
   const { openCrew } = useShellData();
-  return <SessionPage key={id} id={id} view={view} state={openCrew.state} />;
+  return (
+    <SessionPage
+      key={id}
+      id={id}
+      view={view}
+      state={openCrew.state}
+      changes={openCrew.changes}
+    />
+  );
 }
 
 /** Session `id` of the crew `state` holds: the lead's header, chat and
- * composer for the root, or an agent's screen for a child. */
+ * composer for the root, or an agent's screen for a child. `changes` is the
+ * root's working copy. */
 export function SessionPage({
   id,
   view,
   state,
+  changes,
 }: {
   id: string;
   view: SessionView;
   state: CrewStream;
+  changes: Polled<SessionChanges>;
 }) {
   const [shown, setShown] = useState<ThreadOrLog>("thread");
   const { crew, live, ended, missing } = state;
@@ -60,12 +73,12 @@ export function SessionPage({
   const question = openQuestion(crew);
   return (
     <>
-      <SessionHeader crew={crew} root={root} />
+      <SessionHeader crew={crew} root={root} changes={changes.data} />
       <div className={styles.page}>
         {view === "decisions" ? (
           <DecisionsView crew={crew} />
         ) : view === "edits" ? (
-          <EditsView root={root} />
+          <EditsView root={root} changes={changes} />
         ) : (
           <>
             <ViewSwitch shown={shown} onShow={setShown} />

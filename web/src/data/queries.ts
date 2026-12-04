@@ -1,7 +1,6 @@
 import { useState } from "react";
 import type {
   BranchPullRequest,
-  CrewView,
   McpServer,
   NodeHealth,
   PersonaSummary,
@@ -17,7 +16,6 @@ import { usePoll } from "./usePoll";
 
 const TREES_INTERVAL_MS = 5_000;
 const NODES_INTERVAL_MS = 15_000;
-const CREW_INTERVAL_MS = 5_000;
 const SETUP_INTERVAL_MS = 60_000;
 const SINCE_INTERVAL_MS = 30_000;
 // Each read of the changes runs git on the node, and each read of the pull
@@ -73,18 +71,6 @@ export function useNodes() {
   );
 }
 
-/** The crew of a tree whose stream is not open. A `rootId` of `null` loads
- * nothing. */
-export function useCrewSnapshot(rootId: string | null) {
-  const api = useApi();
-  return usePoll(
-    rootId === null ? null : `crew:${rootId}`,
-    () =>
-      api.get<CrewView>(`/sessions/${encodeURIComponent(rootId ?? "")}/crew`),
-    CREW_INTERVAL_MS,
-  );
-}
-
 export function usePersonas() {
   const api = useApi();
   return usePoll(
@@ -121,13 +107,16 @@ export function useSecrets() {
   );
 }
 
-/** Session `id`'s changes, read from its working copy. */
-export function useChanges(id: string) {
+/** Session `id`'s changes, read from its working copy. An `id` of `null`
+ * loads nothing. */
+export function useChanges(id: string | null) {
   const api = useApi();
   return usePoll(
-    `changes:${id}`,
+    id === null ? null : `changes:${id}`,
     () =>
-      api.get<SessionChanges>(`/sessions/${encodeURIComponent(id)}/changes`),
+      api.get<SessionChanges>(
+        `/sessions/${encodeURIComponent(id ?? "")}/changes`,
+      ),
     CHANGES_INTERVAL_MS,
   );
 }

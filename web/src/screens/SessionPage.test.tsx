@@ -10,13 +10,15 @@ import {
 import { MemoryRouter, Route, Routes, useParams } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
-import type { CrewView, Item } from "../api/types";
+import type { CrewView, Item, SessionChanges } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { FakeEventSource } from "../testing/fakeEventSource";
 import {
+  changedFile,
   decision,
   member,
   noDecisions,
+  sessionChanges,
   testPlatform,
 } from "../testing/fixtures";
 import { SessionPage } from "./SessionScreen";
@@ -94,7 +96,12 @@ function Opened({ page }: { page: ReactNode }) {
   return id === "forked" ? <p>Opened {id}</p> : page;
 }
 
-function renderPage(id: string, crew: CrewView, platform = testPlatform) {
+function renderPage(
+  id: string,
+  crew: CrewView,
+  platform = testPlatform,
+  changes?: SessionChanges,
+) {
   render(
     <PlatformContext value={platform}>
       <MemoryRouter initialEntries={[`/work/s/${id}`]}>
@@ -108,6 +115,7 @@ function renderPage(id: string, crew: CrewView, platform = testPlatform) {
                     id={id}
                     view="chat"
                     state={{ crew, live: {}, ended: false, missing: false }}
+                    changes={{ data: changes, reload: () => {} }}
                   />
                 }
               />
@@ -241,6 +249,37 @@ describe("SessionPage", () => {
 
     expect(screen.getByText("$1.50")).toBeTruthy();
     expect(screen.getByText(/1 subagent active/)).toBeTruthy();
+  });
+
+  it("counts the working copy's changes in the header, linked to Edits", () => {
+    renderPage(
+      "root",
+      crewOf(),
+      testPlatform,
+      sessionChanges([changedFile("a.rs", 690, 0), changedFile("b.rs", 4, 0)]),
+    );
+
+    const fact = screen.getByRole("link", { name: "+694 −0 in 2 files" });
+    expect(fact.getAttribute("href")).toBe("/work/s/root/edits");
+  });
+
+  it("counts no edits in the header from the agents' own file edits", () => {
+    renderPage(
+      "root",
+      crewOf({
+        files: [
+          {
+            path: "a.rs",
+            by: "root",
+            op: "edited",
+            lines: [3, 1],
+            diff: { lines: [], more: 0 },
+          },
+        ],
+      }),
+    );
+
+    expect(screen.queryByRole("link", { name: /in 1 file/ })).toBeNull();
   });
 
   it("shows a child's own thread, read-only, with a link to the lead", () => {

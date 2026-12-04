@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Outlet, useMatch } from "react-router";
 import type { TreeCard } from "../api/types";
-import { useNodes, useTrees } from "../data/queries";
+import { useChanges, useNodes, useTrees } from "../data/queries";
 import { useCrew } from "../data/useCrew";
 import { useMediaQuery } from "../data/useMediaQuery";
 import { usePlatform } from "../platform/context";
@@ -23,11 +23,13 @@ export function AppShell() {
   const { data: nodes } = useNodes();
   const laptop = useMediaQuery(LAPTOP);
   const treesFailed = trees.error !== undefined;
-  // The shell holds the open tree's one crew stream, which the sidebar and
-  // the session screen share.
+  // The shell holds the open tree's one crew stream and one read of its
+  // changes, which the sidebar and the session screen share.
   const openId = useMatch(patterns.anySessionView)?.params.id ?? null;
   const streamId = openId && rootOf(trees.data, openId);
-  const openCrew: OpenCrew = { streamId, state: useCrew(streamId) };
+  const state = useCrew(streamId);
+  const changes = useChanges(state.crew?.root_id ?? null);
+  const openCrew: OpenCrew = { state, changes };
   useBadge(trees.data);
   useSeenOnLeave(useMatch(patterns.work) !== null);
   return (

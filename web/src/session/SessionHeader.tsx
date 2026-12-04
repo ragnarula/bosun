@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, NavLink, useNavigate } from "react-router";
-import type { CrewView, Member } from "../api/types";
+import type { CrewView, Member, SessionChanges } from "../api/types";
 import { usePersonas } from "../data/queries";
 import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
@@ -23,9 +23,12 @@ const END_QUESTION =
 export function SessionHeader({
   crew,
   root,
+  changes,
 }: {
   crew: CrewView;
   root: Member;
+  /** `undefined` until the working copy has been read once. */
+  changes: SessionChanges | undefined;
 }) {
   const api = useApi();
   const { confirm } = usePlatform();
@@ -206,7 +209,7 @@ export function SessionHeader({
             {root.node}:{root.dir}
           </span>
         </div>
-        <Facts crew={crew} root={root} />
+        <Facts crew={crew} root={root} changes={changes} />
       </div>
       {error && (
         <p role="alert" className={styles.error}>
@@ -232,7 +235,15 @@ export function SessionHeader({
   );
 }
 
-function Facts({ crew, root }: { crew: CrewView; root: Member }) {
+function Facts({
+  crew,
+  root,
+  changes,
+}: {
+  crew: CrewView;
+  root: Member;
+  changes: SessionChanges | undefined;
+}) {
   const done = crew.tasks.filter((task) => task.status === "done").length;
   const now = useNow(MINUTE_MS);
   // A subagent that is idle or stopped has nothing in hand; one that waits
@@ -259,9 +270,9 @@ function Facts({ crew, root }: { crew: CrewView; root: Member }) {
           </span>
         </span>
       )}
-      {crew.files.length > 0 && (
+      {changes && changes.files.length > 0 && (
         <Link to={paths.session(root.id, "edits")} className={styles.fact}>
-          {lineCounts(crew.files)} in {count(crew.files.length, "file")}
+          {lineCounts(changes)} in {count(changes.files.length, "file")}
         </Link>
       )}
       <span className={styles.fact}>

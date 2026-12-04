@@ -1,4 +1,4 @@
-import type { FileChange, Member, TreeCard, TreeGroup } from "../api/types";
+import type { Member, TreeCard, TreeGroup } from "../api/types";
 
 export type GroupBy = "state" | "machine";
 
@@ -46,13 +46,13 @@ export function groupTrees(trees: TreeCard[], by: GroupBy): SidebarGroup[] {
   });
 }
 
-/** Lines added and removed over every file, as "+212 −48". */
-export function lineCounts(files: FileChange[]): string {
-  let added = 0;
-  let removed = 0;
-  for (const file of files) {
-    added += Number(file.lines?.[0] ?? 0);
-    removed += Number(file.lines?.[1] ?? 0);
-  }
+/** Lines added and removed, as "+212 −48". */
+export function lineCounts({
+  added,
+  removed,
+}: {
+  added: number;
+  removed: number;
+}): string {
   return `+${added} −${removed}`;
 }

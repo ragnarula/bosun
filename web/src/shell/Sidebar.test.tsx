@@ -13,8 +13,10 @@ import type { CrewView, NodeHealth, TreeCard } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { json, stubFetch } from "../testing/fakeFetch";
 import {
+  changedFile,
   member,
   node,
+  sessionChanges,
   testPlatform,
   tree,
   noDecisions,
@@ -46,30 +48,34 @@ const crew: CrewView = {
   members: [],
   items: [],
   tasks: [],
+  // The agents' own record of their edits, which the sidebar does not show.
   files: [
     {
-      path: "node/health.rs",
+      path: "node/old.rs",
       by: "tester",
       op: "edited",
-      lines: [88, 31],
+      lines: [1, 1],
       diff: { lines: [], more: 0 },
     },
   ],
 };
 
+const changes = sessionChanges([changedFile("node/health.rs", 88, 31)]);
+
 const noCrew: OpenCrew = {
-  streamId: null,
   state: { ...initialCrewState, missing: false },
+  changes: { reload: () => {} },
 };
 
 function renderSidebar(
   trees: TreeCard[] = [heartbeat, vault],
   treesFailed = false,
   openCrew = noCrew,
+  path = "/work",
 ) {
   return render(
     <PlatformContext value={testPlatform}>
-      <MemoryRouter initialEntries={["/work"]}>
+      <MemoryRouter initialEntries={[path]}>
         <Sidebar
           trees={trees}
           treesFailed={treesFailed}
@@ -82,9 +88,8 @@ function renderSidebar(
 }
 
 beforeEach(() => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => new Response(JSON.stringify(crew), { status: 200 })),
+  stubFetch((call) =>
+    call.path.endsWith("/changes") ? json(changes) : undefined,
   );
 });
 
@@ -169,26 +174,51 @@ describe("Sidebar", () => {
     const edits = await screen.findByRole("button", { name: /Edits \+88 −31/ });
     expect(screen.queryByRole("link", { name: /health\.rs/ })).toBeNull();
     fireEvent.click(edits);
-    expect(screen.getByRole("link", { name: /health\.rs/ })).toBeTruthy();
+    const file = screen.getByRole("link", { name: /health\.rs/ });
+    expect(file.textContent).toBe("health.rs +88 −31");
+    expect(file.getAttribute("href")).toBe("/work/s/heartbeat/edits");
+    expect(screen.queryByRole("link", { name: /old\.rs/ })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /Agents/ }));
     expect(screen.queryByRole("link", { name: /Tester/ })).toBeNull();
   });
 
-  it("takes the open tree's edits from its stream and polls nothing", () => {
-    renderSidebar([heartbeat], false, {
-      streamId: "heartbeat",
-      state: { ...initialCrewState, crew, missing: false },
-    });
-
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Show agents and edits of Heartbeat backoff",
-      }),
+  it("takes the open tree's edits from the shell's changes and polls nothing", () => {
+    renderSidebar(
+      [heartbeat],
+      false,
+      {
+        state: { ...initialCrewState, crew, missing: false },
+        changes: { data: changes, reload: () => {} },
+      },
+      "/work/s/tester",
     );
 
     expect(screen.getByRole("button", { name: /Edits \+88 −31/ })).toBeTruthy();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("shows no edits and reads nothing while the open tree's crew loads", () => {
+    renderSidebar([heartbeat], false, noCrew, "/work/s/heartbeat");
+
+    expect(screen.getByRole("link", { name: /Tester/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Edits/ })).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("shows no edits when the open tree's changes cannot be read", () => {
+    renderSidebar(
+      [heartbeat],
+      false,
+      {
+        state: { ...initialCrewState, crew, missing: false },
+        changes: { error: new Error("not a git repository"), reload: () => {} },
+      },
+      "/work/s/heartbeat",
+    );
+
+    expect(screen.getByRole("link", { name: /Tester/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Edits/ })).toBeNull();
   });
 
   it("says when it cannot reach the control plane", () => {
