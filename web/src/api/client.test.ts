@@ -11,15 +11,16 @@ function respondWith(response: Response) {
 }
 
 describe("createApiClient", () => {
-  it("sends JSON to the route under /api/v1 and returns the JSON body", async () => {
+  it("sends JSON to the team's route and returns the JSON body", async () => {
     const { calls, fetcher } = respondWith(Response.json({ id: "s1" }));
-    const api = createApiClient("http://cp.test/", fetcher);
+    const api = createApiClient("http://cp.test/", "team-1", { fetcher });
 
     const body = await api.post<{ id: string }>("/sessions", { prompt: "hi" });
 
     expect(body).toEqual({ id: "s1" });
-    expect(calls[0]?.url).toBe("http://cp.test/api/v1/sessions");
+    expect(calls[0]?.url).toBe("http://cp.test/api/v1/teams/team-1/sessions");
     expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init?.credentials).toBe("same-origin");
     expect(calls[0]?.init?.body).toBe('{"prompt":"hi"}');
     expect(new Headers(calls[0]?.init?.headers).get("content-type")).toBe(
       "application/json",
@@ -28,14 +29,14 @@ describe("createApiClient", () => {
 
   it("returns undefined for a response with no content", async () => {
     const { fetcher } = respondWith(new Response(null, { status: 204 }));
-    const api = createApiClient("http://cp.test", fetcher);
+    const api = createApiClient("http://cp.test", "team-1", { fetcher });
 
     await expect(api.delete("/sessions/s1")).resolves.toBeUndefined();
   });
 
   it("returns undefined for an accepted response with an empty body", async () => {
     const { fetcher } = respondWith(new Response("", { status: 202 }));
-    const api = createApiClient("http://cp.test", fetcher);
+    const api = createApiClient("http://cp.test", "team-1", { fetcher });
 
     await expect(api.post("/nodes/n1/update")).resolves.toBeUndefined();
   });
@@ -47,7 +48,7 @@ describe("createApiClient", () => {
         { status: 404 },
       ),
     );
-    const api = createApiClient("http://cp.test", fetcher);
+    const api = createApiClient("http://cp.test", "team-1", { fetcher });
 
     const error = await api.get("/sessions/s1").catch((e: unknown) => e);
 
@@ -66,11 +67,51 @@ describe("createApiClient", () => {
         statusText: "Bad Gateway",
       }),
     );
-    const api = createApiClient("http://cp.test", fetcher);
+    const api = createApiClient("http://cp.test", "team-1", { fetcher });
 
     const error = await api.get("/trees").catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ code: "http_error", status: 502 });
+  });
+
+  it("calls a route outside a team under /api/v1", async () => {
+    const { calls, fetcher } = respondWith(Response.json([]));
+    const api = createApiClient("http://cp.test", null, { fetcher });
+
+    await api.get("/personas");
+
+    expect(calls[0]?.url).toBe("http://cp.test/api/v1/personas");
+    expect(calls[0]?.init?.credentials).toBe("same-origin");
+    expect(api.url("/auth/providers")).toBe(
+      "http://cp.test/api/v1/auth/providers",
+    );
+  });
+
+  it("builds a team's stream URL and encodes the team id", () => {
+    const api = createApiClient("http://cp.test", "team a");
+
+    expect(api.url("/sessions/s1/events")).toBe(
+      "http://cp.test/api/v1/teams/team%20a/sessions/s1/events",
+    );
+  });
+
+  it("reports a 401 answer as the end of the sign-in", async () => {
+    const { fetcher } = respondWith(
+      Response.json(
+        { error: { code: "unauthenticated", message: "sign in" } },
+        { status: 401 },
+      ),
+    );
+    let ended = 0;
+    const api = createApiClient("http://cp.test", "team-1", {
+      fetcher,
+      onUnauthenticated: () => (ended += 1),
+    });
+
+    const error = await api.get("/trees").catch((e: unknown) => e);
+
+    expect(error).toMatchObject({ code: "unauthenticated", status: 401 });
+    expect(ended).toBe(1);
   });
 });

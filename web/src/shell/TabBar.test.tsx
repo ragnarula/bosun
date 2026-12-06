@@ -1,18 +1,21 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TreeCard } from "../api/types";
-import { member, tree } from "../testing/fixtures";
+import { testAccount, member, tree } from "../testing/fixtures";
 import { TabBar } from "./TabBar";
 
 afterEach(cleanup);
 
 function renderTabBar(trees: TreeCard[]) {
   render(
-    <MemoryRouter>
-      <TabBar trees={trees} />
-    </MemoryRouter>,
+    <AccountContext value={testAccount}>
+      <MemoryRouter>
+        <TabBar trees={trees} />
+      </MemoryRouter>
+    </AccountContext>,
   );
 }
 

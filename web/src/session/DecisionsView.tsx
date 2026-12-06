@@ -1,9 +1,9 @@
+import { usePaths } from "../account/account";
 import { useState } from "react";
 import { Link } from "react-router";
 import type { CrewView } from "../api/types";
 import { useNow } from "../data/useNow";
 import { Markdown } from "../markdown/Markdown";
-import { paths } from "../routes";
 import { DecisionCard } from "./DecisionCard";
 import { shownDecisions, type DecisionFilter } from "./decisions";
 import styles from "./DecisionsView.module.css";
@@ -22,6 +22,7 @@ const FILTERS: { filter: DecisionFilter; label: string }[] = [
 /** The tree's decisions from its crew: the open question first, on its own,
  * then the decisions that need the reader, then the settled ones. */
 export function DecisionsView({ crew }: { crew: CrewView }) {
+  const paths = usePaths();
   const [filter, setFilter] = useState<DecisionFilter>("all");
   const now = useNow(MINUTE_MS);
   const question = openQuestion(crew);

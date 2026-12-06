@@ -25,18 +25,39 @@ static ROUTE_ROOTS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
 static CLIENT_ROUTES: LazyLock<Vec<String>> =
     LazyLock::new(|| ROUTE_ROOTS.values().cloned().collect());
 
-/// The front end's Work screen, below which each session's screen sits.
-pub fn work_path() -> &'static str {
+fn route_root(name: &str) -> &'static str {
     ROUTE_ROOTS
-        .get("work")
-        .expect("web/src/route-roots.json names the work route")
+        .get(name)
+        .unwrap_or_else(|| panic!("web/src/route-roots.json names the {name} route"))
 }
 
-/// The front end's Setup screen, where the operator manages MCP servers.
-pub fn setup_path() -> &'static str {
-    ROUTE_ROOTS
-        .get("setup")
-        .expect("web/src/route-roots.json names the setup route")
+/// `team`'s path in the front end, below which its screens sit, so a link
+/// opens the same team.
+fn team_path(team: &str) -> String {
+    format!("{}/{}", route_root("team"), url_component(team))
+}
+
+/// `team`'s Work screen, below which each session's screen sits.
+pub fn work_path(team: &str) -> String {
+    format!("{}{}", team_path(team), route_root("work"))
+}
+
+/// `team`'s Setup screen, where the user manages MCP servers.
+pub fn setup_path(team: &str) -> String {
+    format!("{}{}", team_path(team), route_root("setup"))
+}
+
+/// `text` percent-encoded as one path segment.
+pub fn url_component(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Vite names each file below `/assets/` by a hash of its content, so a
@@ -211,7 +232,16 @@ mod tests {
     #[tokio::test]
     async fn a_path_with_no_file_serves_the_page() {
         let page = get("/").await.3;
-        for path in ["/work", "/work/s/abc/edits", "/setup", "/nothing"] {
+        for path in [
+            "/t/team-1/work",
+            "/t/team-1/work/s/abc/edits",
+            "/t/team-1/setup",
+            "/signin",
+            "/invite/abc",
+            "/work",
+            "/setup",
+            "/nothing",
+        ] {
             let (status, _, cache, body) = get(path).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             assert_eq!(cache.as_deref(), Some("no-store"), "{path}");
@@ -261,7 +291,7 @@ mod tests {
     async fn the_manifest_names_icons_the_build_serves() {
         let manifest: serde_json::Value =
             serde_json::from_slice(&get("/manifest.webmanifest").await.3).unwrap();
-        assert_eq!(manifest["start_url"], "/work");
+        assert_eq!(manifest["start_url"], "/");
         let icons = manifest["icons"].as_array().unwrap();
         assert!(!icons.is_empty());
         for icon in icons {
@@ -273,11 +303,21 @@ mod tests {
     }
 
     #[test]
+    fn a_teams_screens_sit_below_its_encoded_id() {
+        assert_eq!(work_path("team-1"), "/t/team-1/work");
+        assert_eq!(setup_path("team 1/x"), "/t/team%201%2Fx/setup");
+    }
+
+    #[test]
     fn the_front_end_uses_the_root_assets_built_files_and_client_routes() {
         for path in [
             "/",
             "/index.html",
             "/assets/anything.js",
+            "/t/team-1/work",
+            "/t/team-1/setup",
+            "/signin",
+            "/invite/abc",
             "/work",
             "/work/s/abc",
             "/setup",
@@ -287,7 +327,12 @@ mod tests {
         ] {
             assert!(uses_path(path), "{path}");
         }
-        for path in ["/mcp/oauth/callback", "/workshop", "/oauth/callback"] {
+        for path in [
+            "/mcp/oauth/callback",
+            "/workshop",
+            "/oauth/callback",
+            "/team",
+        ] {
             assert!(!uses_path(path), "{path}");
         }
     }

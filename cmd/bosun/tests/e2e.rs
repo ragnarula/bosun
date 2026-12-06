@@ -1,9 +1,11 @@
 //! End-to-end tests: boot the control plane and a node over HTTPS with a
-//! self-signed certificate, clone a session on a local repo, exercise the
-//! session API, and stop it. A second test spawns a dev session in an
-//! existing directory and checks the directory survives a stop.
+//! self-signed certificate, sign in as a user of one team, enrol the node in
+//! the team with `bosun node --join`, clone a session on a local repo
+//! through the team's session API, and stop it. A second test
+//! spawns a dev session in an existing directory and checks the directory
+//! survives a stop.
 //!
-//! Needs `git` on PATH.
+//! Needs `git` on PATH and `BOSUN_TEST_DATABASE_URL`.
 //!
 //! Run with:
 //!   cargo test -p bosun --test e2e -- --ignored --nocapture
@@ -13,6 +15,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
+use bosun_store::testing::MigratedDatabase;
+use bosun_store::testing::app_url;
+use bosun_store::testing::migrated_database;
+use bosun_store::testing::signed_in_user;
 use rcgen::BasicConstraints;
 use rcgen::CertificateParams;
 use rcgen::IsCa;
@@ -23,6 +29,9 @@ use tokio::process::Command;
 use tokio::time::sleep;
 
 const BOSUN: &str = env!("CARGO_BIN_EXE_bosun");
+
+/// The team the signed-in test user works in.
+const TEAM: &str = "team-a";
 
 /// Writes a self-signed CA and a leaf certificate for `127.0.0.1`. Returns
 /// the CA, leaf certificate, and leaf key paths.
@@ -47,13 +56,34 @@ fn write_tls_files(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 /// An HTTP client that trusts the test CA, so it can reach the HTTPS control
-/// plane.
-fn test_client(ca_path: &Path) -> reqwest::Client {
+/// plane, and that is signed in as a user whose personal team is `TEAM`.
+async fn test_client(ca_path: &Path, database: &MigratedDatabase) -> reqwest::Client {
+    let token = "e2e-token";
+    signed_in_user(&database.pool, "e2e-user", TEAM, token).await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::COOKIE,
+        reqwest::header::HeaderValue::from_str(&format!("bosun_session={token}")).unwrap(),
+    );
     let ca = std::fs::read(ca_path).unwrap();
     reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(&ca).unwrap())
+        .default_headers(headers)
         .build()
         .unwrap()
+}
+
+/// Adds the team's key for the test model's provider, which a session needs
+/// before it is created.
+async fn add_model_key(client: &reqwest::Client, team_url: &str) {
+    client
+        .put(format!("{team_url}/keys/openai"))
+        .json(&serde_json::json!({ "label": "e2e", "value": "x" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -80,11 +110,13 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
     );
 
     let (ca_path, cert_path, key_path) = write_tls_files(root);
-    let client = test_client(&ca_path);
 
     let serve_port = free_port().await;
     let cp_url = format!("https://127.0.0.1:{serve_port}");
+    let team_url = format!("{cp_url}/api/v1/teams/{TEAM}");
 
+    let database: MigratedDatabase = migrated_database().await;
+    let client = test_client(&ca_path, &database).await;
     let serve_config = root.join("serve.toml");
     std::fs::write(
         &serve_config,
@@ -92,6 +124,9 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
             "listen_addr = \"127.0.0.1:{serve_port}\"\n\
              node_timeout_secs = 10\n\
              data_dir = \"{}\"\n\
+             database_url = \"{}\"\n\
+             database_owner_url = \"{}\"\n\
+             master_key = \"env:BOSUN_MASTER_KEY\"\n\
              tls_cert = \"{}\"\n\
              tls_key = \"{}\"\n\
              default_persona = \"test\"\n\
@@ -100,12 +135,13 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
              provider = \"openai\"\n\
              name = \"test\"\n\
              base_url = \"http://127.0.0.1:1\"\n\
-             api_key = \"x\"\n\
              \n\
              [personas.test]\n\
              model = \"test\"\n\
              permission = \"read_write\"\n",
             root.join("cp-data").display(),
+            app_url(&database.database),
+            database.database.url(),
             cert_path.display(),
             key_path.display()
         ),
@@ -134,15 +170,22 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
         &root.join("serve.log"),
         &ca_path,
     );
+    let token = enrolment_token(&client, &team_url).await;
     let mut node = spawn_bosun(
-        &["node", "--config", node_config.to_str().unwrap()],
+        &[
+            "node",
+            "--config",
+            node_config.to_str().unwrap(),
+            "--join",
+            &token,
+        ],
         &root.join("node.log"),
         &ca_path,
     );
 
     wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/api/v1/nodes")).send().await else {
+            let Ok(response) = client.get(format!("{team_url}/nodes")).send().await else {
                 return None;
             };
             let Ok(nodes) = response.json::<Vec<Value>>().await else {
@@ -157,31 +200,27 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
     )
     .await;
 
-    // Clone a session via the CLI.
-    let clone_out = Command::new(BOSUN)
-        .env("BOSUN_CA_CERT", &ca_path)
-        .args([
-            "clone",
-            "--node",
-            "e2e-node",
-            "--cp-url",
-            &cp_url,
-            repo.to_str().unwrap(),
-        ])
-        .output()
+    add_model_key(&client, &team_url).await;
+
+    // Clone a session.
+    let request = serde_json::json!({
+        "node": "e2e-node",
+        "source": { "clone": { "repo_url": repo.display().to_string() } },
+    });
+    client
+        .post(format!("{team_url}/sessions"))
+        .json(&request)
+        .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
-    assert!(
-        clone_out.status.success(),
-        "clone failed: {}",
-        String::from_utf8_lossy(&clone_out.stderr)
-    );
 
     // The session appears in the store. Without a prompt no turn runs, so the
     // session ends up waiting for input without ever contacting the provider.
     let session = wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/api/v1/sessions")).send().await else {
+            let Ok(response) = client.get(format!("{team_url}/sessions")).send().await else {
                 return None;
             };
             let Ok(sessions) = response.json::<Vec<Value>>().await else {
@@ -206,22 +245,12 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
     );
 
     // Stop the session.
-    let stop_out = Command::new(BOSUN)
-        .env("BOSUN_CA_CERT", &ca_path)
-        .args(["stop", &session_id, "--cp-url", &cp_url])
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        stop_out.status.success(),
-        "stop failed: {}",
-        String::from_utf8_lossy(&stop_out.stderr)
-    );
+    stop(&client, &team_url, &session_id).await;
 
     // The session disappears and its data directory is removed.
     wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/api/v1/sessions")).send().await else {
+            let Ok(response) = client.get(format!("{team_url}/sessions")).send().await else {
                 return None;
             };
             let Ok(sessions) = response.json::<Vec<Value>>().await else {
@@ -248,11 +277,13 @@ async fn dev_session_in_existing_directory_end_to_end() {
     git(&repo, &["init", "-q"]);
 
     let (ca_path, cert_path, key_path) = write_tls_files(root);
-    let client = test_client(&ca_path);
 
     let serve_port = free_port().await;
     let cp_url = format!("https://127.0.0.1:{serve_port}");
+    let team_url = format!("{cp_url}/api/v1/teams/{TEAM}");
 
+    let database: MigratedDatabase = migrated_database().await;
+    let client = test_client(&ca_path, &database).await;
     let serve_config = root.join("serve.toml");
     std::fs::write(
         &serve_config,
@@ -260,6 +291,9 @@ async fn dev_session_in_existing_directory_end_to_end() {
             "listen_addr = \"127.0.0.1:{serve_port}\"\n\
              node_timeout_secs = 10\n\
              data_dir = \"{}\"\n\
+             database_url = \"{}\"\n\
+             database_owner_url = \"{}\"\n\
+             master_key = \"env:BOSUN_MASTER_KEY\"\n\
              tls_cert = \"{}\"\n\
              tls_key = \"{}\"\n\
              default_persona = \"test\"\n\
@@ -268,12 +302,13 @@ async fn dev_session_in_existing_directory_end_to_end() {
              provider = \"openai\"\n\
              name = \"test\"\n\
              base_url = \"http://127.0.0.1:1\"\n\
-             api_key = \"x\"\n\
              \n\
              [personas.test]\n\
              model = \"test\"\n\
              permission = \"read_write\"\n",
             root.join("cp-data").display(),
+            app_url(&database.database),
+            database.database.url(),
             cert_path.display(),
             key_path.display()
         ),
@@ -301,15 +336,22 @@ async fn dev_session_in_existing_directory_end_to_end() {
         &root.join("serve.log"),
         &ca_path,
     );
+    let token = enrolment_token(&client, &team_url).await;
     let mut node = spawn_bosun(
-        &["node", "--config", node_config.to_str().unwrap()],
+        &[
+            "node",
+            "--config",
+            node_config.to_str().unwrap(),
+            "--join",
+            &token,
+        ],
         &root.join("node.log"),
         &ca_path,
     );
 
     wait_for_value(
         || async {
-            let Ok(response) = client.get(format!("{cp_url}/api/v1/nodes")).send().await else {
+            let Ok(response) = client.get(format!("{team_url}/nodes")).send().await else {
                 return None;
             };
             let Ok(nodes) = response.json::<Vec<Value>>().await else {
@@ -327,7 +369,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
     // The node lists the existing repository as a browsable directory.
     let canonical_root = root.canonicalize().unwrap();
     let listing: Value = client
-        .get(format!("{cp_url}/api/v1/nodes/e2e-node/dirs"))
+        .get(format!("{team_url}/nodes/e2e-node/dirs"))
         .send()
         .await
         .unwrap()
@@ -342,7 +384,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
 
     let child_listing: Value = client
         .get(format!(
-            "{cp_url}/api/v1/nodes/e2e-node/dirs?path={}",
+            "{team_url}/nodes/e2e-node/dirs?path={}",
             root.display()
         ))
         .send()
@@ -358,13 +400,15 @@ async fn dev_session_in_existing_directory_end_to_end() {
             .any(|e| e["name"] == "existing" && e["is_repo"] == true)
     );
 
+    add_model_key(&client, &team_url).await;
+
     // Spawn a dev session in the existing directory.
     let request = serde_json::json!({
         "node": "e2e-node",
         "source": { "dir": { "path": repo.display().to_string() } },
     });
     let dev_response: Value = client
-        .post(format!("{cp_url}/api/v1/sessions"))
+        .post(format!("{team_url}/sessions"))
         .json(&request)
         .send()
         .await
@@ -378,13 +422,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
     assert_eq!(dev_response["state"], "waiting_for_input");
 
     // Stop the session; the existing directory stays.
-    let stop_out = Command::new(BOSUN)
-        .env("BOSUN_CA_CERT", &ca_path)
-        .args(["stop", &session_id, "--cp-url", &cp_url])
-        .output()
-        .await
-        .unwrap();
-    assert!(stop_out.status.success());
+    stop(&client, &team_url, &session_id).await;
     assert!(repo.is_dir(), "dev session must not delete the directory");
     assert!(
         !root.join("work").join(&session_id).exists(),
@@ -392,6 +430,35 @@ async fn dev_session_in_existing_directory_end_to_end() {
     );
 
     shutdown(&mut serve, &mut node).await;
+}
+
+/// An enrolment token for the team, made once the control plane answers.
+async fn enrolment_token(client: &reqwest::Client, team_url: &str) -> String {
+    wait_for_value(
+        || async {
+            let response = client
+                .post(format!("{team_url}/nodes/enrolment"))
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            let enrolment: Value = response.json().await.ok()?;
+            Some(enrolment["token"].as_str()?.to_string())
+        },
+        "an enrolment token",
+    )
+    .await
+}
+
+async fn stop(client: &reqwest::Client, team_url: &str, session_id: &str) {
+    client
+        .delete(format!("{team_url}/sessions/{session_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 async fn wait_for_value<F, Fut, T>(mut poll: F, what: &str) -> T
@@ -416,11 +483,15 @@ async fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// 32 bytes in base64, for `master_key`.
+const MASTER_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
 fn spawn_bosun(args: &[&str], log_path: &Path, ca_path: &Path) -> Child {
     let log = std::fs::File::create(log_path).unwrap();
     Command::new(BOSUN)
         .args(args)
         .env("BOSUN_CA_CERT", ca_path)
+        .env("BOSUN_MASTER_KEY", MASTER_KEY)
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
         .kill_on_drop(true)

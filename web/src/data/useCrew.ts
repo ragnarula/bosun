@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { ApiError, createApiClient } from "../api/client";
+import { ApiError } from "../api/client";
 import { openStream, type FrameHandlers } from "../api/stream";
 import type { CrewFrame, CrewView } from "../api/types";
-import { usePlatform } from "../platform/context";
+import { useApi } from "../platform/context";
 import { crewReducer, initialCrewState, type CrewState } from "./crewReducer";
 
 const FRAME_TYPES: CrewFrame["event"][] = [
@@ -31,7 +31,7 @@ const initialStream: CrewStream = { ...initialCrewState, missing: false };
  * when it names a member of it, as when the shell moves from an open child to
  * its root, and otherwise starts again from no crew. */
 export function useCrew(sessionId: string | null): CrewStream {
-  const platform = usePlatform();
+  const api = useApi();
   const [held, setHeld] = useState<{ key: string | null; state: CrewStream }>({
     key: null,
     state: initialStream,
@@ -46,7 +46,6 @@ export function useCrew(sessionId: string | null): CrewStream {
       }));
     const apply = (frame: CrewFrame) =>
       update((old) => ({ ...crewReducer(old, frame), missing: false }));
-    const base = platform.apiBase();
     const id = encodeURIComponent(sessionId);
     let snapshotSeen = false;
     let checked = false;
@@ -67,22 +66,20 @@ export function useCrew(sessionId: string | null): CrewStream {
     const onError = () => {
       if (snapshotSeen || checked) return;
       checked = true;
-      createApiClient(base)
-        .get<CrewView>(`/sessions/${id}/crew`)
-        .catch((error: unknown) => {
-          if (error instanceof ApiError && error.code === "session_not_found") {
-            stream.close();
-            update((old) => ({ ...old, missing: true }));
-          }
-        });
+      api.get<CrewView>(`/sessions/${id}/crew`).catch((error: unknown) => {
+        if (error instanceof ApiError && error.code === "session_not_found") {
+          stream.close();
+          update((old) => ({ ...old, missing: true }));
+        }
+      });
     };
     const stream = openStream<CrewFrame>(
-      `${base.replace(/\/+$/, "")}/api/v1/sessions/${id}/crew/stream`,
+      api.url(`/sessions/${id}/crew/stream`),
       handlers,
       { onError },
     );
     return () => stream.close();
-  }, [platform, sessionId]);
+  }, [api, sessionId]);
 
   return sessionId === null ? initialStream : heldFor(held, sessionId);
 }

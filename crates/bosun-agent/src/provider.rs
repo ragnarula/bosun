@@ -101,8 +101,6 @@ pub enum StreamEvent {
 pub enum ProviderError {
     #[error("unsupported provider: {name}")]
     UnsupportedProvider { name: String },
-    #[error("environment variable {var} is not set")]
-    MissingEnvVar { var: String },
     #[error("provider returned {status}: {body}")]
     Non200 { status: String, body: String },
     #[error("provider request failed")]
@@ -131,7 +129,8 @@ pub trait Provider: Send + Sync {
 }
 
 /// Provider state shared by the adapters: HTTP client, model, API key and
-/// provider root URL.
+/// provider root URL. It does not derive `Debug`, so the key cannot be
+/// printed by mistake.
 pub(crate) struct ProviderAdapter {
     pub(crate) client: reqwest::Client,
     pub(crate) model: String,
@@ -141,13 +140,14 @@ pub(crate) struct ProviderAdapter {
 
 impl ProviderAdapter {
     pub(crate) fn new(
+        client: reqwest::Client,
         model: &str,
         api_key: &str,
         base_url: Option<&str>,
         default_base_url: &str,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client,
             model: model.to_string(),
             api_key: api_key.to_string(),
             base_url: base_url.unwrap_or(default_base_url).to_string(),

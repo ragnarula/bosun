@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -16,7 +17,11 @@ import type {
 } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import type { Platform } from "../platform/platform";
-import { node as machine, memoryPlatform } from "../testing/fixtures";
+import {
+  testAccount,
+  node as machine,
+  memoryPlatform,
+} from "../testing/fixtures";
 import { StartBox } from "./StartBox";
 
 const personas: PersonaSummary[] = [
@@ -81,19 +86,23 @@ beforeEach(() => {
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
       const { pathname, searchParams } = new URL(url);
-      if (init?.method === "POST" && pathname === "/api/v1/sessions") {
+      if (
+        init?.method === "POST" &&
+        pathname === "/api/v1/teams/team-1/sessions"
+      ) {
         posted.push(JSON.parse(String(init.body)));
         return answer();
       }
       if (
         holdLists &&
-        (pathname === "/api/v1/personas" || pathname === "/api/v1/mcp/servers")
+        (pathname === "/api/v1/personas" ||
+          pathname === "/api/v1/teams/team-1/mcp/servers")
       ) {
         return new Promise<Response>(() => {});
       }
       if (pathname === "/api/v1/personas") return json(personaList);
-      if (pathname === "/api/v1/mcp/servers") return json(servers);
-      if (pathname === "/api/v1/nodes/dock-03/dirs") {
+      if (pathname === "/api/v1/teams/team-1/mcp/servers") return json(servers);
+      if (pathname === "/api/v1/teams/team-1/nodes/dock-03/dirs") {
         return json(
           searchParams.get("path") === "/home/u/repos" ? repos : roots,
         );
@@ -115,12 +124,14 @@ function SessionPage() {
 function box(platform: Platform, nodes: NodeHealth[]) {
   return (
     <PlatformContext value={platform}>
-      <MemoryRouter initialEntries={["/work"]}>
-        <Routes>
-          <Route path="/work" element={<StartBox nodes={nodes} />} />
-          <Route path="/work/s/:id" element={<SessionPage />} />
-        </Routes>
-      </MemoryRouter>
+      <AccountContext value={testAccount}>
+        <MemoryRouter initialEntries={["/t/team-1/work"]}>
+          <Routes>
+            <Route path="/t/team-1/work" element={<StartBox nodes={nodes} />} />
+            <Route path="/t/team-1/work/s/:id" element={<SessionPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AccountContext>
     </PlatformContext>
   );
 }
@@ -180,7 +191,7 @@ describe("StartBox", () => {
     ]);
     expect(posted[0]).not.toHaveProperty("node");
     expect(
-      JSON.parse(platform.storage.get("start.choices") ?? ""),
+      JSON.parse(platform.storage.get("start.choices.team-1") ?? ""),
     ).toMatchObject({ machine: { kind: "any" } });
     expect(screen.getByText("session new-session")).toBeTruthy();
   });
@@ -272,7 +283,7 @@ describe("StartBox", () => {
     holdLists = true;
     const platform = memoryPlatform();
     platform.storage.set(
-      "start.choices",
+      "start.choices.team-1",
       JSON.stringify({ persona: "reviewer", mcp: ["github"], recent: [] }),
     );
     renderBox(platform, [node("dock-02")]);
@@ -284,7 +295,7 @@ describe("StartBox", () => {
       screen.getByRole<HTMLButtonElement>("button", { name: "Start" }).disabled,
     ).toBe(true);
     expect(
-      JSON.parse(platform.storage.get("start.choices") ?? ""),
+      JSON.parse(platform.storage.get("start.choices.team-1") ?? ""),
     ).toMatchObject({ persona: "reviewer", mcp: ["github"] });
   });
 
@@ -381,5 +392,52 @@ describe("StartBox", () => {
       ),
     );
     expect(screen.queryByText(/^session /)).toBeNull();
+  });
+
+  it("links to Setup, Keys when the team has no key for the agent's model", async () => {
+    answer = () =>
+      json(
+        {
+          error: {
+            code: "provider_key_missing",
+            message: "the team has no key for provider anthropic",
+          },
+        },
+        400,
+      );
+    renderBox(memoryPlatform(), [node("dock-02")]);
+    await screen.findByRole("button", { name: /Agent: coder/ });
+
+    type("What should get done?", "Fix it");
+    await chooseRepository("https://github.com/acme/bosun.git");
+    press("Start");
+
+    const link = await screen.findByRole("link", { name: "Open Setup, Keys" });
+    expect(link.getAttribute("href")).toBe("/t/team-1/setup#setup-keys");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "no key for provider anthropic",
+    );
+  });
+
+  it("shows no Setup link for other refusals", async () => {
+    answer = () =>
+      json(
+        {
+          error: {
+            code: "no_node_available",
+            message: "no node is up to run the session",
+          },
+        },
+        409,
+      );
+    renderBox(memoryPlatform(), [node("dock-02")]);
+    await screen.findByRole("button", { name: /Agent: coder/ });
+
+    type("What should get done?", "Fix it");
+    await chooseRepository("https://github.com/acme/bosun.git");
+    press("Start");
+
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("link", { name: "Open Setup, Keys" })).toBeNull();
   });
 });

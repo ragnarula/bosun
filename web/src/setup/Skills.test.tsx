@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -11,7 +12,7 @@ import type { SkillRepo } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import type { Platform } from "../platform/platform";
 import { json, stubFetch } from "../testing/fakeFetch";
-import { testPlatform } from "../testing/fixtures";
+import { testAccount, testPlatform } from "../testing/fixtures";
 import { Skills } from "./Skills";
 
 afterEach(() => {
@@ -37,7 +38,9 @@ function renderSkills(
 ) {
   render(
     <PlatformContext value={platform}>
-      <Skills repos={repos} reload={reload} />
+      <AccountContext value={testAccount}>
+        <Skills repos={repos} reload={reload} />
+      </AccountContext>
     </PlatformContext>,
   );
   return reload;

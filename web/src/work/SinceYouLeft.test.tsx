@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 import type { SinceYouLeft, TreeCard } from "../api/types";
-import { member, tree } from "../testing/fixtures";
+import { testAccount, member, tree } from "../testing/fixtures";
 import { SinceYouLeftCard } from "./SinceYouLeft";
 
 afterEach(cleanup);
@@ -29,9 +30,11 @@ const review = tree(member("review"), [], { group: "to_review" });
 
 function renderCard(value: SinceYouLeft | undefined, trees: TreeCard[]) {
   return render(
-    <MemoryRouter>
-      <SinceYouLeftCard since={value} trees={trees} now={NOW} />
-    </MemoryRouter>,
+    <AccountContext value={testAccount}>
+      <MemoryRouter>
+        <SinceYouLeftCard since={value} trees={trees} now={NOW} />
+      </MemoryRouter>
+    </AccountContext>,
   );
 }
 
@@ -54,7 +57,7 @@ describe("SinceYouLeftCard", () => {
       within(card)
         .getByRole("link", { name: "Review in order" })
         .getAttribute("href"),
-    ).toBe("/work/s/asks");
+    ).toBe("/t/team-1/work/s/asks");
   });
 
   it("links the first tree to review when none needs the reader", () => {
@@ -64,7 +67,7 @@ describe("SinceYouLeftCard", () => {
       screen
         .getByRole("link", { name: "Review in order" })
         .getAttribute("href"),
-    ).toBe("/work/s/review");
+    ).toBe("/t/team-1/work/s/review");
   });
 
   it("shows nothing before the reader has left the Work list once", () => {

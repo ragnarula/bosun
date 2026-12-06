@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TreeCard } from "../api/types";
-import { member, tree } from "../testing/fixtures";
+import { testAccount, member, tree } from "../testing/fixtures";
 import { WorkList } from "./WorkList";
 
 afterEach(cleanup);
@@ -13,9 +14,11 @@ const NOW = 100 * DAY_MS;
 
 function renderList(trees: TreeCard[]) {
   return render(
-    <MemoryRouter>
-      <WorkList trees={trees} now={NOW} />
-    </MemoryRouter>,
+    <AccountContext value={testAccount}>
+      <MemoryRouter>
+        <WorkList trees={trees} now={NOW} />
+      </MemoryRouter>
+    </AccountContext>,
   );
 }
 
@@ -85,9 +88,11 @@ describe("WorkList", () => {
 
   it("names the rule that parks a tree once it is known", () => {
     render(
-      <MemoryRouter>
-        <WorkList trees={[axum]} now={NOW} parkedAfterDays={3} />
-      </MemoryRouter>,
+      <AccountContext value={testAccount}>
+        <MemoryRouter>
+          <WorkList trees={[axum]} now={NOW} parkedAfterDays={3} />
+        </MemoryRouter>
+      </AccountContext>,
     );
 
     expect(
@@ -101,7 +106,7 @@ describe("WorkList", () => {
     renderList([axum]);
 
     const row = screen.getByRole("link", { name: "Upgrade axum, Pick up" });
-    expect(row.getAttribute("href")).toBe("/work/s/axum");
+    expect(row.getAttribute("href")).toBe("/t/team-1/work/s/axum");
     expect(within(row).getByText("Stopped 6 days ago")).toBeTruthy();
     expect(within(row).getByText("Pick up")).toBeTruthy();
   });
@@ -110,7 +115,7 @@ describe("WorkList", () => {
     renderList([heartbeat]);
 
     const row = screen.getByRole("link", { name: /Heartbeat backoff/ });
-    expect(row.getAttribute("href")).toBe("/work/s/heartbeat");
+    expect(row.getAttribute("href")).toBe("/t/team-1/work/s/heartbeat");
     expect(row.getAttribute("aria-label")).toBe("Heartbeat backoff, Answer");
     expect(
       within(row).getByText("Tester asks: 3 or 5 missed beats?"),

@@ -1,11 +1,9 @@
-//! The CLI's update commands: self-update, and demanding an update from a
-//! named node. The self-update reads the control plane's announced version
-//! off an existing control-plane route, downloads the released binary for
-//! that version and this platform from the release feed, verifies it, and
-//! installs it over the running binary; it does not restart itself, the next
-//! invocation runs the new binary. A demanded node update is only enqueued —
-//! the control plane fills in its version and the node applies it on its next
-//! poll.
+//! The CLI's self-update. It reads the control plane's announced version off
+//! an existing control-plane route, downloads the released binary for that
+//! version and this platform from the release feed, verifies it, and installs
+//! it over the running binary; it does not restart itself, the next
+//! invocation runs the new binary. Nodes update themselves; a forced node
+//! update is in the web front end's Setup.
 
 use std::cmp::Ordering;
 #[cfg(any(windows, test))]
@@ -17,9 +15,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use bosun_common::target::TARGET;
-use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::X_BOSUN_VERSION;
-use bosun_common::types::error_message;
 use bosun_common::update::UpdateError;
 use bosun_common::update::fetch_release_artifact;
 #[cfg(any(windows, test))]
@@ -98,17 +94,17 @@ pub(crate) async fn run_update(
     apply_update(client, cp_url, &base_url, &current, force).await
 }
 
-/// The version the control plane announces on its nodes response header. The
+/// The version the control plane announces on its schema response header. The
 /// control plane serves no update assets; it only announces its version, so
-/// the self-update reads the header off an existing route and fetches the
-/// announced binary from the release feed. The reachability error says what
+/// the self-update reads the header off an existing route that needs no
+/// sign-in and fetches the announced binary from the release feed. The reachability error says what
 /// the update depends on, because a control plane that cannot be reached
 /// leaves the CLI with no target version.
 async fn control_plane_version(
     client: &reqwest::Client,
     cp_url: &str,
 ) -> Result<String, UpdateError> {
-    let url = format!("{}/api/v1/nodes", cp_url.trim_end_matches('/'));
+    let url = format!("{}/api/v1/schema.json", cp_url.trim_end_matches('/'));
     let response = client
         .get(&url)
         .timeout(VERSION_TIMEOUT)
@@ -132,49 +128,6 @@ async fn control_plane_version(
             )
         })?;
     Ok(version.to_string())
-}
-
-/// Demands an update from each named node: enqueues an `Update` command that
-/// carries `force`; the control plane fills in its own version. The command
-/// is applied on the node's next poll, and the outcome appears in the node
-/// list at `/api/v1/nodes` — an ahead or disabled node may refuse
-/// asynchronously.
-pub(crate) async fn update_nodes(
-    client: &reqwest::Client,
-    cp_url: &str,
-    nodes: &[String],
-    force: bool,
-) -> anyhow::Result<()> {
-    for node in nodes {
-        let response = client
-            .post(format!("{cp_url}/api/v1/nodes/{node}/update"))
-            .json(&NodeUpdateRequest { force })
-            .send()
-            .await
-            .with_context(|| format!("failed to reach control plane at {cp_url}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response
-                .text()
-                .await
-                .with_context(|| format!("failed to read response from {cp_url}"))?;
-            return Err(anyhow::anyhow!(
-                "update failed for node {node}: {}",
-                error_message(&text)
-            ));
-        }
-        println!("{}", enqueued_message(node));
-    }
-    Ok(())
-}
-
-/// The message printed once a node update is enqueued. The enqueue is not the
-/// outcome: the node applies the command on its next poll and reports through
-/// the node list, where a refusal shows up asynchronously.
-fn enqueued_message(node: &str) -> String {
-    format!(
-        "update command queued for node {node}; the outcome appears in the node list at /api/v1/nodes"
-    )
 }
 
 /// Reads the control plane's announced version, gates on the versions, fetches
@@ -357,7 +310,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering as AtomicOrdering;
 
-    use axum::Json;
     use axum::Router;
     use axum::body::Body;
     use axum::extract::Path as AxumPath;
@@ -368,8 +320,6 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::response::Response;
     use axum::routing::get;
-    use axum::routing::post;
-    use serde_json::Value;
     use sha2::Digest;
     use sha2::Sha256;
     use tempfile::tempdir;
@@ -537,7 +487,7 @@ mod tests {
         ])
     }
 
-    /// A control plane that answers its nodes route with `version` on the
+    /// A control plane that answers its schema route with `version` on the
     /// version header and records the paths it served. `None` serves no
     /// header. The body deliberately does not carry the version: the flow
     /// must read the header only.
@@ -549,7 +499,7 @@ mod tests {
             version: Option<String>,
         }
 
-        async fn serve_nodes(State(state): State<ServerState>, uri: Uri) -> Response {
+        async fn serve_schema(State(state): State<ServerState>, uri: Uri) -> Response {
             state.paths.lock().unwrap().push(uri.path().to_string());
             let mut response = Response::new(Body::from("the body is not read"));
             if let Some(version) = &state.version {
@@ -563,7 +513,7 @@ mod tests {
 
         let paths = Arc::new(Mutex::new(Vec::new()));
         let app = Router::new()
-            .route("/api/v1/nodes", get(serve_nodes))
+            .route("/api/v1/schema.json", get(serve_schema))
             .with_state(ServerState {
                 paths: paths.clone(),
                 version: version.map(str::to_string),
@@ -654,8 +604,8 @@ mod tests {
         );
         assert_eq!(
             *cp_paths.lock().unwrap(),
-            ["/api/v1/nodes"],
-            "the update must probe only the nodes route, never a /update/* endpoint"
+            ["/api/v1/schema.json"],
+            "the update must probe only the schema route, never a /update/* endpoint"
         );
         assert_eq!(
             feed_requests.load(AtomicOrdering::Relaxed),
@@ -680,7 +630,7 @@ mod tests {
             .expect("--force should allow the downgrade");
 
         assert_eq!(std::fs::read(&target).unwrap(), content);
-        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/nodes"]);
+        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/schema.json"]);
         assert_eq!(feed_requests.load(AtomicOrdering::Relaxed), 2);
     }
 
@@ -699,7 +649,7 @@ mod tests {
             .expect_err("a downgrade without --force must be refused");
 
         assert!(matches!(err, UpdateError::DowngradeRequiresForce { .. }));
-        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/nodes"]);
+        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/schema.json"]);
         assert_eq!(
             feed_requests.load(AtomicOrdering::Relaxed),
             0,
@@ -721,7 +671,7 @@ mod tests {
             .await
             .expect("equal versions must short-circuit before the release fetch");
 
-        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/nodes"]);
+        assert_eq!(*cp_paths.lock().unwrap(), ["/api/v1/schema.json"]);
         assert_eq!(
             feed_requests.load(AtomicOrdering::Relaxed),
             0,
@@ -976,124 +926,5 @@ mod tests {
         // fixed.
         assert_ne!(UPDATE_MARKER, "BOSUN_UPDATE_STAGED");
         assert_ne!(UPDATE_TARGET, "BOSUN_UPDATE_TARGET");
-    }
-
-    /// A control plane that records each demanded-update request and answers
-    /// with `status`, announcing `version` in the response header when set.
-    async fn node_update_server(
-        status: StatusCode,
-        announced_version: Option<&str>,
-    ) -> (u16, std::sync::Arc<Mutex<Vec<(String, Value)>>>) {
-        use std::sync::Arc;
-
-        #[derive(Clone)]
-        struct ServerState {
-            requests: Arc<Mutex<Vec<(String, Value)>>>,
-            status: StatusCode,
-            announced_version: Option<String>,
-        }
-
-        async fn serve_update(
-            State(state): State<ServerState>,
-            AxumPath(node): AxumPath<String>,
-            Json(body): Json<Value>,
-        ) -> axum::response::Response {
-            state.requests.lock().unwrap().push((node, body));
-            let mut response = axum::response::Response::new(axum::body::Body::empty());
-            *response.status_mut() = state.status;
-            if let Some(version) = &state.announced_version {
-                response.headers_mut().insert(
-                    bosun_common::types::X_BOSUN_VERSION,
-                    axum::http::HeaderValue::from_str(version).unwrap(),
-                );
-            }
-            response
-        }
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let app = axum::Router::new()
-            .route("/api/v1/nodes/{node}/update", post(serve_update))
-            .with_state(ServerState {
-                requests: requests.clone(),
-                status,
-                announced_version: announced_version.map(ToString::to_string),
-            });
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (addr.port(), requests)
-    }
-
-    #[tokio::test]
-    async fn update_nodes_enqueues_an_update_for_each_named_node() {
-        let (port, requests) = node_update_server(StatusCode::ACCEPTED, None).await;
-
-        update_nodes(
-            &reqwest::Client::new(),
-            &format!("http://127.0.0.1:{port}"),
-            &["node-a".into(), "node-b".into()],
-            true,
-        )
-        .await
-        .expect("both updates should be accepted");
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].0, "node-a");
-        assert_eq!(requests[0].1, serde_json::json!({ "force": true }));
-        assert_eq!(requests[1].0, "node-b");
-        assert_eq!(requests[1].1, serde_json::json!({ "force": true }));
-    }
-
-    #[tokio::test]
-    async fn update_nodes_carries_force_false_for_a_plain_update() {
-        let (port, requests) = node_update_server(StatusCode::ACCEPTED, None).await;
-
-        update_nodes(
-            &reqwest::Client::new(),
-            &format!("http://127.0.0.1:{port}"),
-            &["node-a".into()],
-            false,
-        )
-        .await
-        .expect("the update should be accepted");
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests[0].1, serde_json::json!({ "force": false }));
-    }
-
-    #[tokio::test]
-    async fn update_nodes_fails_when_the_control_plane_rejects_a_node() {
-        let (port, _requests) = node_update_server(StatusCode::BAD_REQUEST, None).await;
-
-        let err = update_nodes(
-            &reqwest::Client::new(),
-            &format!("http://127.0.0.1:{port}"),
-            &["ghost".into()],
-            false,
-        )
-        .await
-        .expect_err("a rejected node must fail the update");
-
-        assert!(
-            err.to_string().contains("ghost"),
-            "the error must name the rejected node: {err}"
-        );
-    }
-
-    #[test]
-    fn enqueued_message_points_at_the_node_list_for_the_outcome() {
-        let message = enqueued_message("node-a");
-        assert!(
-            message.contains("update command queued for node node-a"),
-            "{message}"
-        );
-        assert!(
-            message.contains("/api/v1/nodes"),
-            "the message must say where the outcome appears: {message}"
-        );
     }
 }

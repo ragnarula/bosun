@@ -72,6 +72,28 @@ impl std::fmt::Debug for SecretEnv {
     }
 }
 
+/// A secret value held in memory, such as an OAuth client secret. `Debug`
+/// prints `[redacted]`, so a logged value that holds one never carries it.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// Replaces each stored secret value with `[secret NAME]`. It matches exact
 /// values only: a value that is encoded, split or changed in any other way
 /// is not found.
@@ -190,6 +212,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_secret_string_debugs_as_redacted() {
+        let secret = SecretString::new("hunter2-value".into());
+        assert_eq!(format!("{secret:?}"), "[redacted]");
+        assert_eq!(secret.expose(), "hunter2-value");
+    }
 
     fn redactor(secrets: &[(&str, &str)]) -> Redactor {
         Redactor::new(

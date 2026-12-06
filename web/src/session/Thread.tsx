@@ -1,6 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import type { CrewView, Item, Party } from "../api/types";
 import { useNow } from "../data/useNow";
+import { SetupKeysLink } from "../setup/SetupKeysLink";
 import { Markdown } from "../markdown/Markdown";
 import { StatusDot } from "../shell/StatusDot";
 import { DecisionCard } from "./DecisionCard";
@@ -133,6 +134,18 @@ function Block({
       return (
         <p className={styles.note}>
           {nameOf(crew, item.author)} cleared its context: {item.reason}
+        </p>
+      );
+    case "error":
+      return (
+        <p role="alert" className={styles.note}>
+          {item.text}
+          {item.code === "provider_key_missing" && (
+            <>
+              {" "}
+              <SetupKeysLink />
+            </>
+          )}
         </p>
       );
     // The question shows the reader's own answer, so only the decisions made

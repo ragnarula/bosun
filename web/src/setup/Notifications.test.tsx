@@ -6,15 +6,20 @@ import type {
   NotificationState,
   PlatformNotifications,
 } from "../platform/platform";
-import { testPlatform } from "../testing/fixtures";
+import { AccountContext } from "../account/account";
+import { testAccount, testPlatform } from "../testing/fixtures";
 import { Notifications } from "./Notifications";
 
 afterEach(cleanup);
 
 function renderWith(notifications: PlatformNotifications) {
   render(
-    <PlatformContext value={{ ...testPlatform, notifications }}>
-      <Notifications />
+    <PlatformContext
+      value={{ ...testPlatform, notifications: () => notifications }}
+    >
+      <AccountContext value={testAccount}>
+        <Notifications />
+      </AccountContext>
     </PlatformContext>,
   );
 }

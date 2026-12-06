@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bosun_agent::adapters::Models;
 use bosun_common::session::Permission;
 use bosun_common::session::Session;
 use bosun_common::session::SessionState;
@@ -39,7 +40,15 @@ use bosun_control::registry::NodeRegistry;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
 use bosun_node::manager::NodeManager;
-use bosun_store::store::Store;
+use bosun_store::team_store::Directory;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
+use bosun_store::testing::TEST_TEAM;
+use bosun_store::testing::TEST_USER;
+use bosun_store::testing::TestStore;
+use bosun_store::testing::enrol_test_node;
+use bosun_store::testing::test_master_key;
+use bosun_store::testing::test_store;
 use serde_json::json;
 
 /// The asset is large enough that a whole-file read is refused while a ranged
@@ -66,44 +75,35 @@ fn expected_window(body: &str, offset: usize, limit: usize) -> String {
 }
 
 /// A control plane with a node tunnel registry. Returns the store too, so a
-/// test can register the tunnel's sessions up front, plus the temp dir the
-/// store lives in: the test keeps it bound so the database file is not
-/// removed under the store.
-async fn control_plane() -> (SocketAddr, Store, Arc<TunnelRegistry>, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+/// test can register the tunnel's sessions up front. The test keeps it bound
+/// so its database is not dropped under the control plane.
+async fn control_plane() -> (SocketAddr, TestStore, Arc<TunnelRegistry>) {
+    let store = test_store().await;
     let tunnels = Arc::new(TunnelRegistry::new());
     let state = Arc::new(AppState {
         registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
         commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
         tunnels: tunnels.clone(),
-        store: store.clone(),
+        directory: Directory::new(store.database.pool.clone()),
+        master_key: test_master_key(),
         github: GitHubClient::new("http://127.0.0.1:1", "http://127.0.0.1:1", None),
         loops: Arc::new(AgentRegistry::new(
-            HashMap::new(),
+            Models::new(HashMap::new(), reqwest::Client::new()),
             HashMap::new(),
             HashMap::new(),
         )),
-        providers: HashMap::new(),
         personas: HashMap::new(),
         default_persona: None,
         oauth_redirect_uri: None,
         cors_origins: Vec::new(),
         parked_after_days: 3,
-        mcp: Arc::new(bosun_control::mcp_manager::McpManager::new(
-            store.clone(),
-            bosun_control::mcp_oauth::McpOAuthContext::new(
-                reqwest::Client::new(),
-                store.clone(),
-                None,
-            ),
+        identity_providers: bosun_control::identity::IdentityProviders::default(),
+        sign_in: bosun_control::sign_in::SignIn::default(),
+        mcp: Arc::new(bosun_control::mcp_manager::McpManagers::new(
+            bosun_control::mcp_oauth::McpOAuthContext::new(reqwest::Client::new(), None),
             reqwest::Client::new(),
         )),
-        mcp_oauth: bosun_control::mcp_oauth::McpOAuthContext::new(
-            reqwest::Client::new(),
-            store.clone(),
-            None,
-        ),
+        mcp_oauth: bosun_control::mcp_oauth::McpOAuthContext::new(reqwest::Client::new(), None),
     });
     let app = router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -111,32 +111,35 @@ async fn control_plane() -> (SocketAddr, Store, Arc<TunnelRegistry>, tempfile::T
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (addr, store, tunnels, dir)
+    (addr, store, tunnels)
 }
 
 /// Registers a session on `node-1` in the store, as a clone/dev request
 /// would.
-async fn register_session(store: &Store, session_id: &str) {
+async fn register_session(store: &TeamStore, session_id: &str) {
     store
-        .create_session(&Session {
-            id: session_id.to_string(),
-            node: "node-1".into(),
-            repo_url: None,
-            git_ref: None,
-            dir: "/work".into(),
-            model: "mock-model".into(),
-            persona: None,
-            parent_id: None,
-            owner_id: session_id.to_string(),
-            permission: Permission::ReadWrite,
-            allowed_tools: "*".into(),
-            mcp_servers: "".into(),
-            state: SessionState::WaitingForInput,
-            interrupt_cause: None,
-            created_at_secs: 1_700_000_000,
-            prompt: None,
-            summary: None,
-        })
+        .create_session(
+            &Session {
+                id: session_id.to_string(),
+                node: "node-1".into(),
+                repo_url: None,
+                git_ref: None,
+                dir: "/work".into(),
+                model: "mock-model".into(),
+                persona: None,
+                parent_id: None,
+                owner_id: session_id.to_string(),
+                permission: Permission::ReadWrite,
+                allowed_tools: "*".into(),
+                mcp_servers: "".into(),
+                state: SessionState::WaitingForInput,
+                interrupt_cause: None,
+                created_at_secs: 1_700_000_000,
+                prompt: None,
+                summary: None,
+            },
+            TEST_USER,
+        )
         .await
         .unwrap();
 }
@@ -144,10 +147,11 @@ async fn register_session(store: &Store, session_id: &str) {
 /// A real node hosting the sessions' in-process executors: one working copy
 /// per session under `work`, each with a small index file and an asset file
 /// whose lines carry `tag`, then the node's one outbound tunnel to the
-/// control plane.
+/// control plane, enrolled in the team of `store`.
 async fn node_with_sessions(
     work: &Path,
     cp_addr: SocketAddr,
+    store: &TestStore,
     sessions: &[(&str, &str, &str)],
 ) -> Arc<NodeManager> {
     let manager = Arc::new(NodeManager::new(
@@ -174,7 +178,8 @@ async fn node_with_sessions(
             .await
             .expect("the session should start on the node");
     }
-    manager.start_node_tunnel("node-1");
+    let token = enrol_test_node(&store.database.pool, TEST_TEAM, "node-1").await;
+    manager.start_node_tunnel("node-1", &token);
     manager
 }
 
@@ -189,7 +194,8 @@ async fn tunnel_read(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Option<ToolMsg> {
-    let mut conn: LogicalStream = tunnels.open("node-1", session_id).await.ok()?;
+    let team = TeamId::trusted(TEST_TEAM.to_string()).unwrap();
+    let mut conn: LogicalStream = tunnels.open(&team, "node-1", session_id).await.ok()?;
     let mut args = json!({ "path": path });
     if let Some(offset) = offset {
         args["offset"] = json!(offset);
@@ -240,11 +246,11 @@ fn content(reply: &ToolMsg) -> String {
 /// concurrently, and checks that the whole-file read is refused outright.
 #[tokio::test]
 async fn concurrent_streams_over_one_node_tunnel_deliver_both_bodies() {
-    let (cp_addr, store, tunnels, _state_dir) = control_plane().await;
+    let (cp_addr, store, tunnels) = control_plane().await;
     let work = tempfile::tempdir().unwrap();
     let session_id = uuid::Uuid::new_v4().to_string();
     register_session(&store, &session_id).await;
-    node_with_sessions(work.path(), cp_addr, &[(&session_id, INDEX_A, "A")]).await;
+    node_with_sessions(work.path(), cp_addr, &store, &[(&session_id, INDEX_A, "A")]).await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -357,7 +363,7 @@ async fn concurrent_streams_over_one_node_tunnel_deliver_both_bodies() {
 /// read is refused rather than spilled.
 #[tokio::test]
 async fn two_sessions_on_one_node_reach_their_own_executors_concurrently() {
-    let (cp_addr, store, tunnels, _state_dir) = control_plane().await;
+    let (cp_addr, store, tunnels) = control_plane().await;
     let work = tempfile::tempdir().unwrap();
     let session_a = uuid::Uuid::new_v4().to_string();
     let session_b = uuid::Uuid::new_v4().to_string();
@@ -366,6 +372,7 @@ async fn two_sessions_on_one_node_reach_their_own_executors_concurrently() {
     node_with_sessions(
         work.path(),
         cp_addr,
+        &store,
         &[(&session_a, INDEX_A, "A"), (&session_b, INDEX_B, "B")],
     )
     .await;

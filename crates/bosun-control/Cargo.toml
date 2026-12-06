@@ -19,6 +19,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 include_dir.workspace = true
+jsonwebtoken.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 schemars.workspace = true
@@ -32,7 +33,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+bosun-agent = { workspace = true, features = ["testing"] }
+bosun-store = { workspace = true, features = ["testing"] }
 bosun-node.workspace = true
 bosun-test-support.workspace = true
-rusqlite.workspace = true
 tempfile.workspace = true

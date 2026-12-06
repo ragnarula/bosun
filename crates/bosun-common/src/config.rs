@@ -1,12 +1,17 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+use crate::seal::MasterKey;
+use crate::secrets::SecretString;
 use crate::session::Permission;
 use crate::tool::ALL_TOOLS;
 use crate::tool::invalid_canonical_tool_names;
@@ -20,6 +25,21 @@ pub struct ControlConfig {
     pub tls_key: Option<PathBuf>,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    /// The Postgres database the control plane connects to as `bosun_app`:
+    /// a literal URL, or `"env:VAR"` read from the environment at boot by
+    /// `resolve_secret_value`. Required; empty fails boot.
+    pub database_url: String,
+    /// A URL for the role that owns the tables, in the same forms. When set,
+    /// boot applies the migrations with it; when not, boot fails unless the
+    /// database already has every migration.
+    pub database_owner_url: Option<String>,
+    /// The URL people open the control plane at, such as
+    /// `https://bosun.example.com`. Links the control plane prints, such as
+    /// an invitation link, start with it.
+    pub public_url: Option<String>,
+    /// `"env:VAR"`: the environment variable that holds the master key, 32
+    /// bytes in base64. Each team's key is derived from it. Required.
+    pub master_key: Option<SecretString>,
     /// Whether the agent loop appends its `[harness nudge]` message when a
     /// turn ends with prose and no tool call. Off leaves such a wake waiting
     /// for the operator instead of buying another turn.
@@ -28,7 +48,7 @@ pub struct ControlConfig {
     pub personas: HashMap<String, PersonaConfig>,
     pub default_persona: Option<String>,
     /// Token for fetching private skill repos from GitHub: a literal, or
-    /// `"env:VAR"` read from the environment at boot like a model `api_key`.
+    /// `"env:VAR"` read from the environment at boot by `resolve_secret_value`.
     /// Never serialized back to TOML or exposed through the API.
     pub github_token: Option<String>,
     /// The control-plane URL the MCP OAuth callback is served at. No default:
@@ -41,6 +61,8 @@ pub struct ControlConfig {
     /// How many days a tree that needs nothing and does nothing stays to
     /// review before it is parked.
     pub parked_after_days: u64,
+    /// The identity providers people sign in with, as `[[identity_providers]]`.
+    pub identity_providers: Vec<IdentityProviderConfig>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -48,6 +70,38 @@ fn default_data_dir() -> PathBuf {
 }
 
 impl ControlConfig {
+    /// Boot validation of `master_key`: it must be `env:VAR`, and `env`,
+    /// which reads one environment variable, must give 32 bytes in base64.
+    pub fn master_key(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<MasterKey, MasterKeyError> {
+        use base64::Engine;
+
+        let setting = self.master_key.as_ref().ok_or(MasterKeyError::Missing)?;
+        let var = setting
+            .expose()
+            .strip_prefix("env:")
+            .filter(|var| !var.is_empty())
+            .ok_or(MasterKeyError::NotEnv)?;
+        let encoded =
+            zeroize::Zeroizing::new(env(var).filter(|value| !value.is_empty()).ok_or_else(
+                || MasterKeyError::EnvUnset {
+                    var: var.to_string(),
+                },
+            )?);
+        let bytes = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .map_err(|_| MasterKeyError::NotBase64 {
+                    var: var.to_string(),
+                })?,
+        );
+        MasterKey::from_slice(&bytes).ok_or_else(|| MasterKeyError::WrongLength {
+            var: var.to_string(),
+        })
+    }
+
     /// Boot validation of the persona catalog. A persona's `model` must name
     /// a configured model, its `allowed_tools` must be `"*"` or canonical
     /// tool names, and a set `default_persona` must name a persona. The error
@@ -118,6 +172,192 @@ impl ControlConfig {
         }
         Ok(())
     }
+
+    /// Boot validation of `identity_providers`. It checks every entry and
+    /// resolves each `client_secret` through `env`, which reads one
+    /// environment variable. The error carries every problem found, so a
+    /// boot failure reports them all at once.
+    pub fn identity_provider_settings(
+        &self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<IdentityProviderSettings>, IdentityProviderConfigError> {
+        let mut problems = Vec::new();
+        if !self.identity_providers.is_empty()
+            && self.public_url.as_deref().is_none_or(str::is_empty)
+        {
+            problems.push(IdentityProviderProblem::PublicUrlMissing);
+        }
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        let mut settings = Vec::new();
+        for provider in &self.identity_providers {
+            let id = provider.id.clone();
+            if !identity_provider_id_is_valid(&id) {
+                problems.push(IdentityProviderProblem::InvalidId { id: id.clone() });
+            }
+            if !seen.insert(id.clone()) && duplicates.insert(id.clone()) {
+                problems.push(IdentityProviderProblem::DuplicateId { id: id.clone() });
+            }
+            let issuer = provider.issuer.clone().filter(|issuer| !issuer.is_empty());
+            let protocol = match (provider.kind, issuer) {
+                (IdentityProviderKind::Oidc, Some(issuer)) => {
+                    Some(IdentityProtocol::Oidc { issuer })
+                }
+                (IdentityProviderKind::Oidc, None) => {
+                    problems.push(IdentityProviderProblem::IssuerMissing { id: id.clone() });
+                    None
+                }
+                (IdentityProviderKind::Github, None) => Some(IdentityProtocol::Github),
+                (IdentityProviderKind::Github, Some(_)) => {
+                    problems.push(IdentityProviderProblem::IssuerNotAllowed { id: id.clone() });
+                    None
+                }
+            };
+            let client_secret = match provider.client_secret.expose().strip_prefix("env:") {
+                Some(var) => match env(var).filter(|value| !value.is_empty()) {
+                    Some(value) => Some(SecretString::new(value)),
+                    None => {
+                        problems.push(IdentityProviderProblem::ClientSecretEnvUnset {
+                            id: id.clone(),
+                            var: var.to_string(),
+                        });
+                        None
+                    }
+                },
+                None => Some(provider.client_secret.clone()),
+            };
+            if let (Some(protocol), Some(client_secret)) = (protocol, client_secret) {
+                settings.push(IdentityProviderSettings {
+                    name: provider.name.clone().unwrap_or_else(|| id.clone()),
+                    scopes: provider
+                        .scopes
+                        .clone()
+                        .unwrap_or_else(|| provider.kind.default_scopes().to_string()),
+                    id,
+                    protocol,
+                    client_id: provider.client_id.clone(),
+                    client_secret,
+                });
+            }
+        }
+        if problems.is_empty() {
+            Ok(settings)
+        } else {
+            Err(IdentityProviderConfigError { problems })
+        }
+    }
+}
+
+/// Whether `id` matches `[a-z0-9-]+`.
+fn identity_provider_id_is_valid(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// One `[[identity_providers]]` entry as `serve.toml` writes it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityProviderConfig {
+    /// `[a-z0-9-]+`. Sign-in paths name the provider by it.
+    pub id: String,
+    pub kind: IdentityProviderKind,
+    /// The name the sign-in page shows. Defaults to `id`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The OpenID issuer URL. Required for `oidc`; `github` takes none.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    pub client_id: String,
+    /// A literal, or `"env:VAR"` read from the environment at boot.
+    pub client_secret: SecretString,
+    /// OAuth scopes, separated by spaces. Defaults to the kind's
+    /// `default_scopes`.
+    #[serde(default)]
+    pub scopes: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityProviderKind {
+    Oidc,
+    Github,
+}
+
+impl IdentityProviderKind {
+    pub fn default_scopes(self) -> &'static str {
+        match self {
+            IdentityProviderKind::Oidc => "openid email profile",
+            IdentityProviderKind::Github => "read:user user:email",
+        }
+    }
+}
+
+/// How the control plane talks to an identity provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityProtocol {
+    Oidc { issuer: String },
+    Github,
+}
+
+/// One identity provider after boot validation: defaults applied and the
+/// client secret resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityProviderSettings {
+    pub id: String,
+    pub name: String,
+    pub protocol: IdentityProtocol,
+    pub client_id: String,
+    pub client_secret: SecretString,
+    pub scopes: String,
+}
+
+/// One problem `identity_provider_settings` found. Each message names the
+/// field at fault.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum IdentityProviderProblem {
+    #[error("public_url is required when identity_providers lists a provider")]
+    PublicUrlMissing,
+    #[error("identity_providers id {id:?} must match [a-z0-9-]+")]
+    InvalidId { id: String },
+    #[error("identity_providers id {id} is listed more than once")]
+    DuplicateId { id: String },
+    #[error("identity provider {id}: issuer is required for kind oidc")]
+    IssuerMissing { id: String },
+    #[error("identity provider {id}: issuer is not used by kind github; remove it")]
+    IssuerNotAllowed { id: String },
+    #[error(
+        "identity provider {id}: client_secret names environment variable {var}, which is not set"
+    )]
+    ClientSecretEnvUnset { id: String, var: String },
+}
+
+/// `identity_providers` failed validation.
+#[derive(Debug, Error)]
+#[error(
+    "invalid identity provider configuration:\n{}",
+    self.problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+)]
+pub struct IdentityProviderConfigError {
+    pub problems: Vec<IdentityProviderProblem>,
+}
+
+/// `master_key` failed validation. Each message names the field.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MasterKeyError {
+    #[error(
+        "master_key is required: set it to \"env:VAR\", where VAR holds 32 random bytes in base64"
+    )]
+    Missing,
+    #[error("master_key must be \"env:VAR\", naming the environment variable that holds the key")]
+    NotEnv,
+    #[error("master_key names environment variable {var}, which is not set")]
+    EnvUnset { var: String },
+    #[error("master_key: environment variable {var} is not base64")]
+    NotBase64 { var: String },
+    #[error("master_key: environment variable {var} does not decode to exactly 32 bytes")]
+    WrongLength { var: String },
 }
 
 /// The persona catalog failed validation. `problems` holds one sentence per
@@ -136,6 +376,10 @@ impl Default for ControlConfig {
             tls_cert: None,
             tls_key: None,
             data_dir: default_data_dir(),
+            database_url: String::new(),
+            database_owner_url: None,
+            public_url: None,
+            master_key: None,
             nudge: true,
             models: HashMap::new(),
             personas: HashMap::new(),
@@ -144,31 +388,73 @@ impl Default for ControlConfig {
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
+            identity_providers: Vec::new(),
         }
     }
 }
 
+/// One `[models.*]` entry. It holds no key: each team stores its own key
+/// for each provider.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "ModelEntry")]
 pub struct ModelConfig {
     pub provider: String, // "anthropic" or "openai"
     pub name: String,
-    #[serde(default)]
     pub base_url: Option<String>,
-    pub api_key: String, // a literal key, or "env:VAR" to read from the environment
-    #[serde(default)]
     pub price_input_per_mtok: f64,
-    #[serde(default)]
     pub price_output_per_mtok: f64,
     /// Maximum output tokens per completion, counting reasoning tokens where
     /// the provider reports them. Defaults to 32768 so reasoning models keep
     /// room to think and still reply; lower it to bound a model's spend.
-    #[serde(default)]
     pub max_output_tokens: Option<u32>,
     /// Thinking budget for reasoning models that expose one. Sent to Anthropic
     /// as `thinking.budget_tokens`; clamped below the output budget so a
     /// reply always has room. Other providers ignore it.
-    #[serde(default)]
     pub thinking_budget_tokens: Option<u32>,
+}
+
+/// A `[models.*]` entry as `serve.toml` writes it. `api_key` is read only
+/// so that boot can refuse it: an operator's key left in the file must not
+/// look as if it were in use.
+#[derive(Deserialize)]
+struct ModelEntry {
+    provider: String,
+    name: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<toml::Value>,
+    #[serde(default)]
+    price_input_per_mtok: f64,
+    #[serde(default)]
+    price_output_per_mtok: f64,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    thinking_budget_tokens: Option<u32>,
+}
+
+impl TryFrom<ModelEntry> for ModelConfig {
+    type Error = String;
+
+    fn try_from(entry: ModelEntry) -> Result<Self, String> {
+        if entry.api_key.is_some() {
+            return Err(
+                "api_key is no longer used: remove it from this model. Each team \
+                 adds its own model key in Setup, Keys"
+                    .to_string(),
+            );
+        }
+        Ok(ModelConfig {
+            provider: entry.provider,
+            name: entry.name,
+            base_url: entry.base_url,
+            price_input_per_mtok: entry.price_input_per_mtok,
+            price_output_per_mtok: entry.price_output_per_mtok,
+            max_output_tokens: entry.max_output_tokens,
+            thinking_budget_tokens: entry.thinking_budget_tokens,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -240,6 +526,43 @@ impl Default for NodeConfig {
     }
 }
 
+/// A `NodeConfig` the node refuses to start with.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum NodeConfigError {
+    #[error("cp_url {cp_url} is not an http or https URL")]
+    CpUrlInvalid { cp_url: String },
+    #[error(
+        "cp_url {cp_url} uses http to a host other than localhost, 127.0.0.1 or ::1; use https"
+    )]
+    CpUrlNotHttps { cp_url: String },
+}
+
+impl NodeConfig {
+    /// Secret values cross the node's tunnel, so the node talks to the
+    /// control plane over plain http only on its own machine.
+    pub fn validate(&self) -> Result<(), NodeConfigError> {
+        let invalid = || NodeConfigError::CpUrlInvalid {
+            cp_url: self.cp_url.clone(),
+        };
+        let url = reqwest::Url::parse(&self.cp_url).map_err(|_| invalid())?;
+        match url.scheme() {
+            "https" => Ok(()),
+            "http" => {
+                // The parser writes an IP address in its shortest form, so
+                // these strings match every way of writing a loopback host.
+                if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+                    Ok(())
+                } else {
+                    Err(NodeConfigError::CpUrlNotHttps {
+                        cp_url: self.cp_url.clone(),
+                    })
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CliConfig {
@@ -252,6 +575,34 @@ impl Default for CliConfig {
             cp_url: "http://127.0.0.1:8090".into(),
         }
     }
+}
+
+#[derive(Debug, Error)]
+pub enum SecretValueError {
+    #[error("environment variable {var} is not set")]
+    MissingEnvVar { var: String },
+}
+
+/// Resolves a config value that may name an environment variable: `env:VAR`
+/// reads `VAR` (missing or empty is an error), and anything else is used
+/// literally. Only operator config goes through it: every team shares the
+/// control plane's environment, so a value a team enters is never resolved.
+pub fn resolve_secret_value(value: &str) -> Result<String, SecretValueError> {
+    match value.strip_prefix("env:") {
+        Some(var) => match std::env::var(var) {
+            Ok(value) if !value.is_empty() => Ok(value),
+            _ => Err(SecretValueError::MissingEnvVar {
+                var: var.to_string(),
+            }),
+        },
+        None => Ok(value.to_string()),
+    }
+}
+
+/// Whether `value` has the `env:VAR` form that `resolve_secret_value` reads
+/// from the environment.
+pub fn names_env_var(value: &str) -> bool {
+    value.starts_with("env:")
 }
 
 pub fn load_config<T>(path: &Path) -> Result<T, anyhow::Error>
@@ -354,6 +705,402 @@ mod tests {
     }
 
     #[test]
+    fn database_urls_default_to_empty_and_parse_values() {
+        let config: ControlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.database_url, "");
+        assert_eq!(config.database_owner_url, None);
+        let config: ControlConfig = toml::from_str(
+            "database_url = \"env:DATABASE_URL\"\ndatabase_owner_url = \"postgres://o@db/bosun\"",
+        )
+        .unwrap();
+        assert_eq!(config.database_url, "env:DATABASE_URL");
+        assert_eq!(
+            config.database_owner_url.as_deref(),
+            Some("postgres://o@db/bosun")
+        );
+    }
+
+    #[test]
+    fn public_url_defaults_to_none_and_parses_a_value() {
+        let config: ControlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.public_url, None);
+        let config: ControlConfig =
+            toml::from_str("public_url = \"https://bosun.example.com\"").unwrap();
+        assert_eq!(
+            config.public_url.as_deref(),
+            Some("https://bosun.example.com")
+        );
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn master_key_from(toml_text: &str, value: Option<&str>) -> Result<MasterKey, MasterKeyError> {
+        let config: ControlConfig = toml::from_str(toml_text).unwrap();
+        config.master_key(|var| {
+            assert_eq!(var, "BOSUN_MASTER_KEY");
+            value.map(str::to_string)
+        })
+    }
+
+    const MASTER_KEY_ENV: &str = "master_key = \"env:BOSUN_MASTER_KEY\"";
+
+    #[test]
+    fn a_master_key_of_32_bytes_in_base64_is_accepted() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert!(master_key_from(MASTER_KEY_ENV, Some(key)).is_ok());
+        assert!(master_key_from(MASTER_KEY_ENV, Some(&format!("{key}\n"))).is_ok());
+    }
+
+    #[test]
+    fn a_bad_master_key_is_refused() {
+        assert_eq!(
+            master_key_from("", None).unwrap_err(),
+            MasterKeyError::Missing
+        );
+        assert_eq!(
+            master_key_from(
+                "master_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"",
+                None
+            )
+            .unwrap_err(),
+            MasterKeyError::NotEnv
+        );
+        assert_eq!(
+            master_key_from("master_key = \"env:\"", None).unwrap_err(),
+            MasterKeyError::NotEnv
+        );
+        assert!(matches!(
+            master_key_from(MASTER_KEY_ENV, None),
+            Err(MasterKeyError::EnvUnset { .. })
+        ));
+        assert!(matches!(
+            master_key_from(MASTER_KEY_ENV, Some("not base64!")),
+            Err(MasterKeyError::NotBase64 { .. })
+        ));
+        // 31 and 33 bytes.
+        for key in [
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g",
+        ] {
+            assert!(matches!(
+                master_key_from(MASTER_KEY_ENV, Some(key)),
+                Err(MasterKeyError::WrongLength { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn the_master_key_setting_prints_redacted() {
+        let config: ControlConfig = toml::from_str(MASTER_KEY_ENV).unwrap();
+        assert!(!format!("{config:?}").contains("BOSUN_MASTER_KEY"));
+    }
+
+    fn providers(toml_text: &str) -> ControlConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    fn problems(config: &ControlConfig) -> Vec<IdentityProviderProblem> {
+        config
+            .identity_provider_settings(no_env)
+            .unwrap_err()
+            .problems
+    }
+
+    #[test]
+    fn identity_providers_default_to_empty_and_need_no_public_url() {
+        let config: ControlConfig = toml::from_str("").unwrap();
+        assert!(config.identity_providers.is_empty());
+        assert_eq!(config.identity_provider_settings(no_env).unwrap(), []);
+    }
+
+    #[test]
+    fn identity_providers_parse_and_take_defaults() {
+        let config = providers(
+            r#"
+            public_url = "https://bosun.example.com"
+
+            [[identity_providers]]
+            id = "corp"
+            kind = "oidc"
+            name = "Corp SSO"
+            issuer = "https://id.example.com"
+            client_id = "bosun"
+            client_secret = "literal-secret"
+
+            [[identity_providers]]
+            id = "github"
+            kind = "github"
+            client_id = "gh-client"
+            client_secret = "env:GH_SECRET"
+            scopes = "read:user"
+            "#,
+        );
+        let settings = config
+            .identity_provider_settings(|var| (var == "GH_SECRET").then(|| "from-env".to_string()))
+            .unwrap();
+        assert_eq!(
+            settings,
+            [
+                IdentityProviderSettings {
+                    id: "corp".into(),
+                    name: "Corp SSO".into(),
+                    protocol: IdentityProtocol::Oidc {
+                        issuer: "https://id.example.com".into()
+                    },
+                    client_id: "bosun".into(),
+                    client_secret: SecretString::new("literal-secret".into()),
+                    scopes: "openid email profile".into(),
+                },
+                IdentityProviderSettings {
+                    id: "github".into(),
+                    name: "github".into(),
+                    protocol: IdentityProtocol::Github,
+                    client_id: "gh-client".into(),
+                    client_secret: SecretString::new("from-env".into()),
+                    scopes: "read:user".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_github_provider_defaults_its_scopes() {
+        let config = providers(
+            r#"
+            public_url = "https://bosun.example.com"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "s"
+            "#,
+        );
+        let settings = config.identity_provider_settings(no_env).unwrap();
+        assert_eq!(settings[0].scopes, "read:user user:email");
+    }
+
+    #[test]
+    fn an_unknown_identity_provider_field_or_kind_fails_parsing() {
+        for text in [
+            "[[identity_providers]]\nid = \"a\"\nkind = \"saml\"\nclient_id = \"c\"\nclient_secret = \"s\"",
+            "[[identity_providers]]\nid = \"a\"\nkind = \"github\"\nclient_id = \"c\"\nclient_secret = \"s\"\nsecret = \"x\"",
+        ] {
+            assert!(toml::from_str::<ControlConfig>(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_provider_without_public_url_is_refused() {
+        let config = providers(
+            r#"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "s"
+            "#,
+        );
+        assert_eq!(
+            problems(&config),
+            [IdentityProviderProblem::PublicUrlMissing]
+        );
+    }
+
+    #[test]
+    fn a_shared_id_is_refused_once() {
+        let config = providers(
+            r#"
+            public_url = "https://bosun.example.com"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "s"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "s"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "s"
+            "#,
+        );
+        assert_eq!(
+            problems(&config),
+            [IdentityProviderProblem::DuplicateId { id: "gh".into() }]
+        );
+    }
+
+    #[test]
+    fn an_id_outside_the_allowed_characters_is_refused() {
+        for id in ["", "Corp", "corp_sso", "corp sso", "corp/sso", "cörp"] {
+            let config = providers(&format!(
+                r#"
+                public_url = "https://bosun.example.com"
+                [[identity_providers]]
+                id = "{id}"
+                kind = "github"
+                client_id = "c"
+                client_secret = "s"
+                "#
+            ));
+            assert_eq!(
+                problems(&config),
+                [IdentityProviderProblem::InvalidId { id: id.into() }],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oidc_provider_without_issuer_is_refused() {
+        for issuer in ["", "issuer = \"\""] {
+            let config = providers(&format!(
+                r#"
+                public_url = "https://bosun.example.com"
+                [[identity_providers]]
+                id = "corp"
+                kind = "oidc"
+                client_id = "c"
+                client_secret = "s"
+                {issuer}
+                "#
+            ));
+            assert_eq!(
+                problems(&config),
+                [IdentityProviderProblem::IssuerMissing { id: "corp".into() }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_github_provider_with_an_issuer_is_refused() {
+        let config = providers(
+            r#"
+            public_url = "https://bosun.example.com"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            issuer = "https://github.com"
+            client_id = "c"
+            client_secret = "s"
+            "#,
+        );
+        assert_eq!(
+            problems(&config),
+            [IdentityProviderProblem::IssuerNotAllowed { id: "gh".into() }]
+        );
+    }
+
+    #[test]
+    fn an_unset_or_empty_client_secret_variable_is_refused() {
+        let config = providers(
+            r#"
+            public_url = "https://bosun.example.com"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "env:GH_SECRET"
+            "#,
+        );
+        let expected = [IdentityProviderProblem::ClientSecretEnvUnset {
+            id: "gh".into(),
+            var: "GH_SECRET".into(),
+        }];
+        assert_eq!(problems(&config), expected);
+        let empty = config
+            .identity_provider_settings(|_| Some(String::new()))
+            .unwrap_err();
+        assert_eq!(empty.problems, expected);
+    }
+
+    #[test]
+    fn identity_provider_validation_reports_every_problem() {
+        let config = providers(
+            r#"
+            [[identity_providers]]
+            id = "Bad"
+            kind = "oidc"
+            client_id = "c"
+            client_secret = "env:MISSING"
+            "#,
+        );
+        assert_eq!(problems(&config).len(), 4);
+    }
+
+    #[test]
+    fn identity_provider_debug_never_prints_the_client_secret() {
+        let config = providers(
+            r#"
+            public_url = "https://bosun.example.com"
+            [[identity_providers]]
+            id = "gh"
+            kind = "github"
+            client_id = "c"
+            client_secret = "literal-secret"
+            "#,
+        );
+        assert!(!format!("{config:?}").contains("literal-secret"));
+        let settings = config.identity_provider_settings(no_env).unwrap();
+        assert!(!format!("{settings:?}").contains("literal-secret"));
+    }
+
+    #[test]
+    fn a_model_that_sets_api_key_is_refused() {
+        let parsed = toml::from_str::<ControlConfig>(
+            r#"
+            [models.main]
+            provider = "anthropic"
+            name = "claude-sonnet-4-5"
+            api_key = "env:ANTHROPIC_API_KEY"
+            "#,
+        );
+        let error = parsed.unwrap_err().to_string();
+        assert!(error.contains("api_key is no longer used"), "{error}");
+    }
+
+    #[test]
+    fn env_value_is_read_from_the_environment() {
+        let var = "BOSUN_TEST_SECRET_VALUE";
+        unsafe {
+            std::env::set_var(var, "from-env");
+        }
+        assert_eq!(
+            resolve_secret_value(&format!("env:{var}")).unwrap(),
+            "from-env"
+        );
+    }
+
+    #[test]
+    fn missing_or_empty_env_value_is_an_error() {
+        let missing = "BOSUN_TEST_MISSING_SECRET_VALUE";
+        let empty = "BOSUN_TEST_EMPTY_SECRET_VALUE";
+        unsafe {
+            std::env::remove_var(missing);
+            std::env::set_var(empty, "");
+        }
+        assert!(matches!(
+            resolve_secret_value(&format!("env:{missing}")),
+            Err(SecretValueError::MissingEnvVar { var }) if var == missing
+        ));
+        assert!(matches!(
+            resolve_secret_value(&format!("env:{empty}")),
+            Err(SecretValueError::MissingEnvVar { .. })
+        ));
+    }
+
+    #[test]
+    fn literal_value_is_used_as_is() {
+        assert_eq!(resolve_secret_value("literal").unwrap(), "literal");
+    }
+
+    #[test]
     fn parked_after_days_defaults_to_three() {
         let config: ControlConfig = toml::from_str("").unwrap();
         assert_eq!(config.parked_after_days, 3);
@@ -378,13 +1125,11 @@ mod tests {
             [models.main]
             provider = "anthropic"
             name = "claude-sonnet-4-5"
-            api_key = "env:ANTHROPIC_API_KEY"
             base_url = "https://api.anthropic.com"
 
             [models.cheap]
             provider = "openai"
             name = "gpt-4o-mini"
-            api_key = "sk-test"
 
             [personas.coder]
             model = "main"
@@ -407,7 +1152,6 @@ mod tests {
         let main = &config.models["main"];
         assert_eq!(main.provider, "anthropic");
         assert_eq!(main.name, "claude-sonnet-4-5");
-        assert_eq!(main.api_key, "env:ANTHROPIC_API_KEY");
         assert_eq!(main.base_url.as_deref(), Some("https://api.anthropic.com"));
 
         let cheap = &config.models["cheap"];
@@ -439,7 +1183,6 @@ mod tests {
             [models.main]
             provider = "anthropic"
             name = "claude-sonnet-4-5"
-            api_key = "x"
 
             [personas.coder]
             model = "main"
@@ -458,7 +1201,6 @@ mod tests {
             [models.main]
             provider = "anthropic"
             name = "claude-sonnet-4-5"
-            api_key = "x"
 
             [personas.coder]
             model = "main"
@@ -499,7 +1241,6 @@ mod tests {
             [models.main]
             provider = "anthropic"
             name = "claude-sonnet-4-5"
-            api_key = "x"
 
             [personas.coder]
             model = "main"
@@ -523,7 +1264,6 @@ mod tests {
             [models.main]
             provider = "anthropic"
             name = "claude-sonnet-4-5"
-            api_key = "x"
 
             [personas.coder]
             model = "main"
@@ -632,7 +1372,6 @@ mod tests {
             [models.main]
             provider = "anthropic"
             name = "claude-sonnet-4-5"
-            api_key = "env:ANTHROPIC_API_KEY"
             "#,
         )
         .unwrap();
@@ -657,6 +1396,64 @@ mod tests {
     fn node_config_defaults_to_no_browse_roots() {
         let config: NodeConfig = toml::from_str("").unwrap();
         assert!(config.browse_roots.is_empty());
+    }
+
+    fn node_config_with_cp_url(cp_url: &str) -> NodeConfig {
+        NodeConfig {
+            cp_url: cp_url.into(),
+            ..NodeConfig::default()
+        }
+    }
+
+    #[test]
+    fn node_config_accepts_https_and_loopback_http() {
+        for cp_url in [
+            "https://bosun.example.com",
+            "https://10.0.0.5:8090",
+            "http://localhost:8090",
+            "http://127.0.0.1:8090",
+            "http://[::1]:8090",
+            "http://[0:0:0:0:0:0:0:1]:8090",
+        ] {
+            assert_eq!(
+                node_config_with_cp_url(cp_url).validate(),
+                Ok(()),
+                "{cp_url}"
+            );
+        }
+        assert_eq!(NodeConfig::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn node_config_refuses_http_to_a_host_that_is_not_loopback() {
+        for cp_url in [
+            "http://bosun.example.com",
+            "http://10.0.0.5:8090",
+            "http://control:8090",
+            "http://127.0.0.2:8090",
+            "http://localhost.example.com",
+        ] {
+            assert!(
+                matches!(
+                    node_config_with_cp_url(cp_url).validate(),
+                    Err(NodeConfigError::CpUrlNotHttps { .. })
+                ),
+                "{cp_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_config_refuses_a_cp_url_that_is_not_http_or_https() {
+        for cp_url in ["ftp://bosun.example.com", "bosun.example.com", ""] {
+            assert!(
+                matches!(
+                    node_config_with_cp_url(cp_url).validate(),
+                    Err(NodeConfigError::CpUrlInvalid { .. })
+                ),
+                "{cp_url}"
+            );
+        }
     }
 
     #[test]

@@ -60,3 +60,7 @@ Wire and config follow: session records stop carrying `forwarder_addr`, heartbea
 - The control plane must push to a node that is not polling — for example to broadcast a command with no poll waiting to carry it. The tunnel then carries control frames too.
 - Real multi-user isolation or untrusted nodes require authentication and authorization on the control plane.
 - Node count or message volume makes the in-memory command queue and per-session tunnels too heavy; a broker then earns its process.
+
+## Notes
+
+- 2026-12-06: Node requests are authenticated. A node enrols in one team with a one-time enrolment token, and every poll and tunnel request carries `Authorization: Bearer <node token>`. A node refuses a plain `http` `cp_url` to any host but `localhost`, `127.0.0.1` or `::1`. See `2026-12-06-node-enrolment.md`.

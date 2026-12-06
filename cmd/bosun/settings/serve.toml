@@ -1,7 +1,19 @@
-# Control-plane configuration. Every field is optional.
+# Control-plane configuration. Every field but database_url and master_key is
+# optional.
 listen_addr = "127.0.0.1:8090"
+# The Postgres database, as the bosun_app role. A literal or `env:VAR`.
+database_url = "env:BOSUN_DATABASE_URL"
+# The role that owns the tables, in the same forms. When set, boot applies
+# the migrations with it; when not, boot fails unless they are applied.
+# database_owner_url = "env:BOSUN_DATABASE_OWNER_URL"
+# The environment variable that holds the master key: 32 random bytes in
+# base64, made with `openssl rand -base64 32`. Must be `env:VAR`.
+master_key = "env:BOSUN_MASTER_KEY"
+# The URL people open the control plane at. Needed when identity_providers
+# lists a provider.
+# public_url = "https://bosun.example.com"
 # node_timeout_secs = 30
-# data_dir = "data"
+# data_dir = "data"  # persona prompt files
 # nudge = true  # append the loop's [harness nudge] message when a turn ends
 #               # with prose and no tool call; false leaves that wake waiting
 #               # for the operator
@@ -10,12 +22,11 @@ listen_addr = "127.0.0.1:8090"
 # parked_after_days = 3  # days a quiet tree stays "to review" before Work
 #                        # shows it as parked
 
-# Models are the provider entries personas bind to by name. The api_key may be
-# a literal or an `env:VAR` reference read at boot.
+# Models are the provider entries personas bind to by name. A model holds no
+# key: each team adds its own key for each provider in Setup, Keys.
 # [models.default]
 # provider = "anthropic"
 # name = "claude-sonnet-4-5"
-# api_key = "env:ANTHROPIC_API_KEY"
 # price_input_per_mtok = 3
 # price_output_per_mtok = 15
 # max_output_tokens = 32768  # output budget per completion, counting reasoning
@@ -28,7 +39,6 @@ listen_addr = "127.0.0.1:8090"
 # provider = "openai"
 # name = "code"
 # base_url = "http://switchyard:4000/v1"
-# api_key = "unused"
 # max_output_tokens = 32768
 
 # Personas are what sessions run under: a model binding, a permission mode,
@@ -45,3 +55,22 @@ listen_addr = "127.0.0.1:8090"
 
 # The persona sessions use when none is given.
 # default_persona = "coder"
+
+# Identity providers people sign in with. Listing one needs public_url
+# above. client_secret is a literal or
+# `env:VAR`. scopes defaults to "openid email profile" for oidc and
+# "read:user user:email" for github; name defaults to id.
+# [[identity_providers]]
+# id = "corp"
+# kind = "oidc"
+# name = "Corp sign-in"
+# issuer = "https://id.example.com"
+# client_id = "bosun"
+# client_secret = "env:BOSUN_OIDC_CLIENT_SECRET"
+#
+# [[identity_providers]]
+# id = "github"
+# kind = "github"
+# name = "GitHub"
+# client_id = "Iv1.0123456789abcdef"
+# client_secret = "env:BOSUN_GITHUB_CLIENT_SECRET"

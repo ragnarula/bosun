@@ -4,8 +4,8 @@ import { loadChoices, saveChoices, type StartChoices } from "./startChoices";
 
 function stored(value: string) {
   const { storage } = memoryPlatform();
-  storage.set("start.choices", value);
-  return loadChoices(storage);
+  storage.set("start.choices.team-1", value);
+  return loadChoices(storage, "team-1");
 }
 
 describe("loadChoices", () => {
@@ -18,20 +18,35 @@ describe("loadChoices", () => {
       source: { kind: "repo", url: "https://x.test/a.git", ref: "main" },
       recent: [{ kind: "folder", node: "dock-02", path: "/srv/a" }],
     };
-    saveChoices(storage, choices);
+    saveChoices(storage, "team-1", choices);
 
-    expect(loadChoices(storage)).toEqual(choices);
+    expect(loadChoices(storage, "team-1")).toEqual(choices);
+  });
+
+  it("keeps each team's choices apart", () => {
+    const { storage } = memoryPlatform();
+    saveChoices(storage, "team-1", {
+      machine: { kind: "node", name: "dock-02" },
+      mcp: [],
+      recent: [],
+    });
+
+    expect(loadChoices(storage, "team-2")).toEqual({ mcp: [], recent: [] });
   });
 
   it("reads back any free machine", () => {
     const { storage } = memoryPlatform();
-    saveChoices(storage, { machine: { kind: "any" }, mcp: [], recent: [] });
+    saveChoices(storage, "team-1", {
+      machine: { kind: "any" },
+      mcp: [],
+      recent: [],
+    });
 
-    expect(loadChoices(storage).machine).toEqual({ kind: "any" });
+    expect(loadChoices(storage, "team-1").machine).toEqual({ kind: "any" });
   });
 
   it("starts empty with nothing stored or a value that is not JSON", () => {
-    expect(loadChoices(memoryPlatform().storage)).toEqual({
+    expect(loadChoices(memoryPlatform().storage, "team-1")).toEqual({
       mcp: [],
       recent: [],
     });

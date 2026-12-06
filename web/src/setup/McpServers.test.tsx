@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -11,7 +12,7 @@ import type { McpServer } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import type { Platform } from "../platform/platform";
 import { json, stubFetch } from "../testing/fakeFetch";
-import { testPlatform } from "../testing/fixtures";
+import { testAccount, testPlatform } from "../testing/fixtures";
 import { McpServers } from "./McpServers";
 
 afterEach(() => {
@@ -38,7 +39,9 @@ function renderServers(
 ) {
   render(
     <PlatformContext value={platform}>
-      <McpServers servers={servers} reload={reload} />
+      <AccountContext value={testAccount}>
+        <McpServers servers={servers} reload={reload} />
+      </AccountContext>
     </PlatformContext>,
   );
   return reload;

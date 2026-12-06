@@ -6,27 +6,37 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use bosun_agent::adapters::provider_for;
-use bosun_agent::config::resolve_api_key;
-use bosun_agent::config::resolve_model;
-use bosun_agent::provider::Provider;
-use bosun_agent::provider::ProviderError;
+use bosun_agent::adapters::Models;
+use bosun_agent::adapters::SUPPORTED_PROVIDERS;
 use bosun_common::config::ControlConfig;
 use bosun_common::config::NodeConfig;
+use bosun_common::config::SecretValueError;
 use bosun_common::config::load_cli_config;
 use bosun_common::config::load_config;
+use bosun_common::config::resolve_secret_value;
 #[cfg(windows)]
 use bosun_common::error::ErrorExt;
 use bosun_common::telemetry::setup_logging;
 use bosun_control::api::AppState;
 use bosun_control::commands::CommandQueue;
+use bosun_control::identity::GITHUB_API_URL;
+use bosun_control::identity::GITHUB_WEB_URL;
+use bosun_control::identity::IdentityProviders;
 use bosun_control::loops::AgentRegistry;
-use bosun_control::mcp_manager::McpManager;
+use bosun_control::mcp_manager::McpManagers;
 use bosun_control::registry::NodeRegistry;
+use bosun_control::sign_in::SignIn;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
 use bosun_node::manager::NodeManager;
-use bosun_store::store::Store;
+use bosun_node::node_token::Join;
+use bosun_node::node_token::join;
+use bosun_node::node_token::node_token_path;
+use bosun_node::node_token::read_node_token;
+use bosun_store::database;
+use bosun_store::invitation::INVITATION_DAYS;
+use bosun_store::migrate;
+use bosun_store::team_store::Directory;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
@@ -35,7 +45,14 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+mod import;
+mod invite;
 mod update;
+
+/// How long one request to an identity provider may take, so a provider
+/// that does not answer cannot stop the control plane starting or hold a
+/// sign-in open.
+const IDENTITY_PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
 #[command(name = "bosun", version, about = "Control panel for coding agents")]
@@ -50,21 +67,53 @@ enum Command {
     Serve(ServeArgs),
     /// Run a node daemon.
     Node(NodeArgs),
-    /// Update this binary to the control plane's version, or demand updates
-    /// from nodes. The self-update fetches its binary from the release feed:
-    /// BOSUN_UPDATE_BASE_URL when set, else GitHub Releases.
+    /// Update this binary to the control plane's version. The binary comes
+    /// from the release feed: BOSUN_UPDATE_BASE_URL when set, else GitHub
+    /// Releases.
     Update(UpdateArgs),
 }
 
 #[derive(Args)]
 struct ServeArgs {
-    /// Path to the control-plane config file.
-    #[arg(long)]
-    config: PathBuf,
+    /// Path to the control-plane config file. Required.
+    // Global so it may follow a subcommand too. clap refuses a global
+    // argument that is also required, so run_serve checks it.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     /// Override the log filter. Defaults to RUST_LOG, then info.
-    #[arg(long)]
+    #[arg(long, global = true)]
     log_filter: Option<String>,
+    #[command(subcommand)]
+    command: Option<ServeCommand>,
 }
+
+#[derive(Subcommand)]
+enum ServeCommand {
+    /// Operator tasks on the control plane's database.
+    #[command(subcommand)]
+    Admin(AdminCommand),
+}
+
+#[derive(Subcommand)]
+enum AdminCommand {
+    /// Copy a single-user store into a new team and print an invitation
+    /// link. The person who signs in with it owns that team.
+    Import {
+        /// Path to the single-user store, `<data_dir>/store.db`.
+        store: PathBuf,
+    },
+    /// Print a link that lets one person create an account. They get a
+    /// personal team.
+    Invite {
+        /// Days until the link expires.
+        #[arg(long, default_value_t = INVITATION_DAYS, value_parser = clap::value_parser!(i64).range(1..=MAX_INVITATION_DAYS))]
+        days: i64,
+    },
+}
+
+/// The longest an invitation may stay valid, so its expiry time cannot
+/// overflow.
+const MAX_INVITATION_DAYS: i64 = 365;
 
 #[derive(Args)]
 struct NodeArgs {
@@ -79,12 +128,19 @@ struct NodeArgs {
     /// when no --config is given.
     #[arg(long)]
     rollback: bool,
+    /// Enrol this node with an enrolment token from Setup, Machines, Add
+    /// machine, keep the node token in <work_dir>/node-token, and start.
+    /// Ignored when <work_dir>/node-token exists already.
+    #[arg(long, value_name = "TOKEN", conflicts_with = "rollback")]
+    join: Option<String>,
 }
+
+/// The exit status of a node the control plane does not accept, so a service
+/// manager that restarts on failure can be told not to restart on this one.
+const UNAUTHENTICATED_EXIT_CODE: i32 = 2;
 
 #[derive(Args)]
 struct UpdateArgs {
-    /// Nodes to command an update on. When omitted, updates this binary.
-    nodes: Vec<String>,
     /// Allow a downgrade to the control plane's version.
     #[arg(long)]
     force: bool,
@@ -132,12 +188,53 @@ fn resolve_cp_url_from(flag: Option<&str>, env_url: Option<String>, stored: Stri
 /// like an absent one, so the client never sends an empty Authorization
 /// header. The resolved value only lives in the GitHub client and is never
 /// stored or exposed.
-fn resolve_github_token(github_token: &Option<String>) -> Result<Option<String>, ProviderError> {
+fn resolve_github_token(github_token: &Option<String>) -> Result<Option<String>, SecretValueError> {
     Ok(github_token
         .as_deref()
-        .map(resolve_api_key)
+        .map(resolve_secret_value)
         .transpose()?
         .filter(|token| !token.is_empty()))
+}
+
+/// Applies the migrations with `database_owner_url` when it is set, or else
+/// checks that the database has them, refuses a `database_url` role that
+/// row-level security does not apply to, and returns the directory over a
+/// pool of `database_url`.
+async fn open_database(config: &ControlConfig) -> anyhow::Result<Directory> {
+    if config.database_url.is_empty() {
+        anyhow::bail!("database_url is required");
+    }
+    let database_url =
+        resolve_secret_value(&config.database_url).context("failed to resolve database_url")?;
+    let pool = database::pool(&database_url)?;
+    if let Some(owner_url) = config.database_owner_url.as_deref() {
+        let owner_url =
+            resolve_secret_value(owner_url).context("failed to resolve database_owner_url")?;
+        let mut owner = database::connect(&owner_url)
+            .await
+            .context("failed to connect with database_owner_url")?;
+        migrate::migrate(&mut owner)
+            .await
+            .context("failed to migrate the database")?;
+    }
+    let app = pool
+        .get()
+        .await
+        .context("failed to connect with database_url")?;
+    database::check_app_role(&app).await.context(
+        "database_url must name a role that row-level security applies to, such as bosun_app",
+    )?;
+    if config.database_owner_url.is_none()
+        && !migrate::is_current(&app)
+            .await
+            .context("failed to check the database migrations")?
+    {
+        anyhow::bail!(
+            "the database does not have every migration; set database_owner_url so boot applies them"
+        );
+    }
+    drop(app);
+    Ok(Directory::new(pool))
 }
 
 /// Builds the HTTP client the CLI uses to reach the control plane. When
@@ -153,10 +250,25 @@ fn cp_client() -> anyhow::Result<reqwest::Client> {
 
 async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     setup_logging(args.log_filter.as_deref())?;
+    let config_path = args.config.context("--config is required")?;
     let mut config: ControlConfig =
-        load_config(&args.config).context("failed to load control-plane config")?;
-    // The error's Display lists every problem on its own line.
+        load_config(&config_path).context("failed to load control-plane config")?;
+    if let Some(ServeCommand::Admin(command)) = args.command {
+        let output = match command {
+            AdminCommand::Import { store } => {
+                let master_key = config.master_key(|var| std::env::var(var).ok())?;
+                import::run_admin_import(&config, &master_key, &store).await?
+            }
+            AdminCommand::Invite { days } => invite::run_admin_invite(&config, days).await?,
+        };
+        println!("{output}");
+        return Ok(());
+    }
+    // Each error's Display lists every problem on its own line.
     config.validate_personas()?;
+    let master_key = config.master_key(|var| std::env::var(var).ok())?;
+    let identity_provider_settings =
+        config.identity_provider_settings(|var| std::env::var(var).ok())?;
     if let Some(redirect_uri) = config.oauth_redirect_uri.as_deref() {
         // The callback route registers here; a path the router cannot serve
         // or already serves would leave the callback unreachable, so the
@@ -194,30 +306,23 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     config
         .load_persona_prompts()
         .context("failed to load persona prompts")?;
-    let store = Store::open(&config.data_dir.join("store.db")).with_context(|| {
-        format!(
-            "failed to open the session store at {}",
-            config.data_dir.display()
-        )
-    })?;
+    let directory = open_database(&config).await?;
 
-    let mut providers: HashMap<String, Arc<dyn Provider>> = HashMap::new();
     let mut prices: HashMap<String, (f64, f64)> = HashMap::new();
-    let mut model_names: Vec<&String> = config.models.keys().collect();
-    model_names.sort();
-    for name in model_names {
-        let resolved = resolve_model(&config.models, Some(name))?;
-        let provider = provider_for(&resolved)?;
-        providers.insert(name.clone(), Arc::from(provider));
+    for (name, model) in &config.models {
+        if !SUPPORTED_PROVIDERS.contains(&model.provider.as_str()) {
+            anyhow::bail!(
+                "model {name} has provider {}, which is not one of {}",
+                model.provider,
+                SUPPORTED_PROVIDERS.join(", ")
+            );
+        }
         prices.insert(
             name.clone(),
-            (
-                resolved.config.price_input_per_mtok,
-                resolved.config.price_output_per_mtok,
-            ),
+            (model.price_input_per_mtok, model.price_output_per_mtok),
         );
     }
-    if providers.is_empty() {
+    if config.models.is_empty() {
         warn!("no models configured; sessions cannot run");
     }
     if config.personas.is_empty() {
@@ -227,18 +332,18 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
     let github_token = resolve_github_token(&config.github_token)?;
     let mcp_oauth = bosun_control::mcp_oauth::McpOAuthContext::new(
         reqwest::Client::new(),
-        store.clone(),
         config.oauth_redirect_uri.clone(),
     );
     // Every enabled server connects in its own task, so a server that is down
     // delays nothing here and does not stop the control plane from starting.
-    let mcp = Arc::new(McpManager::new(
-        store.clone(),
-        mcp_oauth.clone(),
-        reqwest::Client::new(),
-    ));
-    mcp.start().await;
-    let mut loops = AgentRegistry::new(providers.clone(), config.personas.clone(), prices);
+    let mcp = Arc::new(McpManagers::new(mcp_oauth.clone(), reqwest::Client::new()));
+    let stores = bosun_control::team_stores(&directory, &master_key)
+        .await
+        .context("failed to list the teams")?;
+    mcp.start(&stores).await;
+    // One HTTP client for every model call, so calls share its connections.
+    let models = Models::new(config.models.clone(), reqwest::Client::new());
+    let mut loops = AgentRegistry::new(models, config.personas.clone(), prices);
     loops.mcp = Some(mcp.clone());
     loops.nudge = config.nudge;
     let github = GitHubClient::new(
@@ -246,6 +351,27 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         "https://raw.githubusercontent.com",
         github_token,
     );
+
+    let identity_client = reqwest::Client::builder()
+        .timeout(IDENTITY_PROVIDER_TIMEOUT)
+        .build()
+        .context("failed to build the identity provider client")?;
+    let identity_providers = IdentityProviders::discover(
+        &identity_client,
+        identity_provider_settings,
+        GITHUB_WEB_URL,
+        GITHUB_API_URL,
+    )
+    .await;
+
+    // Boot requires public_url when a provider is configured; with none, no
+    // callback URL is ever made.
+    let public_url = if config.identity_providers.is_empty() {
+        None
+    } else {
+        config.public_url.clone()
+    };
+    let sign_in = SignIn::new(identity_client, public_url)?;
 
     let state = Arc::new(AppState {
         registry: Arc::new(NodeRegistry::new(Duration::from_secs(
@@ -255,15 +381,17 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
             config.node_timeout_secs,
         ))),
         tunnels: Arc::new(TunnelRegistry::new()),
-        store,
+        directory,
+        master_key,
         github,
         loops: Arc::new(loops),
-        providers,
         personas: config.personas,
         default_persona: config.default_persona,
         oauth_redirect_uri: config.oauth_redirect_uri,
         cors_origins: config.cors_origins,
         parked_after_days: config.parked_after_days,
+        identity_providers,
+        sign_in,
         mcp_oauth,
         mcp,
     });
@@ -275,7 +403,10 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         state.tunnels.clone(),
     );
     bosun_control::api::recover(&state).await;
-    tokio::spawn(bosun_control::push::run(state.store.clone()));
+    tokio::spawn(bosun_control::push::run(
+        state.directory.clone(),
+        state.master_key.clone(),
+    ));
     let app = bosun_control::api::router(state);
 
     let listener = tokio::net::TcpListener::bind(&config.listen_addr)
@@ -449,6 +580,7 @@ async fn run_node(args: NodeArgs) -> anyhow::Result<()> {
         .as_deref()
         .context("node boot requires --config")?;
     let config: NodeConfig = load_config(config_path).context("failed to load node config")?;
+    config.validate()?;
     info!(
         cp_url = %config.cp_url,
         node_name = %config.node_name,
@@ -457,6 +589,37 @@ async fn run_node(args: NodeArgs) -> anyhow::Result<()> {
 
     let tls_config =
         bosun_common::tls::load_client_config(config.ca_cert.as_deref())?.map(Arc::new);
+    let token_path = node_token_path(&config.work_dir);
+    if let Some(enrolment_token) = &args.join {
+        let client = bosun_common::tls::reqwest_client_with_tls(tls_config.clone())
+            .context("failed to build the enrolment HTTP client")?;
+        match join(
+            &client,
+            &config.cp_url,
+            enrolment_token,
+            &config.node_name,
+            &token_path,
+        )
+        .await?
+        {
+            Join::Enrolled { team_id } => info!(
+                team_id = %team_id,
+                node_name = %config.node_name,
+                "node enrolled"
+            ),
+            Join::AlreadyEnrolled => info!(
+                path = %token_path.display(),
+                "the node is enrolled already; --join is ignored"
+            ),
+        }
+    }
+    let Some(node_token) = read_node_token(&token_path)? else {
+        anyhow::bail!(
+            "{} does not exist: the node is not enrolled. Make an enrolment token in Setup, Machines, Add machine, and run `bosun node --config {} --join <token>`",
+            token_path.display(),
+            config_path.display()
+        );
+    };
     let manager = Arc::new(NodeManager::new(
         config.work_dir.clone(),
         config.browse_roots.clone(),
@@ -465,43 +628,48 @@ async fn run_node(args: NodeArgs) -> anyhow::Result<()> {
     ));
     // The one outbound tunnel starts at boot and reconnects on its own, so
     // every session's tool calls reach the control plane as soon as it is up.
-    manager.start_node_tunnel(&config.node_name);
+    let tunnel = manager.start_node_tunnel(&config.node_name, &node_token);
     manager.restore().await;
     // Sessions are restored and the tunnel is up, so the node is as ready
     // as it gets. Under Type=notify the unit is not started until this.
     bosun_node::notify::ready();
 
     let polling = manager.clone();
-    tokio::select! {
+    let unauthenticated = tokio::select! {
         _ = bosun_node::poll::run_poll_loop(
             config.cp_url.clone(),
             config.node_name.clone(),
+            node_token,
             polling,
             tls_config,
             config.update.enabled,
             config.update.base_url.clone(),
             bosun_node::poll::UPDATE_RETRY_DELAY,
-        ) => {}
-        _ = shutdown_signal() => {}
-    }
+        ) => true,
+        Ok(_) = tunnel => true,
+        _ = shutdown_signal() => false,
+    };
     // The node is going down: kill the shells it is running, so a restart
     // cannot leave a command running with nothing left to report its exit to.
     // Nothing re-runs that call by itself: the control plane records the
     // failure, and a boot that resumes the session is what re-issues it.
     manager.kill_all_shells().await;
+    if unauthenticated {
+        tracing::error!(
+            node_name = %config.node_name,
+            "the control plane does not accept this node's token: the node was removed from its team or the token is wrong; enrol it again with --join"
+        );
+        std::process::exit(UNAUTHENTICATED_EXIT_CODE);
+    }
     Ok(())
 }
 
 async fn run_update_cmd(args: UpdateArgs) -> anyhow::Result<()> {
     let cp_url = resolve_cp_url(args.cp_url.as_deref())?;
     let client = cp_client()?;
-    if args.nodes.is_empty() {
-        update::run_update(&client, &cp_url, args.force)
-            .await
-            .map_err(anyhow::Error::from)
-    } else {
-        update::update_nodes(&client, &cp_url, &args.nodes, args.force).await
-    }
+    update::run_update(&client, &cp_url, args.force)
+        .await
+        .map_err(anyhow::Error::from)
 }
 
 #[cfg(test)]
@@ -692,6 +860,77 @@ mod tests {
     }
 
     #[test]
+    fn serve_admin_import_takes_the_store_and_config_on_either_side() {
+        for argv in [
+            [
+                "bosun",
+                "serve",
+                "--config",
+                "serve.toml",
+                "admin",
+                "import",
+                "store.db",
+            ],
+            [
+                "bosun",
+                "serve",
+                "admin",
+                "import",
+                "store.db",
+                "--config",
+                "serve.toml",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("serve admin import should parse");
+            let Command::Serve(args) = cli.command else {
+                panic!("expected the serve command");
+            };
+            assert_eq!(args.config.as_deref(), Some(Path::new("serve.toml")));
+            let Some(ServeCommand::Admin(AdminCommand::Import { store })) = args.command else {
+                panic!("expected the import command");
+            };
+            assert_eq!(store, Path::new("store.db"));
+        }
+    }
+
+    #[test]
+    fn serve_admin_invite_takes_days_from_one_to_the_maximum_and_defaults_to_seven() {
+        let days = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv)?;
+            let Command::Serve(args) = cli.command else {
+                panic!("expected the serve command");
+            };
+            let Some(ServeCommand::Admin(AdminCommand::Invite { days })) = args.command else {
+                panic!("expected the invite command");
+            };
+            Ok::<_, clap::Error>(days)
+        };
+        let base = [
+            "bosun",
+            "serve",
+            "--config",
+            "serve.toml",
+            "admin",
+            "invite",
+        ];
+
+        assert_eq!(days(&base).unwrap(), INVITATION_DAYS);
+        assert_eq!(days(&[&base[..], &["--days", "30"]].concat()).unwrap(), 30);
+        let max = MAX_INVITATION_DAYS.to_string();
+        assert_eq!(
+            days(&[&base[..], &["--days", &max]].concat()).unwrap(),
+            MAX_INVITATION_DAYS
+        );
+        let over = (MAX_INVITATION_DAYS + 1).to_string();
+        for refused in ["0", "-1", over.as_str()] {
+            assert!(
+                days(&[&base[..], &["--days", refused]].concat()).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
     fn help_lists_serve_node_and_update_only() {
         use clap::CommandFactory as _;
 
@@ -710,7 +949,6 @@ mod tests {
         };
         assert!(!args.force);
         assert!(args.cp_url.is_none());
-        assert!(args.nodes.is_empty(), "no node args means self-update");
 
         let forced =
             Cli::try_parse_from(["bosun", "update", "--force"]).expect("--force should parse");
@@ -718,7 +956,6 @@ mod tests {
             panic!("expected the update command");
         };
         assert!(args.force);
-        assert!(args.nodes.is_empty());
 
         let with_url =
             Cli::try_parse_from(["bosun", "update", "--cp-url", "http://cp:8090", "--force"])
@@ -731,29 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn update_args_parse_named_nodes_as_an_update_command() {
-        let with_node =
-            Cli::try_parse_from(["bosun", "update", "node-a"]).expect("a node should parse");
-        let Command::Update(args) = with_node.command else {
-            panic!("expected the update command");
-        };
-        assert_eq!(args.nodes, ["node-a"]);
-        assert!(!args.force);
-
-        let forced = Cli::try_parse_from(["bosun", "update", "node-a", "node-b", "--force"])
-            .expect("nodes and --force should parse");
-        let Command::Update(args) = forced.command else {
-            panic!("expected the update command");
-        };
-        assert_eq!(args.nodes, ["node-a", "node-b"]);
-        assert!(args.force);
-
-        let flag_first = Cli::try_parse_from(["bosun", "update", "--force", "node-a"])
-            .expect("--force before a node should parse");
-        let Command::Update(args) = flag_first.command else {
-            panic!("expected the update command");
-        };
-        assert_eq!(args.nodes, ["node-a"]);
-        assert!(args.force);
+    fn update_takes_no_node_names() {
+        assert!(Cli::try_parse_from(["bosun", "update", "node-a"]).is_err());
     }
 }

@@ -5,7 +5,7 @@ import { expect, test, type Page } from "@playwright/test";
  * one are answered in the browser. */
 async function intercept(page: Page, path: string, body?: unknown) {
   const sent: unknown[] = [];
-  await page.route(`**/api/v1${path}`, async (route) => {
+  await page.route(`**/api/v1/teams/*${path}`, async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     sent.push(route.request().postData());
     await route.fulfill(body === undefined ? { status: 204 } : { json: body });

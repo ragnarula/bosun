@@ -21,15 +21,20 @@ export interface StartChoices {
   recent: Source[];
 }
 
-const KEY = "start.choices";
+// Each team keeps its own choices: its machines, servers and repositories
+// differ from another team's.
+const keyOf = (team: string) => `start.choices.${team}`;
 const RECENT_LIMIT = 5;
 
-/** The stored choices. A part that is not the shape this build writes, such
- * as one another build wrote, is dropped. */
-export function loadChoices(storage: PlatformStorage): StartChoices {
+/** `team`'s stored choices. A part that is not the shape this build writes,
+ * such as one another build wrote, is dropped. */
+export function loadChoices(
+  storage: PlatformStorage,
+  team: string,
+): StartChoices {
   let stored: unknown;
   try {
-    stored = JSON.parse(storage.get(KEY) ?? "{}");
+    stored = JSON.parse(storage.get(keyOf(team)) ?? "{}");
   } catch {
     stored = undefined;
   }
@@ -80,8 +85,12 @@ function isSource(value: unknown): value is Source {
   );
 }
 
-export function saveChoices(storage: PlatformStorage, choices: StartChoices) {
-  storage.set(KEY, JSON.stringify(choices));
+export function saveChoices(
+  storage: PlatformStorage,
+  team: string,
+  choices: StartChoices,
+) {
+  storage.set(keyOf(team), JSON.stringify(choices));
 }
 
 /** `recent` with `source` first, once. */

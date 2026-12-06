@@ -20,12 +20,16 @@ bosun-store.workspace = true
 clap.workspace = true
 hyper-util.workspace = true
 reqwest.workspace = true
+# Reads a single-user store for `bosun serve admin import`.
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 bosun-common = { workspace = true, features = ["test-support"] }
+bosun-store = { workspace = true, features = ["testing"] }
 lzma-rs.workspace = true
 rcgen.workspace = true
 semver.workspace = true

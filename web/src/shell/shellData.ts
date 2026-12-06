@@ -12,6 +12,8 @@ export interface ShellData {
   /** The crew of the open session's tree, from its stream, and its root's
    * changes. */
   openCrew: OpenCrew;
+  /** Whether the sidebar shows, which then holds the account menu. */
+  laptop: boolean;
 }
 
 /** What the open session's tree has sent on its crew stream. */

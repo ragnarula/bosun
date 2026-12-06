@@ -54,12 +54,16 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
+use tracing::info_span;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::adapters::ConnectError;
+use crate::adapters::Models;
 use crate::prompt::LiveChild;
 use crate::prompt::session_context;
 use crate::prompt::system_prompt;
@@ -296,14 +300,16 @@ pub enum SpawnError {
 pub trait ChildSpawner: Send + Sync {
     fn spawn(
         &self,
-        store: bosun_store::store::Store,
+        store: bosun_store::team_store::TeamStore,
         request: SpawnChild,
     ) -> Pin<Box<dyn Future<Output = Result<String, SpawnError>> + Send>>;
 }
 
 pub struct LoopDeps {
-    pub store: bosun_store::store::Store,
-    pub provider: Arc<dyn crate::provider::Provider>,
+    pub store: bosun_store::team_store::TeamStore,
+    /// The configured models. Each model call builds its provider from here
+    /// with the team's key, read just before the call.
+    pub models: Models,
     pub tools: Arc<dyn ToolExecutor>,
     pub delta_sink: Arc<dyn DeltaSink>,
     /// The input-token count of the last completion that triggers a
@@ -317,8 +323,6 @@ pub struct LoopDeps {
     /// its target persona from here, and a session's persona prompt is read
     /// from it at every turn.
     pub personas: HashMap<String, PersonaConfig>,
-    /// Providers for persona models, keyed by model name.
-    pub providers: HashMap<String, Arc<dyn crate::provider::Provider>>,
     /// Per-model metering prices keyed by model name: (input, output). A
     /// model without an entry is metered at the start-time prices below.
     pub prices: HashMap<String, (f64, f64)>,
@@ -382,7 +386,7 @@ struct LoopState {
 }
 
 /// The provider and prices one model call runs under: resolved from the
-/// session's current model at turn start, so a persona switch changes the
+/// session's current model before the call, so a persona switch changes the
 /// provider on the next turn without restarting the loop.
 struct TurnModel {
     provider: Arc<dyn crate::provider::Provider>,
@@ -391,25 +395,21 @@ struct TurnModel {
 }
 
 impl LoopDeps {
-    /// The configured provider for `model`, or the loop's own start-time
-    /// provider when the control plane has no entry for it (legacy sessions
-    /// and tests). Prices follow the same lookup.
-    fn turn_model(&self, model: &str) -> TurnModel {
-        let provider = self
-            .providers
-            .get(model)
-            .cloned()
-            .unwrap_or_else(|| self.provider.clone());
+    /// The provider for one call of `model`, with the key the team has for
+    /// its provider now, and the model's prices. A model without prices is
+    /// metered at the start-time prices.
+    async fn turn_model(&self, model: &str) -> Result<TurnModel, ConnectError> {
+        let provider = self.models.connect(&self.store, model).await?;
         let (price_input_per_mtok, price_output_per_mtok) = self
             .prices
             .get(model)
             .copied()
             .unwrap_or((self.price_input_per_mtok, self.price_output_per_mtok));
-        TurnModel {
+        Ok(TurnModel {
             provider,
             price_input_per_mtok,
             price_output_per_mtok,
-        }
+        })
     }
 }
 
@@ -522,7 +522,14 @@ impl LoopHandle {
 /// Start one loop task for the session. The task logs its own errors.
 pub fn spawn_loop(session_id: String, deps: Arc<LoopDeps>) -> LoopHandle {
     let (sender, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
-    let task = tokio::spawn(async move {
+    // The loop outlives the request that starts it, so its span has no parent.
+    let span = info_span!(
+        parent: None,
+        "agent_loop",
+        team_id = %deps.store.team_id().as_str(),
+        session_id = %session_id
+    );
+    let run = async move {
         let result = async {
             // Wakes that arrive while a turn is in flight are queued here and
             // consumed by the next wake, so an event that lands mid-turn is
@@ -596,7 +603,8 @@ pub fn spawn_loop(session_id: String, deps: Arc<LoopDeps>) -> LoopHandle {
                 error = %error.display_chain()
             );
         }
-    });
+    };
+    let task = tokio::spawn(run.instrument(span));
     LoopHandle { sender, task }
 }
 
@@ -668,6 +676,11 @@ enum TurnOutcome {
     },
     Interrupted,
     Failed,
+    /// The turn could not call the model: the team has no key for
+    /// `provider`.
+    NoKey {
+        provider: String,
+    },
 }
 
 #[derive(Default)]
@@ -1102,6 +1115,42 @@ async fn handle_wake(
                 }
                 return Ok(());
             }
+            // A missing key is not a crash: the session waits for the user,
+            // who adds the key and sends a message. A child also tells its
+            // parent, which decides what to do with it.
+            TurnOutcome::NoKey { provider } => {
+                warn!(
+                    msg = "the team has no key for the model's provider",
+                    session_id = %session_id,
+                    provider = %provider
+                );
+                let text = no_key_text(&provider);
+                deps.store
+                    .append_event(
+                        session_id,
+                        &Event::Error {
+                            at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
+                            code: PROVIDER_KEY_MISSING.to_string(),
+                            text: text.clone(),
+                        },
+                    )
+                    .await?;
+                deps.store
+                    .set_state(session_id, SessionState::WaitingForInput)
+                    .await?;
+                if is_child {
+                    author_child_event(
+                        &deps.store,
+                        deps.mailbox.as_deref(),
+                        session_id,
+                        ChildEventKind::Failure,
+                        text,
+                        None,
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
             TurnOutcome::Empty { .. }
             | TurnOutcome::ToolCalls
             | TurnOutcome::Interrupted
@@ -1143,7 +1192,7 @@ pub const RESTART_REPORT_TEXT: &str =
 /// control plane calls this from boot recovery to report crash-interrupted
 /// children; the loop calls it from a child's own wake.
 pub async fn author_child_event(
-    store: &bosun_store::store::Store,
+    store: &bosun_store::team_store::TeamStore,
     mailbox: Option<&dyn LoopMailbox>,
     child_id: &str,
     kind: ChildEventKind,
@@ -1256,7 +1305,7 @@ async fn live_children(
 /// caller is answerable for; it constrains who may be asked about, never what
 /// a read may do, so a read-only session keeps the tool.
 async fn in_callers_line(
-    store: &bosun_store::store::Store,
+    store: &bosun_store::team_store::TeamStore,
     caller: &str,
     target: &str,
 ) -> anyhow::Result<bool> {
@@ -1274,7 +1323,7 @@ async fn in_callers_line(
 /// up. The walk ends at the first root; a session row that is gone ends it
 /// too, since nothing above that row is reachable.
 async fn parent_chain_contains(
-    store: &bosun_store::store::Store,
+    store: &bosun_store::team_store::TeamStore,
     session_id: &str,
     ancestor: &str,
 ) -> anyhow::Result<bool> {
@@ -1582,6 +1631,15 @@ fn status_changes(
         .collect()
 }
 
+/// The code of the error a turn reports when the team has no key for the
+/// model's provider; the API's error for the same failure has this code too.
+pub const PROVIDER_KEY_MISSING: &str = "provider_key_missing";
+
+/// What the user reads when a turn cannot call the model for want of a key.
+fn no_key_text(provider: &str) -> String {
+    format!("This team has no key for {provider}. A team admin can add one in Setup, Keys.")
+}
+
 fn has_open_todo(todos: &[Value]) -> bool {
     todos
         .iter()
@@ -1632,10 +1690,6 @@ async fn run_turn_inner(
     // surface to every tool.
     let allowed_tools = parse_allowed_tools(&session.allowed_tools)
         .with_context(|| format!("session {session_id} allowed_tools are invalid"))?;
-    // The provider and prices are resolved from the session's current model
-    // at the start of every turn, so a persona switch applies to the next
-    // model call without restarting the loop.
-    let turn = deps.turn_model(&session.model);
     // A session's own asks go to the user at the root of the tree and to its
     // parent anywhere below; the recipient never changes mid-session, and
     // ask blocks in the serialized thread render it.
@@ -1741,6 +1795,17 @@ async fn run_turn_inner(
     let calls: Vec<Call> = match resume {
         Some(calls) => calls,
         None => {
+            // The provider is built from the session's current model and the
+            // team's key as they are now, so a persona switch or a removed
+            // key applies to this call without restarting the loop. A
+            // compaction in this turn uses the same provider.
+            let turn = match deps.turn_model(&session.model).await {
+                Ok(turn) => turn,
+                Err(ConnectError::NoKey { provider }) => {
+                    return Ok(TurnOutcome::NoKey { provider });
+                }
+                Err(error) => return Err(error.into()),
+            };
             let messages: Vec<Message> = maybe_compact(
                 deps,
                 &turn,
@@ -2488,8 +2553,19 @@ async fn run_turn_inner(
                     let Some(persona) = deps.personas.get(&persona_name) else {
                         anyhow::bail!("unknown persona {persona_name}");
                     };
-                    if !deps.providers.contains_key(&persona.model) {
-                        anyhow::bail!("no provider for model {}", persona.model);
+                    // A child whose model the team has no key for would fail
+                    // at its first turn, so it is not created.
+                    match deps.models.check_key(&deps.store, &persona.model).await {
+                        Ok(()) => {}
+                        Err(ConnectError::ModelNotConfigured { .. }) => {
+                            anyhow::bail!("no provider for model {}", persona.model);
+                        }
+                        Err(ConnectError::NoKey { provider }) => {
+                            anyhow::bail!(
+                                "the team has no key for {provider}, the provider of persona {persona_name}'s model; a team admin can add one in Setup, Keys"
+                            );
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                     let Some(spawner) = &deps.spawner else {
                         anyhow::bail!("spawn is not available");
@@ -3866,7 +3942,19 @@ async fn refresh_summary(
     let Some(session) = deps.store.get_session(session_id).await? else {
         return Ok(());
     };
-    let turn = deps.turn_model(&session.model);
+    let turn = match deps.turn_model(&session.model).await {
+        Ok(turn) => turn,
+        // The turn that needed the key already told the user.
+        Err(ConnectError::NoKey { provider }) => {
+            debug!(
+                session_id = %session_id,
+                provider = %provider,
+                "no summary: the team has no key for the provider"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let ask_recipient = ask_recipient_of(&session);
     let prompt = summary_prompt(&session, &thread, ask_recipient);
     // No turn is in flight while the loop sits between wakes, so nothing can
@@ -4115,14 +4203,15 @@ mod tests {
     use bosun_common::tool::ALL_TOOLS;
     use bosun_common::tool::ToolDelta;
     use bosun_store::store::RouteAnswer;
-    use bosun_store::store::Store;
+    use bosun_store::team_store::TeamStore;
+    use bosun_store::testing::TEST_USER;
+    use bosun_store::testing::test_store;
     use bosun_test_support::wait_for;
     use futures_util::StreamExt;
     use futures_util::stream;
     use futures_util::stream::BoxStream;
     use serde_json::Value;
     use serde_json::json;
-    use tempfile::tempdir;
     use tokio::sync::mpsc;
 
     use super::*;
@@ -4722,7 +4811,7 @@ mod tests {
     const TEST_SUMMARY_IDLE: Duration = Duration::from_secs(3600);
 
     fn test_deps(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4732,7 +4821,7 @@ mod tests {
     }
 
     fn test_deps_with_compact_at(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4750,7 +4839,7 @@ mod tests {
     }
 
     fn test_deps_with_prices(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4760,13 +4849,12 @@ mod tests {
     ) -> LoopDeps {
         LoopDeps {
             store: store.clone(),
-            provider,
+            models: Models::fixed(HashMap::new(), Some(provider)),
             tools,
             delta_sink: sink,
             compact_at_input_tokens,
             summary_idle_before: TEST_SUMMARY_IDLE,
             personas: HashMap::new(),
-            providers: HashMap::new(),
             prices: HashMap::new(),
             price_input_per_mtok,
             price_output_per_mtok,
@@ -4780,7 +4868,7 @@ mod tests {
     /// A deps with configured personas and their providers; existing tests
     /// never report a full context, so compaction stays off.
     fn test_deps_with_personas(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4789,13 +4877,18 @@ mod tests {
     ) -> LoopDeps {
         LoopDeps {
             store: store.clone(),
-            provider,
+            models: Models::fixed(
+                [("mock-model".to_string(), provider)]
+                    .into_iter()
+                    .chain(providers)
+                    .collect(),
+                None,
+            ),
             tools,
             delta_sink: sink,
             compact_at_input_tokens: u64::MAX,
             summary_idle_before: TEST_SUMMARY_IDLE,
             personas,
-            providers,
             prices: HashMap::new(),
             price_input_per_mtok: 0.0,
             price_output_per_mtok: 0.0,
@@ -4808,7 +4901,7 @@ mod tests {
 
     /// A deps with a fake child spawner attached, for `spawn` tool tests.
     fn test_deps_with_spawner(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4825,7 +4918,7 @@ mod tests {
     /// A deps with a loop mailbox attached, for child-event and
     /// `message_child` tests.
     fn test_deps_with_mailbox(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4840,7 +4933,7 @@ mod tests {
     /// A deps with MCP connections attached, for advertising and routing
     /// tests.
     fn test_deps_with_mcp(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4855,7 +4948,7 @@ mod tests {
     /// A deps with the nudge switched off, the way a control plane whose
     /// `nudge` is false runs its loops.
     fn test_deps_without_nudge(
-        store: &Store,
+        store: &TeamStore,
         provider: Arc<dyn Provider>,
         tools: Arc<MockTools>,
         sink: Arc<CollectSink>,
@@ -4901,7 +4994,7 @@ mod tests {
     /// injected ask event is the child asking its own question, so its origin
     /// leaf is the child itself, exactly as a child loop would stamp it.
     async fn deliver_child_event(
-        store: &Store,
+        store: &TeamStore,
         parent_id: &str,
         child_id: &str,
         kind: ChildEventKind,
@@ -4934,7 +5027,7 @@ mod tests {
 
     /// The result the store recorded for one tool call, by call id: what the
     /// model reads back from the turn that made the call.
-    async fn recorded_result(store: &Store, session_id: &str, call_id: &str) -> Value {
+    async fn recorded_result(store: &TeamStore, session_id: &str, call_id: &str) -> Value {
         store
             .tool_calls(session_id)
             .await
@@ -4976,7 +5069,7 @@ mod tests {
     impl ChildSpawner for FakeSpawner {
         fn spawn(
             &self,
-            _store: Store,
+            _store: TeamStore,
             request: SpawnChild,
         ) -> Pin<Box<dyn Future<Output = Result<String, SpawnError>> + Send>> {
             self.calls.lock().unwrap().push(request);
@@ -5021,9 +5114,11 @@ mod tests {
 
     #[tokio::test]
     async fn wake_streams_text_commits_a_message_and_waits_for_input() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
         let sink = Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new()))));
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
@@ -5088,9 +5183,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_interleaved_message_is_moved_after_the_tool_result() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-adjacent")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-adjacent"), TEST_USER)
+            .await
+            .unwrap();
         // A foreign message lands between a tool call and its result — a
         // parent's message, a child event, or a user message appended
         // concurrently. The request window must present the result directly
@@ -5172,7 +5269,7 @@ mod tests {
 
     /// The session's loop-activity events in append order, each with its
     /// payload `at_ms`.
-    async fn activities(store: &Store, session_id: &str) -> Vec<(u64, ActivityPhase)> {
+    async fn activities(store: &TeamStore, session_id: &str) -> Vec<(u64, ActivityPhase)> {
         store
             .events_after(session_id, 0)
             .await
@@ -5187,9 +5284,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_clean_text_turn_emits_request_first_token_and_response_complete() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-act-text")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-act-text"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::TextDelta("hello".into()),
@@ -5252,9 +5351,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_turn_emits_tool_started_then_tool_finished_with_elapsed() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-act-tool")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-act-tool"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -5326,9 +5427,11 @@ mod tests {
 
     #[tokio::test]
     async fn three_empty_replies_emit_empty_retry_for_each_attempt() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-act-empty")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-act-empty"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![stop(1, 0)],
@@ -5384,10 +5487,9 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_emits_started_then_finished() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-act-compact"))
+            .create_session(&session("s-act-compact"), TEST_USER)
             .await
             .unwrap();
         fill_transcript(&store, "s-act-compact").await;
@@ -5456,9 +5558,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_redundant_wake_emits_wake_dropped() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-act-drop")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-act-drop"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::with_delay(
             vec![vec![StreamEvent::TextDelta("first".into()), stop(1, 1)]],
@@ -5512,10 +5616,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_stream_emits_no_response_complete() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-act-interrupt"))
+            .create_session(&session("s-act-interrupt"), TEST_USER)
             .await
             .unwrap();
 
@@ -5570,9 +5673,11 @@ mod tests {
 
     #[tokio::test]
     async fn model_calls_record_cost_from_tokens_and_prices() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-cost")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-cost"), TEST_USER)
+            .await
+            .unwrap();
 
         // One million tokens at $3/$15 per million: $3.00 + $15.00 = $18.00.
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
@@ -5612,9 +5717,11 @@ mod tests {
 
     #[tokio::test]
     async fn interrupt_during_a_turn_marks_the_session_interrupted() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s2")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s2"), TEST_USER)
+            .await
+            .unwrap();
 
         let deps = Arc::new(test_deps(
             &store,
@@ -5657,9 +5764,11 @@ mod tests {
 
     #[tokio::test]
     async fn ask_ends_the_turn_and_waits() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-ask")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-ask"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::ToolCallDelta {
@@ -5964,9 +6073,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_loop_started_after_a_restart_carries_on_with_the_stored_task_list() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-kept")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-kept"), TEST_USER)
+            .await
+            .unwrap();
         store
             .set_todos(
                 "s-kept",
@@ -6007,9 +6118,11 @@ mod tests {
 
     #[tokio::test]
     async fn todowrite_updates_the_todo_state() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-todo")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-todo"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -6136,9 +6249,11 @@ mod tests {
 
     #[tokio::test]
     async fn skills_are_advertised_and_loadable() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-skill")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-skill"), TEST_USER)
+            .await
+            .unwrap();
 
         let markdown = "---\nname: my-skill\ndescription: Does things\n---\n\nBody text";
         // The node's executor answers the internal skills plumbing: listing
@@ -6258,10 +6373,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_skill_reports_an_error_result() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-skill-miss"))
+            .create_session(&session("s-skill-miss"), TEST_USER)
             .await
             .unwrap();
 
@@ -6333,7 +6447,7 @@ mod tests {
     /// with reference chunks its body references, `review` is advertised from
     /// two repos, and `checkout` is advertised while the working copy also
     /// ships a checkout skill.
-    async fn seed_remote_skill_packages(store: &Store) {
+    async fn seed_remote_skill_packages(store: &TeamStore) {
         store
             .insert_skill_repo("owner/acme", "github.com", None)
             .await
@@ -6419,10 +6533,9 @@ mod tests {
 
     #[tokio::test]
     async fn remote_skill_calls_serve_loads_references_and_resolution_errors() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-skill-remote"))
+            .create_session(&session("s-skill-remote"), TEST_USER)
             .await
             .unwrap();
         seed_remote_skill_packages(&store).await;
@@ -6655,7 +6768,7 @@ mod tests {
 
     /// Seeds one advertised remote package under `owner/acme`, the way a
     /// fetched repo leaves packages in the store.
-    async fn seed_remote_package(store: &Store) {
+    async fn seed_remote_package(store: &TeamStore) {
         store
             .insert_skill_repo("owner/acme", "github.com", None)
             .await
@@ -6683,10 +6796,9 @@ mod tests {
 
     #[tokio::test]
     async fn remote_skill_packages_from_the_store_are_advertised_and_cached_per_session() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-remote-skill"))
+            .create_session(&session("s-remote-skill"), TEST_USER)
             .await
             .unwrap();
         seed_remote_package(&store).await;
@@ -6797,10 +6909,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_remote_package_colliding_with_a_working_copy_skill_is_still_advertised() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-checkout-collision"))
+            .create_session(&session("s-checkout-collision"), TEST_USER)
             .await
             .unwrap();
         seed_remote_package(&store).await;
@@ -6870,10 +6981,9 @@ mod tests {
 
     #[tokio::test]
     async fn remote_packages_sharing_a_short_name_from_different_addresses_are_all_advertised() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-remote-collision"))
+            .create_session(&session("s-remote-collision"), TEST_USER)
             .await
             .unwrap();
         seed_remote_package(&store).await;
@@ -6954,9 +7064,11 @@ mod tests {
 
     #[tokio::test]
     async fn repo_standards_notice_is_fetched_once_per_session_and_cached() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-standards")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-standards"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -7040,11 +7152,13 @@ mod tests {
 
     #[tokio::test]
     async fn repo_standards_notice_reaches_child_sessions() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-parent")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("s-child", "s-parent"))
+            .create_session(&session("s-parent"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("s-child", "s-parent"), TEST_USER)
             .await
             .unwrap();
 
@@ -7094,10 +7208,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_repo_standards_fetch_degrades_to_no_notice_without_crashing() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-standards-down"))
+            .create_session(&session("s-standards-down"), TEST_USER)
             .await
             .unwrap();
 
@@ -7174,9 +7287,11 @@ mod tests {
 
     #[tokio::test]
     async fn edit_and_write_results_record_the_trees_files() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-files")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-files"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -7280,9 +7395,11 @@ mod tests {
     /// the model was told which secrets it may name.
     #[tokio::test]
     async fn a_secret_value_in_shell_output_reaches_no_one_and_its_name_is_offered() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-secret")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-secret"), TEST_USER)
+            .await
+            .unwrap();
         store
             .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
             .await
@@ -7364,9 +7481,11 @@ mod tests {
     /// Redaction covers every tool's result, not only the shell's.
     #[tokio::test]
     async fn a_secret_value_in_a_file_read_result_is_replaced_before_the_model_sees_it() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-read")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-read"), TEST_USER)
+            .await
+            .unwrap();
         store
             .set_secret("API_KEY", "sk-live-12345678", 100)
             .await
@@ -7408,9 +7527,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_call_routes_to_the_executor_and_the_result_feeds_back() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-tool")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-tool"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -7538,9 +7659,11 @@ mod tests {
     /// format, so the adapter is on the path the loop reads.
     #[tokio::test]
     async fn a_tool_use_with_no_argument_deltas_runs_the_tool() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-no-args")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-no-args"), TEST_USER)
+            .await
+            .unwrap();
 
         let answer = Arc::new(AtomicUsize::new(0));
         let server = FakeProvider::start(move |_| {
@@ -7604,6 +7727,7 @@ mod tests {
         })
         .await;
         let provider = Arc::new(Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -7649,9 +7773,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_user_message_after_waiting_starts_a_new_turn() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-resume")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-resume"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![StreamEvent::TextDelta("hi".into()), stop(1, 1)],
@@ -7722,9 +7848,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_during_a_turn_with_nothing_new_in_the_thread_is_dropped() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-midwake")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-midwake"), TEST_USER)
+            .await
+            .unwrap();
 
         // The delay keeps the first turn in flight while the test sends the
         // second wake, so the wake has to be queued and consumed afterwards.
@@ -7790,9 +7918,11 @@ mod tests {
 
     #[tokio::test]
     async fn interrupt_during_a_tool_call_cancels_the_tool() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-cancel")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-cancel"), TEST_USER)
+            .await
+            .unwrap();
 
         let tools = Arc::new(
             MockTools::new(default_outcome())
@@ -7888,9 +8018,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_turn_marks_the_session_interrupted() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-fail")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-fail"), TEST_USER)
+            .await
+            .unwrap();
 
         // The stream ends without a Stop event, so the turn fails.
         let deps = Arc::new(test_deps(
@@ -7929,9 +8061,11 @@ mod tests {
 
     #[tokio::test]
     async fn ask_then_other_tool_call_leaves_no_phantom_tool_call() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-ask-shell")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-ask-shell"), TEST_USER)
+            .await
+            .unwrap();
 
         let deps = Arc::new(test_deps(
             &store,
@@ -8002,9 +8136,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_call_without_a_name_records_an_error_result_and_continues() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-unknown")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-unknown"), TEST_USER)
+            .await
+            .unwrap();
 
         let deps = Arc::new(test_deps(
             &store,
@@ -8067,13 +8203,15 @@ mod tests {
     /// session, is answered "unknown tool" and the call never reaches it.
     #[tokio::test]
     async fn a_model_call_to_an_executor_operation_is_an_unknown_tool() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                permission: Permission::ReadOnly,
-                ..session("s-ops")
-            })
+            .create_session(
+                &Session {
+                    permission: Permission::ReadOnly,
+                    ..session("s-ops")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         let call = |index, id: &str, name: &str, args: &str| StreamEvent::ToolCallDelta {
@@ -8138,9 +8276,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_ask_tool_call_is_filtered_from_the_next_turns_window() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-filter")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-filter"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -8216,10 +8356,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_session_advertises_only_read_tools() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&read_only_session("s-ro"))
+            .create_session(&read_only_session("s-ro"), TEST_USER)
             .await
             .unwrap();
 
@@ -8263,10 +8402,12 @@ mod tests {
 
     #[tokio::test]
     async fn allowed_tools_restrict_the_advertised_schema() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session_allowing("s-allow", "file_read, grep, glob"))
+            .create_session(
+                &session_allowing("s-allow", "file_read, grep, glob"),
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -8310,10 +8451,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_to_a_disallowed_tool_is_refused_without_dispatch() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session_allowing("s-refuse", "file_read"))
+            .create_session(&session_allowing("s-refuse", "file_read"), TEST_USER)
             .await
             .unwrap();
 
@@ -8381,10 +8521,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_unparsable_session_allowed_tools_fails_the_turn_closed() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session_allowing("s-bad-allow", "shell, websurf"))
+            .create_session(
+                &session_allowing("s-bad-allow", "shell, websurf"),
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -8425,10 +8567,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_runs_under_its_personas_system_prompt() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session_under_persona("s-persona", "reviewer"))
+            .create_session(&session_under_persona("s-persona", "reviewer"), TEST_USER)
             .await
             .unwrap();
 
@@ -8482,10 +8623,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_persona_without_a_prompt_keeps_the_contract() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session_under_persona("s-plain-persona", "coder"))
+            .create_session(
+                &session_under_persona("s-plain-persona", "coder"),
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -8529,10 +8672,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_persona_prompt_composes_with_the_dynamic_todo_list() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session_under_persona("s-todo-persona", "coder"))
+            .create_session(&session_under_persona("s-todo-persona", "coder"), TEST_USER)
             .await
             .unwrap();
 
@@ -8613,11 +8755,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_persona_switch_applies_to_the_next_turn() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut switched = session_under_persona("s-switch", "coder");
         switched.model = "model-a".into();
-        store.create_session(&switched).await.unwrap();
+        store.create_session(&switched, TEST_USER).await.unwrap();
 
         let coder = persona_with_prompt(
             "model-a",
@@ -8739,11 +8880,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_persona_switch_mid_turn_does_not_abort_the_running_turn() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut switched = session_under_persona("s-mid-switch", "coder");
         switched.model = "model-a".into();
-        store.create_session(&switched).await.unwrap();
+        store.create_session(&switched, TEST_USER).await.unwrap();
 
         // Each streamed item sleeps, so the first turn stays in flight long
         // enough for the switch to land mid-stream.
@@ -8870,9 +9010,11 @@ mod tests {
 
     #[tokio::test]
     async fn two_tool_calls_in_one_turn_dispatch_in_order_with_distinct_run_ids() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-two")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-two"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -8950,9 +9092,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_error_result_is_recorded_as_is_error() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-terr")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-terr"), TEST_USER)
+            .await
+            .unwrap();
 
         let deps = Arc::new(test_deps(
             &store,
@@ -9011,9 +9155,11 @@ mod tests {
 
     #[tokio::test]
     async fn interrupt_while_idle_leaves_the_session_waiting_for_input() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-parked")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-parked"), TEST_USER)
+            .await
+            .unwrap();
 
         let deps = Arc::new(test_deps(
             &store,
@@ -9054,9 +9200,11 @@ mod tests {
 
     #[tokio::test]
     async fn multi_fragment_args_delta_accumulates_into_one_call() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-frag")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-frag"), TEST_USER)
+            .await
+            .unwrap();
 
         let tools = Arc::new(MockTools::new(default_outcome()));
         let deps = Arc::new(test_deps(
@@ -9119,7 +9267,7 @@ mod tests {
     }
 
     /// Fills the transcript with 100 user+assistant text pairs.
-    async fn fill_transcript(store: &Store, session_id: &str) {
+    async fn fill_transcript(store: &TeamStore, session_id: &str) {
         for index in 0..100 {
             store
                 .append_message(
@@ -9146,9 +9294,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_session_is_described_without_a_transcript_message() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-summary")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-summary"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-summary",
@@ -9234,9 +9384,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_summary_is_not_refreshed_inside_the_minimum_interval() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-interval")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-interval"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![StreamEvent::TextDelta("first".into()), stop(10, 2)],
@@ -9303,9 +9455,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_summary_is_not_rewritten_when_the_thread_holds_nothing_new() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-unchanged")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-unchanged"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-unchanged",
@@ -9360,9 +9514,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_summary_answer_is_metered_and_holds_the_interval() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-empty")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-empty"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-empty",
@@ -9411,10 +9567,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_summary_longer_than_the_cap_is_stored_cut_at_the_cap() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-long-answer"))
+            .create_session(&session("s-long-answer"), TEST_USER)
             .await
             .unwrap();
         store
@@ -9536,9 +9691,11 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_summarizes_and_archives_the_tail() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-compact")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-compact"), TEST_USER)
+            .await
+            .unwrap();
         fill_transcript(&store, "s-compact").await;
 
         // Call 1 fills the wake's first turn past the compaction threshold;
@@ -9653,10 +9810,9 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_is_skipped_when_the_summarizer_fails() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-compact-fail"))
+            .create_session(&session("s-compact-fail"), TEST_USER)
             .await
             .unwrap();
         fill_transcript(&store, "s-compact-fail").await;
@@ -9726,11 +9882,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_finishes_reports_to_its_parent_and_stops() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-1")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-1", "parent-1"))
+            .create_session(&session("parent-1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-1", "parent-1"), TEST_USER)
             .await
             .unwrap();
         store
@@ -9819,11 +9977,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_child_is_retried_then_fails_with_a_failure_event() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-2")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-2", "parent-2"))
+            .create_session(&session("parent-2"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-2", "parent-2"), TEST_USER)
             .await
             .unwrap();
 
@@ -9844,13 +10004,21 @@ mod tests {
 
         handle.send(LoopEvent::Wake);
 
+        // The loop marks the child interrupted before it authors the failure
+        // event, so wait for both.
         wait_for(
-            "the child to be interrupted after three empty turns",
+            "the child to be interrupted after three empty turns and to report the failure",
             || {
                 let store = store.clone();
                 async move {
                     let stored = store.get_session("child-2").await.unwrap().unwrap();
                     stored.state == SessionState::Interrupted
+                        && store
+                            .messages("parent-2", false)
+                            .await
+                            .unwrap()
+                            .iter()
+                            .any(|(_, message)| matches!(message.block, Block::ChildEvent { .. }))
                 }
             },
         )
@@ -9887,11 +10055,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_final_turn_fails_instead_of_reporting_empty() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-6")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-6", "parent-6"))
+            .create_session(&session("parent-6"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-6", "parent-6"), TEST_USER)
             .await
             .unwrap();
         store
@@ -9933,13 +10103,21 @@ mod tests {
 
         handle.send(LoopEvent::Wake);
 
+        // The loop marks the child interrupted before it authors the failure
+        // event, so wait for both.
         wait_for(
-            "the child to be interrupted after the silent final turn",
+            "the child to be interrupted after the silent final turn and to report the failure",
             || {
                 let store = store.clone();
                 async move {
                     let stored = store.get_session("child-6").await.unwrap().unwrap();
                     stored.state == SessionState::Interrupted
+                        && store
+                            .messages("parent-6", false)
+                            .await
+                            .unwrap()
+                            .iter()
+                            .any(|(_, message)| matches!(message.block, Block::ChildEvent { .. }))
                 }
             },
         )
@@ -9986,11 +10164,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_on_an_already_stopped_child_runs_no_second_turn_or_report() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-5")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-5", "parent-5"))
+            .create_session(&session("parent-5"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-5", "parent-5"), TEST_USER)
             .await
             .unwrap();
         store
@@ -10073,9 +10253,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_that_finishes_waits_for_input_instead_of_reporting() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-1"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::TextDelta("hi".into()),
@@ -10110,10 +10292,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_response_is_retried_with_an_identical_request_and_only_the_reply_lands() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-empty-retry"))
+            .create_session(&session("root-empty-retry"), TEST_USER)
             .await
             .unwrap();
 
@@ -10182,10 +10363,9 @@ mod tests {
 
     #[tokio::test]
     async fn three_empty_responses_end_a_root_interrupted_as_a_crash() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-empty-crash"))
+            .create_session(&session("root-empty-crash"), TEST_USER)
             .await
             .unwrap();
 
@@ -10249,10 +10429,9 @@ mod tests {
 
     #[tokio::test]
     async fn three_truncated_empty_responses_fail_like_empty_ones() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-truncated-crash"))
+            .create_session(&session("root-truncated-crash"), TEST_USER)
             .await
             .unwrap();
 
@@ -10313,10 +10492,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_truncated_reply_with_text_still_finishes() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-truncated-text"))
+            .create_session(&session("root-truncated-text"), TEST_USER)
             .await
             .unwrap();
 
@@ -10374,10 +10552,9 @@ mod tests {
 
     #[tokio::test]
     async fn non_consecutive_empty_responses_do_not_trip_the_limit() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-empty-interleaved"))
+            .create_session(&session("root-empty-interleaved"), TEST_USER)
             .await
             .unwrap();
 
@@ -10432,10 +10609,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_during_the_empty_retry_backoff_ends_the_turn_interrupted() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-empty-interrupt"))
+            .create_session(&session("root-empty-interrupt"), TEST_USER)
             .await
             .unwrap();
 
@@ -10457,17 +10633,15 @@ mod tests {
         let handle = spawn_loop("root-empty-interrupt".into(), deps);
 
         handle.send(LoopEvent::Wake);
-        // Wait until the empty turn has ended, so the interrupt lands in the
-        // backoff rather than before the wake started.
-        wait_for("the empty turn's model call to be recorded", || {
+        // Wait until the empty turn has ended and the backoff has begun, so
+        // the interrupt lands in the backoff rather than in the turn.
+        wait_for("the empty turn's retry to be announced", || {
             let store = store.clone();
             async move {
-                store
-                    .model_calls("root-empty-interrupt")
+                activities(&store, "root-empty-interrupt")
                     .await
-                    .unwrap()
-                    .len()
-                    == 1
+                    .iter()
+                    .any(|(_, phase)| matches!(phase, ActivityPhase::EmptyRetry { .. }))
             }
         })
         .await;
@@ -10507,9 +10681,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_that_announces_an_action_is_nudged_once_and_the_next_turn_acts() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-nudge")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-nudge"), TEST_USER)
+            .await
+            .unwrap();
 
         // The first reply announces the call and makes none, which would end
         // the wake as an ordinary finish; the nudge hands the model its own
@@ -10610,10 +10786,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_report_that_names_the_next_work_draws_a_nudge() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-next-work"))
+            .create_session(&session("root-nudge-next-work"), TEST_USER)
             .await
             .unwrap();
 
@@ -10700,10 +10875,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_nudge_off_control_plane_leaves_an_announcing_reply_alone() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-off"))
+            .create_session(&session("root-nudge-off"), TEST_USER)
             .await
             .unwrap();
 
@@ -10760,10 +10934,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_nudged_turn_that_announces_again_is_nudged_again() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-rearm"))
+            .create_session(&session("root-nudge-rearm"), TEST_USER)
             .await
             .unwrap();
 
@@ -10859,10 +11032,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_rearm_from_the_opener_alone_runs_until_the_turn_makes_its_call() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-opener"))
+            .create_session(&session("root-nudge-opener"), TEST_USER)
             .await
             .unwrap();
 
@@ -10957,10 +11129,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_that_reports_without_announcing_is_left_alone() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-report"))
+            .create_session(&session("root-nudge-report"), TEST_USER)
             .await
             .unwrap();
 
@@ -11015,10 +11186,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_that_announces_and_then_makes_the_call_is_not_nudged() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-called"))
+            .create_session(&session("root-nudge-called"), TEST_USER)
             .await
             .unwrap();
 
@@ -11096,10 +11266,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_that_asks_the_user_is_not_nudged() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-ask"))
+            .create_session(&session("root-nudge-ask"), TEST_USER)
             .await
             .unwrap();
 
@@ -11171,10 +11340,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_wake_stops_nudging_at_the_limit() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-limit"))
+            .create_session(&session("root-nudge-limit"), TEST_USER)
             .await
             .unwrap();
 
@@ -11245,10 +11413,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_report_with_an_open_todo_is_nudged() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-open-todo"))
+            .create_session(&session("root-nudge-open-todo"), TEST_USER)
             .await
             .unwrap();
 
@@ -11368,10 +11535,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_report_with_every_todo_done_is_not_nudged() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-done-todo"))
+            .create_session(&session("root-nudge-done-todo"), TEST_USER)
             .await
             .unwrap();
 
@@ -11444,14 +11610,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_ends_in_a_plain_report_is_not_nudged() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-nudge-child"))
+            .create_session(&session("root-nudge-child"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("child-nudge", "root-nudge-child"))
+            .create_session(
+                &child_session_of("child-nudge", "root-nudge-child"),
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -11654,15 +11822,17 @@ mod tests {
 
     #[tokio::test]
     async fn two_children_run_concurrently_with_independent_in_flight_activity() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-3")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-a", "parent-3"))
+            .create_session(&session("parent-3"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("child-b", "parent-3"))
+            .create_session(&child_session_of("child-a", "parent-3"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-b", "parent-3"), TEST_USER)
             .await
             .unwrap();
 
@@ -11783,9 +11953,11 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_returns_the_child_id_and_the_parent_turn_continues() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-4")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("parent-4"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -11876,9 +12048,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_spawn_carries_the_node_and_directory_the_caller_named() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-6")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("parent-6"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -11938,9 +12112,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_blank_placement_argument_counts_as_absent() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-7")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("parent-7"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -11999,9 +12175,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_placement_that_is_not_a_string_is_a_tool_error() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-8")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("parent-8"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -12061,10 +12239,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_session_cannot_spawn_at_all() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&read_only_session("parent-ro"))
+            .create_session(&read_only_session("parent-ro"), TEST_USER)
             .await
             .unwrap();
 
@@ -12138,11 +12315,13 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_is_advertised_at_every_depth_when_the_spawner_is_attached() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-5")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-5", "parent-5"))
+            .create_session(&session("parent-5"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-5", "parent-5"), TEST_USER)
             .await
             .unwrap();
 
@@ -12240,11 +12419,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_session_spawns_its_own_child() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-6")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-6", "parent-6"))
+            .create_session(&session("parent-6"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-6", "parent-6"), TEST_USER)
             .await
             .unwrap();
         store
@@ -12332,11 +12513,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_sessions_failed_spawn_reports_cleanly() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-fail")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-fail", "parent-fail"))
+            .create_session(&session("parent-fail"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-fail", "parent-fail"), TEST_USER)
             .await
             .unwrap();
         store
@@ -12435,10 +12618,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_spawn_reports_the_spawners_error_as_a_tool_result() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-spawn-fail"))
+            .create_session(&session("s-spawn-fail"), TEST_USER)
             .await
             .unwrap();
 
@@ -12503,10 +12685,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_persona_reports_an_error_result() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-subagent-miss"))
+            .create_session(&session("s-subagent-miss"), TEST_USER)
             .await
             .unwrap();
 
@@ -12582,10 +12763,9 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_without_a_configured_provider_reports_an_error_result() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-no-provider"))
+            .create_session(&session("s-no-provider"), TEST_USER)
             .await
             .unwrap();
 
@@ -12651,11 +12831,13 @@ mod tests {
     #[tokio::test]
     async fn a_child_completion_authors_an_event_wakes_the_parent_and_the_manifest_tracks_the_child()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t1")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-t1", "root-t1"))
+            .create_session(&session("root-t1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-t1", "root-t1"), TEST_USER)
             .await
             .unwrap();
         store
@@ -12814,11 +12996,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_stopped_child_leaves_the_manifest_once_handled_and_not_resumed() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t2")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-t2", "root-t2"))
+            .create_session(&session("root-t2"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-t2", "root-t2"), TEST_USER)
             .await
             .unwrap();
         // The child completed before this loop starts: it is stopped and its
@@ -12936,11 +13120,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_manifest_lists_live_children_until_they_are_handled() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-tw3")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-tw3", "root-tw3"))
+            .create_session(&session("root-tw3"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-tw3", "root-tw3"), TEST_USER)
             .await
             .unwrap();
         // The child completed before this loop starts: it is stopped and its
@@ -13040,11 +13226,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_event_delivered_mid_turn_is_queued_until_the_turn_ends() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t3")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-t3", "root-t3"))
+            .create_session(&session("root-t3"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-t3", "root-t3"), TEST_USER)
             .await
             .unwrap();
         store
@@ -13172,15 +13360,17 @@ mod tests {
     #[tokio::test]
     async fn a_burst_of_mid_turn_child_events_is_surfaced_by_one_turn_and_the_redundant_wake_is_dropped()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t4")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-t4a", "root-t4"))
+            .create_session(&session("root-t4"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("child-t4b", "root-t4"))
+            .create_session(&child_session_of("child-t4a", "root-t4"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-t4b", "root-t4"), TEST_USER)
             .await
             .unwrap();
         store
@@ -13338,11 +13528,13 @@ mod tests {
     #[tokio::test]
     async fn a_mid_wake_child_event_is_visible_to_the_running_wake_s_next_turn_and_drops_the_wake_it_queued()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-mw")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-mw", "root-mw"))
+            .create_session(&session("root-mw"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-mw", "root-mw"), TEST_USER)
             .await
             .unwrap();
         store
@@ -13543,9 +13735,11 @@ mod tests {
     #[tokio::test]
     async fn compaction_mid_wake_archives_only_the_wake_snapshot_and_never_the_event_that_landed_behind_it()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-cp")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-cp"), TEST_USER)
+            .await
+            .unwrap();
         // The first turn reports 1000 input tokens, past the compaction
         // threshold, so compaction triggers on this wake's second turn.
         for index in 0..10 {
@@ -13688,11 +13882,13 @@ mod tests {
 
     #[tokio::test]
     async fn message_child_resumes_a_stopped_child_which_reports_again() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t5")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-t5", "root-t5"))
+            .create_session(&session("root-t5"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-t5", "root-t5"), TEST_USER)
             .await
             .unwrap();
         store
@@ -13849,11 +14045,13 @@ mod tests {
     #[tokio::test]
     async fn message_child_reaches_a_running_child_which_reads_it_on_its_next_turn_and_again_when_resumed()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-mr")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-mr", "root-mr"))
+            .create_session(&session("root-mr"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-mr", "root-mr"), TEST_USER)
             .await
             .unwrap();
         store
@@ -14114,15 +14312,17 @@ mod tests {
 
     #[tokio::test]
     async fn message_child_is_advertised_to_any_session_with_a_mailbox_attached() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t6")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-t6", "root-t6"))
+            .create_session(&session("root-t6"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("child-t6b", "root-t6"))
+            .create_session(&child_session_of("child-t6", "root-t6"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-t6b", "root-t6"), TEST_USER)
             .await
             .unwrap();
 
@@ -14186,19 +14386,21 @@ mod tests {
 
     #[tokio::test]
     async fn message_child_refuses_when_gated_or_aimed_at_a_non_child() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-t7")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("my-child", "root-t7"))
+            .create_session(&session("root-t7"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&session("other-parent"))
+            .create_session(&child_session_of("my-child", "root-t7"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("other-child", "other-parent"))
+            .create_session(&session("other-parent"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("other-child", "other-parent"), TEST_USER)
             .await
             .unwrap();
 
@@ -14296,12 +14498,12 @@ mod tests {
         // does: its own child's thread receives the message, and a foreign
         // child or an unknown id is refused.
         store
-            .create_session(&child_session_of("child-t7", "root-t7"))
+            .create_session(&child_session_of("child-t7", "root-t7"), TEST_USER)
             .await
             .unwrap();
         let mut nested = child_session_of("nested-t7", "child-t7");
         nested.owner_id = "root-t7".into();
-        store.create_session(&nested).await.unwrap();
+        store.create_session(&nested, TEST_USER).await.unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
                 StreamEvent::ToolCallDelta {
@@ -14411,11 +14613,13 @@ mod tests {
 
     #[tokio::test]
     async fn session_status_answers_with_a_childs_state_and_summary() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-ss1")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-ss1", "root-ss1"))
+            .create_session(&session("root-ss1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-ss1", "root-ss1"), TEST_USER)
             .await
             .unwrap();
         store
@@ -14499,11 +14703,13 @@ mod tests {
 
     #[tokio::test]
     async fn decide_records_a_decision_and_refuses_bad_arguments_as_a_tool_error() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-d1")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-d1", "root-d1"))
+            .create_session(&session("root-d1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-d1", "root-d1"), TEST_USER)
             .await
             .unwrap();
 
@@ -14576,12 +14782,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_session_asks_about_itself_and_its_parent() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-ss2")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-ss2"), TEST_USER)
+            .await
+            .unwrap();
         let mut child = child_session_of("child-ss2", "root-ss2");
         child.permission = Permission::ReadOnly;
-        store.create_session(&child).await.unwrap();
+        store.create_session(&child, TEST_USER).await.unwrap();
         store
             .set_summary("root-ss2", "coordinating the change")
             .await
@@ -14652,23 +14860,28 @@ mod tests {
 
     #[tokio::test]
     async fn session_status_refuses_a_sibling_and_a_session_in_another_tree() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-ss3")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-ss3", "root-ss3"))
+            .create_session(&session("root-ss3"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("sibling-ss3", "root-ss3"))
+            .create_session(&child_session_of("child-ss3", "root-ss3"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&session("other-root-ss3"))
+            .create_session(&child_session_of("sibling-ss3", "root-ss3"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("other-child-ss3", "other-root-ss3"))
+            .create_session(&session("other-root-ss3"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(
+                &child_session_of("other-child-ss3", "other-root-ss3"),
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -14733,9 +14946,11 @@ mod tests {
 
     #[tokio::test]
     async fn session_status_refuses_an_unknown_id() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-ss4")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-ss4"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -14774,11 +14989,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_ask_authors_an_ask_event_to_its_parent_and_the_child_waits() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6ask")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-s6ask", "root-s6ask"))
+            .create_session(&session("root-s6ask"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-s6ask", "root-s6ask"), TEST_USER)
             .await
             .unwrap();
         store
@@ -14878,11 +15095,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_answers_a_child_ask_and_the_child_resumes_and_finishes() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6ans")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-s6ans", "root-s6ans"))
+            .create_session(&session("root-s6ans"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-s6ans", "root-s6ans"), TEST_USER)
             .await
             .unwrap();
         store
@@ -15047,11 +15266,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_denies_a_child_ask_and_the_child_resumes_and_re_asks() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6den")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-s6den", "root-s6den"))
+            .create_session(&session("root-s6den"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-s6den", "root-s6den"), TEST_USER)
             .await
             .unwrap();
         store
@@ -15209,11 +15430,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_surfacing_a_child_ask_binds_the_leaf_durably_and_waits_for_the_answer() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6sur")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-s6sur", "root-s6sur"))
+            .create_session(&session("root-s6sur"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-s6sur", "root-s6sur"), TEST_USER)
             .await
             .unwrap();
         store
@@ -15363,9 +15586,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_ask_with_two_questions_stores_both() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-two")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-two"), TEST_USER)
+            .await
+            .unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::ToolCallDelta {
                 index: 0,
@@ -15397,9 +15622,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_invalid_ask_is_a_tool_error_and_the_turn_goes_on() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-bad-ask")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-bad-ask"), TEST_USER)
+            .await
+            .unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
                 StreamEvent::ToolCallDelta {
@@ -15449,11 +15676,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_question_passed_up_by_the_childs_id_alone_keeps_its_questions() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-pass")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-pass", "root-pass"))
+            .create_session(&session("root-pass"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-pass", "root-pass"), TEST_USER)
             .await
             .unwrap();
         store
@@ -15527,11 +15756,13 @@ mod tests {
 
     #[tokio::test]
     async fn when_the_user_redirects_the_root_cancels_the_pending_ask_and_notifies_the_child() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6red")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-s6red", "root-s6red"))
+            .create_session(&session("root-s6red"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-s6red", "root-s6red"), TEST_USER)
             .await
             .unwrap();
         store
@@ -15731,9 +15962,11 @@ mod tests {
 
     #[tokio::test]
     async fn binding_to_a_child_without_a_pending_question_is_refused() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6np")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-s6np"), TEST_USER)
+            .await
+            .unwrap();
         // A running child, a stopped child that finished, and a child waiting
         // on nothing: none of them has an unanswered question of its own at
         // the end of its thread, so none may be bound.
@@ -15743,7 +15976,7 @@ mod tests {
             ("waiter-s6np", SessionState::WaitingForInput),
         ] {
             store
-                .create_session(&child_session_of(id, "root-s6np"))
+                .create_session(&child_session_of(id, "root-s6np"), TEST_USER)
                 .await
                 .unwrap();
             store
@@ -15879,18 +16112,20 @@ mod tests {
 
     #[tokio::test]
     async fn surfacing_a_second_question_while_one_is_pending_is_refused() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6two")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-a-s6two", "root-s6two"))
+            .create_session(&session("root-s6two"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-a-s6two", "root-s6two"), TEST_USER)
             .await
             .unwrap();
         // Child B asked too, but its event is injected: only child A's
         // question is surfaced, and the root must resolve it before another
         // question can reach the user.
         store
-            .create_session(&child_session_of("child-b-s6two", "root-s6two"))
+            .create_session(&child_session_of("child-b-s6two", "root-s6two"), TEST_USER)
             .await
             .unwrap();
         store
@@ -16055,9 +16290,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_root_ask_to_the_user_is_answered_like_before() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6reg")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("root-s6reg"), TEST_USER)
+            .await
+            .unwrap();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -16149,11 +16386,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_ask_delivered_mid_turn_is_surfaced_once_in_its_own_wake() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6mid")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-s6mid", "root-s6mid"))
+            .create_session(&session("root-s6mid"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-s6mid", "root-s6mid"), TEST_USER)
             .await
             .unwrap();
         store
@@ -16297,12 +16536,17 @@ mod tests {
 
     #[tokio::test]
     async fn ask_with_a_child_binding_to_a_foreign_or_unknown_child_is_refused() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s6ref")).await.unwrap();
-        store.create_session(&session("other-s6ref")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("foreign-child", "other-s6ref"))
+            .create_session(&session("root-s6ref"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&session("other-s6ref"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("foreign-child", "other-s6ref"), TEST_USER)
             .await
             .unwrap();
 
@@ -16417,7 +16661,7 @@ mod tests {
         // children: a foreign child is refused, and the child's own plain ask
         // still reaches its parent.
         store
-            .create_session(&child_session_of("child-s6ref", "root-s6ref"))
+            .create_session(&child_session_of("child-s6ref", "root-s6ref"), TEST_USER)
             .await
             .unwrap();
         store
@@ -16509,11 +16753,13 @@ mod tests {
 
     #[tokio::test]
     async fn todowrite_is_refused_and_not_advertised_on_a_child_session() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-todo")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-todo", "root-todo"))
+            .create_session(&session("root-todo"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-todo", "root-todo"), TEST_USER)
             .await
             .unwrap();
         store
@@ -16656,15 +16902,17 @@ mod tests {
 
     #[tokio::test]
     async fn the_persona_catalog_is_advertised_only_to_spawn_capable_sessions() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-cat")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-cat", "root-cat"))
+            .create_session(&session("root-cat"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&session_allowing("read-cat", "file_read, grep"))
+            .create_session(&child_session_of("child-cat", "root-cat"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&session_allowing("read-cat", "file_read, grep"), TEST_USER)
             .await
             .unwrap();
 
@@ -16772,16 +17020,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_grandchild_ask_surfaces_to_the_root_and_the_user_answer_reaches_the_leaf_verbatim() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s7deep")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("mid-s7deep", "root-s7deep"))
+            .create_session(&session("root-s7deep"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("mid-s7deep", "root-s7deep"), TEST_USER)
             .await
             .unwrap();
         let mut leaf = child_session_of("leaf-s7deep", "mid-s7deep");
         leaf.owner_id = "root-s7deep".into();
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         store
             .append_message(
                 "leaf-s7deep",
@@ -17073,19 +17323,18 @@ mod tests {
     #[tokio::test]
     async fn when_the_user_redirects_at_depth_the_root_cancels_through_its_direct_child_and_can_surface_again()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("root-s7redir"))
+            .create_session(&session("root-s7redir"), TEST_USER)
             .await
             .unwrap();
         store
-            .create_session(&child_session_of("mid-s7redir", "root-s7redir"))
+            .create_session(&child_session_of("mid-s7redir", "root-s7redir"), TEST_USER)
             .await
             .unwrap();
         let mut leaf = child_session_of("leaf-s7redir", "mid-s7redir");
         leaf.owner_id = "root-s7redir".into();
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         store
             .append_message(
                 "leaf-s7redir",
@@ -17360,19 +17609,21 @@ mod tests {
     #[tokio::test]
     async fn a_sibling_ask_raised_before_the_first_is_resolved_is_refused_and_the_surface_binds_the_first_leaf()
      {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s7conc")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("mid-s7conc", "root-s7conc"))
+            .create_session(&session("root-s7conc"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("mid-s7conc", "root-s7conc"), TEST_USER)
             .await
             .unwrap();
         let mut leaf = child_session_of("leaf-s7conc", "mid-s7conc");
         leaf.owner_id = "root-s7conc".into();
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         let mut leaf2 = child_session_of("leaf2-s7conc", "mid-s7conc");
         leaf2.owner_id = "root-s7conc".into();
-        store.create_session(&leaf2).await.unwrap();
+        store.create_session(&leaf2, TEST_USER).await.unwrap();
         for (id, assignment) in [
             ("leaf-s7conc", "implement the change"),
             ("leaf2-s7conc", "refactor the module"),
@@ -17715,16 +17966,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_intermediate_parent_denies_its_childs_ask_without_waking_the_root() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s7den")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("mid-s7den", "root-s7den"))
+            .create_session(&session("root-s7den"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("mid-s7den", "root-s7den"), TEST_USER)
             .await
             .unwrap();
         let mut leaf = child_session_of("leaf-s7den", "mid-s7den");
         leaf.owner_id = "root-s7den".into();
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         store
             .append_message(
                 "leaf-s7den",
@@ -17876,17 +18129,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_spawned_waits_for_its_child_and_reports_only_after_it_completes() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-s7sup")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("mid-s7sup", "root-s7sup"))
+            .create_session(&session("root-s7sup"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("mid-s7sup", "root-s7sup"), TEST_USER)
             .await
             .unwrap();
         let mut leaf = child_session_of("leaf-s7sup", "mid-s7sup");
         leaf.owner_id = "root-s7sup".into();
         leaf.state = SessionState::Running;
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         store
             .append_message(
                 "leaf-s7sup",
@@ -18061,11 +18316,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_user_interrupted_child_ignores_plain_wakes_and_resumes_on_a_parent_message() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-guard")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&user_interrupted_child("child-guard", "root-guard"))
+            .create_session(&session("root-guard"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(
+                &user_interrupted_child("child-guard", "root-guard"),
+                TEST_USER,
+            )
             .await
             .unwrap();
         store
@@ -18189,17 +18449,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_crash_interrupted_session_still_handles_a_wake_from_its_childrens_failures() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut root = session("root-crashwake");
         root.state = SessionState::Interrupted;
         root.interrupt_cause = Some(InterruptCause::Crash);
-        store.create_session(&root).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
         store
-            .create_session(&crash_interrupted_child(
-                "child-crashwake",
-                "root-crashwake",
-            ))
+            .create_session(
+                &crash_interrupted_child("child-crashwake", "root-crashwake"),
+                TEST_USER,
+            )
             .await
             .unwrap();
         // The child's failure report is in the root's thread, the way boot
@@ -18250,11 +18509,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_whose_turn_fails_authors_a_failure_event_to_its_parent() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-fail")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-fail", "root-fail"))
+            .create_session(&session("root-fail"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-fail", "root-fail"), TEST_USER)
             .await
             .unwrap();
         store
@@ -18355,17 +18616,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_parent_that_receives_crash_failures_resumes_one_child_and_abandons_another() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut root = session("root-red");
         root.state = SessionState::WaitingForInput;
-        store.create_session(&root).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
         store
-            .create_session(&crash_interrupted_child("child-red-a", "root-red"))
+            .create_session(
+                &crash_interrupted_child("child-red-a", "root-red"),
+                TEST_USER,
+            )
             .await
             .unwrap();
         store
-            .create_session(&crash_interrupted_child("child-red-b", "root-red"))
+            .create_session(
+                &crash_interrupted_child("child-red-b", "root-red"),
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -18519,7 +18785,7 @@ mod tests {
     }
 
     /// The warning texts the session has recorded, in order.
-    async fn warnings(store: &Store, session_id: &str) -> Vec<String> {
+    async fn warnings(store: &TeamStore, session_id: &str) -> Vec<String> {
         store
             .events_after(session_id, 0)
             .await
@@ -18535,7 +18801,7 @@ mod tests {
     /// Appends a user message, wakes the loop, and returns once the turn that
     /// answered it has ended, so a test can drive several turns in order.
     async fn send_message_and_wait_for_turn(
-        store: &Store,
+        store: &TeamStore,
         handle: &LoopHandle,
         provider: &Arc<ScriptedProvider>,
         session_id: &str,
@@ -18575,13 +18841,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_advertises_the_selected_servers_tools_beside_the_canonical_tools() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-advertise")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-advertise")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -18662,13 +18930,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_mcp_call_routes_to_its_server_under_the_servers_own_tool_name() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-route")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-route")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -18748,16 +19018,18 @@ mod tests {
 
     #[tokio::test]
     async fn the_allowed_tool_list_does_not_gate_an_mcp_call() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         // The canonical allow-list names one tool. The session's server
         // selection is the whole MCP grant, so the advertised tool is callable
         // even though the allow-list never names it.
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session_allowing("s-grant", "file_read")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session_allowing("s-grant", "file_read")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -18810,15 +19082,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_mcp_tool_never_takes_a_canonical_name_the_session_cannot_call() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         // The allow-list drops `ask` from this session's canonical surface,
         // and the server offers a tool of that name.
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session_allowing("s-shadow", "file_read")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session_allowing("s-shadow", "file_read")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -18884,13 +19158,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_mcp_result_maps_to_text_and_a_refused_call_to_a_tool_error() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-map")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-map")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -19002,13 +19278,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_records_an_mcp_call_it_cannot_cancel() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-drop")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-drop")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -19051,6 +19329,20 @@ mod tests {
             }
         })
         .await;
+        // The state changes before the interrupted turn ends, and the turn
+        // records the call's result as it ends.
+        wait_for("the interrupted call's result to be recorded", || {
+            let store = store.clone();
+            async move {
+                store
+                    .tool_calls("s-drop")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.result.is_some())
+            }
+        })
+        .await;
 
         // The call cannot be cancelled — the server keeps working on it — so
         // its result says what the synthetic answer says: the effect is unknown,
@@ -19074,13 +19366,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_resumed_turn_carries_the_result_an_interrupt_recorded() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-dangle")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-dangle")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -19120,6 +19414,20 @@ mod tests {
             async move {
                 store.get_session("s-dangle").await.unwrap().unwrap().state
                     == SessionState::Interrupted
+            }
+        })
+        .await;
+        // The state changes before the interrupted turn ends, and the turn
+        // records the call's result as it ends.
+        wait_for("the interrupted call's result to be recorded", || {
+            let store = store.clone();
+            async move {
+                store
+                    .tool_calls("s-dangle")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.result.is_some())
             }
         })
         .await;
@@ -19212,13 +19520,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_down_server_warns_once_and_again_after_it_recovers() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a,ghost".to_string(),
-                ..session("s-warn")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a,ghost".to_string(),
+                    ..session("s-warn")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -19308,7 +19618,11 @@ mod tests {
     }
 
     /// The plain text of each message a session's stored thread holds.
-    async fn stored_texts(store: &Store, session_id: &str, include_archived: bool) -> Vec<String> {
+    async fn stored_texts(
+        store: &TeamStore,
+        session_id: &str,
+        include_archived: bool,
+    ) -> Vec<String> {
         store
             .messages(session_id, include_archived)
             .await
@@ -19320,9 +19634,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_clear_starts_the_next_request_from_the_fresh_instructions() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s1",
@@ -19386,9 +19702,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_clear_keeps_the_transcript_and_marks_the_break() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s1",
@@ -19490,9 +19808,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_clear_without_a_reason_is_refused_and_changes_nothing() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s1",
@@ -19565,10 +19885,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_session_can_clear_its_context() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&read_only_session("s-ro"))
+            .create_session(&read_only_session("s-ro"), TEST_USER)
             .await
             .unwrap();
         store
@@ -19628,9 +19947,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_that_arrives_during_the_clear_turn_stays_in_the_window() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         let read = store
             .append_message(
                 "s1",
@@ -19694,9 +20015,11 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_after_a_clear_retires_from_the_fresh_window() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-cc")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-cc"), TEST_USER)
+            .await
+            .unwrap();
         fill_transcript(&store, "s-cc").await;
 
         // Turn one clears, and its completion fills the context; the turn after
@@ -19793,11 +20116,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_session_can_clear_its_own_context() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("parent-1")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session_of("child-1", "parent-1"))
+            .create_session(&session("parent-1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session_of("child-1", "parent-1"), TEST_USER)
             .await
             .unwrap();
         store
@@ -19882,9 +20207,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_clear_without_instructions_is_refused_and_changes_nothing() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s1")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s1",
@@ -19946,9 +20273,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_clear_is_refused_while_a_question_is_pending() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-ask")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-ask"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-ask",
@@ -20064,7 +20393,7 @@ mod tests {
     /// A session whose thread ends on a call with nothing answering it: the
     /// plane wrote the call before dispatching it and stopped before the result.
     async fn store_a_dangling_call(
-        store: &Store,
+        store: &TeamStore,
         session_id: &str,
         call_id: &str,
         name: &str,
@@ -20097,9 +20426,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_wake_reissues_the_unanswered_call_before_the_completion() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-resume")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-resume"), TEST_USER)
+            .await
+            .unwrap();
         store_a_dangling_call(
             &store,
             "s-resume",
@@ -20192,9 +20523,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_wake_with_nothing_unanswered_resends_the_turn() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-resume")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-resume"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-resume",
@@ -20253,9 +20586,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_wake_does_not_reissue_a_live_question() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-ask")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-ask"), TEST_USER)
+            .await
+            .unwrap();
         // A successful ask replaces its result with the question, so its call
         // has no result: the question is live, and asking it again would ask it
         // twice.
@@ -20308,12 +20643,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_wake_does_not_start_an_interrupted_session() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut interrupted = session("s-interrupted");
         interrupted.state = SessionState::Interrupted;
         interrupted.interrupt_cause = Some(InterruptCause::User);
-        store.create_session(&interrupted).await.unwrap();
+        store.create_session(&interrupted, TEST_USER).await.unwrap();
         store
             .append_message(
                 "s-interrupted",
@@ -20367,13 +20701,15 @@ mod tests {
     }
     #[tokio::test]
     async fn a_resume_wake_reissues_an_mcp_call_to_its_server() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-mcp")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-mcp")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         store_a_dangling_call(
@@ -20437,9 +20773,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_wake_runs_every_unanswered_call_in_thread_order() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-two")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-two"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-two",
@@ -20526,9 +20864,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_wake_records_a_reissued_calls_failure() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-fail")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-fail"), TEST_USER)
+            .await
+            .unwrap();
         store_a_dangling_call(
             &store,
             "s-fail",
@@ -20584,9 +20924,11 @@ mod tests {
     }
     #[tokio::test]
     async fn a_resume_that_arrives_mid_turn_runs_when_the_wake_ends() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-queued")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-queued"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-queued",
@@ -20643,9 +20985,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_that_arrives_during_an_empty_retry_is_not_lost() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-backoff")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-backoff"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-backoff",
@@ -20712,9 +21056,11 @@ mod tests {
     }
     #[tokio::test]
     async fn a_reissued_call_gets_the_row_its_first_attempt_missed() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-row")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-row"), TEST_USER)
+            .await
+            .unwrap();
         // The first attempt wrote the call's message and stopped before its
         // row, so the thread names a call the store has no row for.
         store_a_dangling_call(
@@ -20770,13 +21116,15 @@ mod tests {
     }
     #[tokio::test]
     async fn a_resume_wake_records_a_call_whose_mcp_server_is_gone() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                mcp_servers: "srv-a".to_string(),
-                ..session("s-mcp-down")
-            })
+            .create_session(
+                &Session {
+                    mcp_servers: "srv-a".to_string(),
+                    ..session("s-mcp-down")
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         store_a_dangling_call(
@@ -20853,9 +21201,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_context_is_stated_in_the_transcript() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-context")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-context"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-context",
@@ -20953,10 +21303,12 @@ mod tests {
             (CONTEXT_NOTE_AT_TOKENS, true),
             (CONTEXT_NOTE_AT_TOKENS - 1, false),
         ] {
-            let dir = tempdir().unwrap();
-            let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+            let store = test_store().await;
             let session_id = format!("s-half-{tokens}");
-            store.create_session(&session(&session_id)).await.unwrap();
+            store
+                .create_session(&session(&session_id), TEST_USER)
+                .await
+                .unwrap();
             store
                 .append_message(
                     &session_id,
@@ -21014,9 +21366,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_writes_one_note_however_many_completions_it_took() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-per-turn")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-per-turn"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-per-turn",
@@ -21109,9 +21463,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_young_context_is_not_stated() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-young")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-young"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-young",
@@ -21165,10 +21521,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_compaction_still_fires_with_a_note_in_the_thread() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&session("s-note-compact"))
+            .create_session(&session("s-note-compact"), TEST_USER)
             .await
             .unwrap();
         fill_transcript(&store, "s-note-compact").await;
@@ -21239,9 +21594,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_records_the_call_it_cancelled() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-cancel")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-cancel"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s-cancel",
@@ -21296,6 +21653,20 @@ mod tests {
             }
         })
         .await;
+        // The state changes before the interrupted turn ends, and the turn
+        // records the call's result as it ends.
+        wait_for("the interrupted call's result to be recorded", || {
+            let store = store.clone();
+            async move {
+                store
+                    .messages("s-cancel", false)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, message)| matches!(&message.block, Block::ToolResult { .. }))
+            }
+        })
+        .await;
 
         // The cancelled call's result is durable, the way a restart's synthetic
         // answer is: the thread holds no dangling call, and the model reads what
@@ -21328,9 +21699,11 @@ mod tests {
     }
     #[tokio::test]
     async fn a_node_that_is_down_leaves_the_advertised_skill_packages_in_place() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("s-skills")).await.unwrap();
+        let store = test_store().await;
+        store
+            .create_session(&session("s-skills"), TEST_USER)
+            .await
+            .unwrap();
         seed_remote_skill_packages(&store).await;
         store
             .append_message(
@@ -21451,5 +21824,282 @@ mod tests {
         assert!(calls[0].args["items"].is_array());
         assert_eq!(calls[0].args["items"][0]["id"], "1");
         assert!(text.trim().is_empty());
+    }
+
+    /// An Anthropic answer that ends the turn with a line of text.
+    fn anthropic_done() -> axum::response::Response {
+        sse_response(&[
+            sse(
+                "content_block_delta",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": "done" },
+                }),
+            ),
+            sse(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": { "output_tokens": 1 },
+                }),
+            ),
+            sse("message_stop", json!({ "type": "message_stop" })),
+        ])
+    }
+
+    /// A stub Anthropic server that keeps the `x-api-key` of every request.
+    async fn key_recording_server() -> (FakeProvider, Arc<Mutex<Vec<String>>>) {
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let seen = keys.clone();
+        let server = FakeProvider::start(move |request| {
+            let key = request.headers["x-api-key"].to_str().unwrap().to_string();
+            seen.lock().unwrap().push(key);
+            anthropic_done()
+        })
+        .await;
+        (server, keys)
+    }
+
+    /// Deps whose `mock-model` is an Anthropic model served by `server`, so
+    /// each call reads the team's key.
+    fn deps_with_catalogue(store: &TeamStore, server: &FakeProvider) -> LoopDeps {
+        let models = Models::new(
+            HashMap::from([(
+                "mock-model".to_string(),
+                bosun_common::config::ModelConfig {
+                    provider: "anthropic".into(),
+                    name: "claude-test".into(),
+                    base_url: Some(server.url()),
+                    price_input_per_mtok: 0.0,
+                    price_output_per_mtok: 0.0,
+                    max_output_tokens: None,
+                    thinking_budget_tokens: None,
+                },
+            )]),
+            reqwest::Client::new(),
+        );
+        LoopDeps {
+            models,
+            ..test_deps(
+                store,
+                Arc::new(ScriptedProvider::new(vec![])),
+                instant_tools(),
+                Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_a_child_whose_model_the_team_has_no_key_for() {
+        let answer = Arc::new(AtomicUsize::new(0));
+        let server = FakeProvider::start(move |_| {
+            if answer.fetch_add(1, Ordering::SeqCst) > 0 {
+                return anthropic_done();
+            }
+            sse_response(&[
+                sse(
+                    "content_block_start",
+                    json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use", "id": "toolu_1", "name": "spawn", "input": {},
+                        },
+                    }),
+                ),
+                sse(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": r#"{"persona":"coder","instructions":"do it"}"#,
+                        },
+                    }),
+                ),
+                sse(
+                    "content_block_stop",
+                    json!({ "type": "content_block_stop", "index": 0 }),
+                ),
+                sse(
+                    "message_delta",
+                    json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": "tool_use" },
+                        "usage": { "output_tokens": 1 },
+                    }),
+                ),
+                sse("message_stop", json!({ "type": "message_stop" })),
+            ])
+        })
+        .await;
+        let store = test_store().await;
+        store
+            .create_session(&session("s-spawn-no-key"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .set_provider_key("anthropic", "Main", "sk-parent", TEST_USER, 0)
+            .await
+            .unwrap();
+        let mut catalogue = HashMap::new();
+        for (name, provider) in [("mock-model", "anthropic"), ("child-model", "openai")] {
+            catalogue.insert(
+                name.to_string(),
+                bosun_common::config::ModelConfig {
+                    provider: provider.into(),
+                    name: "m".into(),
+                    base_url: Some(server.url()),
+                    price_input_per_mtok: 0.0,
+                    price_output_per_mtok: 0.0,
+                    max_output_tokens: None,
+                    thinking_budget_tokens: None,
+                },
+            );
+        }
+        let spawner = Arc::new(FakeSpawner::ok("child-1"));
+        let deps = LoopDeps {
+            models: Models::new(catalogue, reqwest::Client::new()),
+            personas: HashMap::from([(
+                "coder".to_string(),
+                persona("child-model", Permission::ReadWrite),
+            )]),
+            spawner: Some(spawner.clone()),
+            ..deps_with_catalogue(&store, &server)
+        };
+        let handle = spawn_loop("s-spawn-no-key".into(), Arc::new(deps));
+        handle.send(LoopEvent::Wake);
+        wait_for_input(&store, "s-spawn-no-key").await;
+
+        assert!(spawner.requested().is_empty());
+        let result = recorded_result(&store, "s-spawn-no-key", "toolu_1").await;
+        assert!(result.get("error").is_some(), "{result}");
+        handle.stop();
+    }
+
+    async fn wait_for_input(store: &TeamStore, session_id: &str) {
+        wait_for("the session to wait for input", || {
+            let store = store.clone();
+            let session_id = session_id.to_string();
+            async move {
+                store.get_session(&session_id).await.unwrap().unwrap().state
+                    == SessionState::WaitingForInput
+            }
+        })
+        .await;
+    }
+
+    async fn error_events(store: &TeamStore, session_id: &str) -> Vec<String> {
+        store
+            .events_after(session_id, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Error { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn two_teams_reach_the_provider_with_their_own_keys() {
+        let (server, keys) = key_recording_server().await;
+        let a = test_store().await;
+        let b = TeamStore::for_team(
+            a.database.pool.clone(),
+            &bosun_store::testing::test_master_key(),
+            bosun_store::team_store::TeamId::trusted("team-b".into()).unwrap(),
+        );
+        for (store, key, user) in [(&*a, "sk-team-a", TEST_USER), (&b, "sk-team-b", "user-b")] {
+            store.create_session(&session("s"), user).await.unwrap();
+            store
+                .set_provider_key("anthropic", "Main", key, TEST_USER, 0)
+                .await
+                .unwrap();
+            let handle = spawn_loop("s".into(), Arc::new(deps_with_catalogue(store, &server)));
+            handle.send(LoopEvent::Wake);
+            wait_for_input(store, "s").await;
+        }
+
+        assert_eq!(*keys.lock().unwrap(), ["sk-team-a", "sk-team-b"]);
+        // Each call is recorded for the tree's user, under the provider.
+        for (store, user) in [(&*a, TEST_USER), (&b, "user-b")] {
+            let key = &store.list_provider_keys().await.unwrap()[0];
+            assert_eq!(key.users, [user]);
+            assert!(key.last_used_at_secs.is_some());
+            let calls = store.model_calls("s").await.unwrap();
+            assert!(calls.iter().all(|call| call.provider == "anthropic"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_deleted_between_two_turns_is_not_used_by_the_second() {
+        let (server, keys) = key_recording_server().await;
+        let store = test_store().await;
+        store
+            .create_session(&session("s-deleted-key"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .set_provider_key("anthropic", "Main", "sk-first", TEST_USER, 0)
+            .await
+            .unwrap();
+        let handle = spawn_loop(
+            "s-deleted-key".into(),
+            Arc::new(deps_with_catalogue(&store, &server)),
+        );
+        handle.send(LoopEvent::Wake);
+        wait_for_input(&store, "s-deleted-key").await;
+
+        store.delete_provider_key("anthropic").await.unwrap();
+        store
+            .append_message(
+                "s-deleted-key",
+                Role::User,
+                &Block::Text {
+                    text: "again".into(),
+                },
+            )
+            .await
+            .unwrap();
+        handle.send(LoopEvent::Wake);
+        wait_for("the turn to report the missing key", || {
+            let store = store.clone();
+            async move { !error_events(&store, "s-deleted-key").await.is_empty() }
+        })
+        .await;
+        wait_for_input(&store, "s-deleted-key").await;
+
+        assert_eq!(*keys.lock().unwrap(), ["sk-first"]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_key_ends_with_an_error_event_and_waits_for_input() {
+        let (server, keys) = key_recording_server().await;
+        let store = test_store().await;
+        store
+            .create_session(&session("s-no-key"), TEST_USER)
+            .await
+            .unwrap();
+        let handle = spawn_loop(
+            "s-no-key".into(),
+            Arc::new(deps_with_catalogue(&store, &server)),
+        );
+        handle.send(LoopEvent::Wake);
+
+        wait_for("the turn to report the missing key", || {
+            let store = store.clone();
+            async move { !error_events(&store, "s-no-key").await.is_empty() }
+        })
+        .await;
+        wait_for_input(&store, "s-no-key").await;
+
+        assert_eq!(error_events(&store, "s-no-key").await.len(), 1);
+        assert!(keys.lock().unwrap().is_empty());
+        assert!(store.model_calls("s-no-key").await.unwrap().is_empty());
     }
 }

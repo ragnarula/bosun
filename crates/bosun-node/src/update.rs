@@ -256,7 +256,7 @@ fn launch_update(target: &Path, staged: &Path) -> Result<(), UpdateError> {
 /// Replaces the running process with the new binary, same PID.
 #[cfg(unix)]
 fn restart(exe: &Path) -> std::io::Result<()> {
-    restart_with_args(exe, std::env::args_os().skip(1))
+    restart_with_args(exe, env_restart_args())
 }
 
 /// Spawns the staged binary with the update marker, so it installs itself at
@@ -264,7 +264,7 @@ fn restart(exe: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn restart(staged: &Path, target: &Path) -> std::io::Result<()> {
     let mut command = std::process::Command::new(staged);
-    command.args(std::env::args_os().skip(1));
+    command.args(env_restart_args());
     command.env(UPDATE_MARKER, staged);
     command.env(UPDATE_TARGET, target);
     command.spawn()?;
@@ -413,17 +413,27 @@ async fn rollback_source(target: &Path) -> Result<PathBuf, RollbackError> {
     Ok(previous)
 }
 
-/// The process args without the `--rollback` flag, so the process a rollback
-/// restarts into boots normally instead of rolling back again.
-fn env_args_without_rollback() -> Vec<std::ffi::OsString> {
-    args_without_rollback(std::env::args_os().skip(1))
+/// The process args a restart runs with: without `--rollback`, so the process
+/// a rollback restarts into boots normally instead of rolling back again, and
+/// without `--join <token>`, whose token was used when the process started.
+fn env_restart_args() -> Vec<std::ffi::OsString> {
+    restart_args(std::env::args_os().skip(1))
 }
 
-fn args_without_rollback(
-    args: impl Iterator<Item = std::ffi::OsString>,
-) -> Vec<std::ffi::OsString> {
-    args.filter(|arg| !arg.to_string_lossy().starts_with("--rollback"))
-        .collect()
+fn restart_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut kept = Vec::new();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text.starts_with("--rollback") || text.starts_with("--join=") {
+            continue;
+        }
+        if text == "--join" {
+            args.next();
+            continue;
+        }
+        kept.push(arg);
+    }
+    kept
 }
 
 /// Moves the previous binary over the canonical path, consuming it. The
@@ -486,7 +496,7 @@ fn launch_rollback(target: &Path, previous: &Path, swap_only: bool) -> Result<()
 /// Replaces the running process with the reverted binary, same PID.
 #[cfg(unix)]
 fn restart_after_rollback(exe: &Path) -> std::io::Result<()> {
-    restart_with_args(exe, env_args_without_rollback())
+    restart_with_args(exe, env_restart_args())
 }
 
 /// Spawns the restored binary from the canonical path without the
@@ -494,7 +504,7 @@ fn restart_after_rollback(exe: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn restart_after_rollback(exe: &Path) -> std::io::Result<()> {
     let mut command = std::process::Command::new(exe);
-    command.args(env_args_without_rollback());
+    command.args(env_restart_args());
     command.spawn()?;
     std::process::exit(0)
 }
@@ -538,7 +548,7 @@ fn spawn_rollback_finalizer(
     let finalizer = rollback_finalizer_path(target);
     std::fs::copy(std::env::current_exe()?, &finalizer)?;
     let mut command = std::process::Command::new(&finalizer);
-    command.args(env_args_without_rollback());
+    command.args(env_restart_args());
     command.env(ROLLBACK_TARGET, target);
     command.env(ROLLBACK_SOURCE, previous);
     if swap_only {
@@ -1066,8 +1076,8 @@ mod tests {
     }
 
     #[test]
-    fn args_without_rollback_drops_the_flag_and_keeps_the_rest() {
-        let kept = args_without_rollback(
+    fn restart_args_drop_rollback_and_join_and_keep_the_rest() {
+        let kept = restart_args(
             [
                 "bosun",
                 "node",
@@ -1075,16 +1085,28 @@ mod tests {
                 "--config",
                 "x.toml",
                 "--rollback=true",
+                "--join",
+                "used-token",
+                "--join=other-token",
+                "--log-filter",
+                "debug",
             ]
             .into_iter()
             .map(std::ffi::OsString::from),
         );
         assert_eq!(
             kept,
-            ["bosun", "node", "--config", "x.toml"]
-                .into_iter()
-                .map(std::ffi::OsString::from)
-                .collect::<Vec<_>>()
+            [
+                "bosun",
+                "node",
+                "--config",
+                "x.toml",
+                "--log-filter",
+                "debug"
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>()
         );
     }
 

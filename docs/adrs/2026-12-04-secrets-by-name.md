@@ -82,3 +82,7 @@ There is one user and no authentication. MCP credentials are already stored in p
 - Credentials such as `github_token`, model keys or MCP credentials move into this table.
 - A leak through an encoded value is seen, which would make matching encodings worth the cost.
 - The node runs commands for more than one operator, which would make the inherited environment a leak to close.
+
+## Notes
+
+- 2026-12-06: Secrets belong to a team: the `secrets` table is keyed by `(team_id, name)` and the routes are under `/api/v1/teams/{team}/secrets`. Values are sealed at rest with the team's key, and so are MCP server tokens: see `2026-12-06-team-model-keys-sealed-at-rest.md`. Every secret is shared by the whole team; secrets for one person only are not built.

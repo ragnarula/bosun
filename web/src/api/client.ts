@@ -16,22 +16,38 @@ export class ApiError extends Error {
 
 type Fetch = typeof fetch;
 
-/** Calls the client routes under `/api/v1` of the control plane at `baseUrl`.
- * The caller names each response type from `types.ts`. */
-export function createApiClient(baseUrl: string, fetcher: Fetch = fetch) {
-  const root = `${baseUrl.replace(/\/+$/, "")}/api/v1`;
+export interface ApiClientOptions {
+  fetcher?: Fetch;
+  /** Called when the control plane answers 401: the sign-in has ended. */
+  onUnauthenticated?: () => void;
+}
+
+/** Calls the client routes of the control plane at `baseUrl`: the routes of
+ * `team` under `/api/v1/teams/{team}`, or with a `team` of `null` the routes
+ * outside a team under `/api/v1`. The caller names each response type from
+ * `types.ts`. */
+export function createApiClient(
+  baseUrl: string,
+  team: string | null,
+  { fetcher = fetch, onUnauthenticated }: ApiClientOptions = {},
+) {
+  const plain = `${baseUrl.replace(/\/+$/, "")}/api/v1`;
+  const root =
+    team === null ? plain : `${plain}/teams/${encodeURIComponent(team)}`;
 
   async function request<T>(
     method: string,
     path: string,
     body?: unknown,
   ): Promise<T> {
-    const init: RequestInit = { method };
+    // The sign-in cookie goes with every request to the control plane.
+    const init: RequestInit = { method, credentials: "same-origin" };
     if (body !== undefined) {
       init.headers = { "content-type": "application/json" };
       init.body = JSON.stringify(body);
     }
     const response = await fetcher(`${root}${path}`, init);
+    if (response.status === 401) onUnauthenticated?.();
     if (!response.ok) throw await toApiError(response);
     // 204 and 202 answers carry no body.
     const text = await response.text();
@@ -39,6 +55,8 @@ export function createApiClient(baseUrl: string, fetcher: Fetch = fetch) {
   }
 
   return {
+    /** The full URL of `path`, for a stream or a full-page navigation. */
+    url: (path: string) => `${root}${path}`,
     get: <T>(path: string) => request<T>("GET", path),
     post: <T = void>(path: string, body?: unknown) =>
       request<T>("POST", path, body),

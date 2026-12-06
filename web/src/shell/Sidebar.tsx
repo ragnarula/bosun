@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { usePaths } from "../account/account";
+import { useState, type ReactNode } from "react";
 import { Link, NavLink, useMatch } from "react-router";
 import type { ChangedFile, NodeHealth, TreeCard } from "../api/types";
 import { useChanges, useTreeSearch } from "../data/queries";
 import { usePlatform } from "../platform/context";
-import { paths, patterns } from "../routes";
+import { patterns } from "../routes";
 import { Disclosure } from "./Disclosure";
 import type { OpenCrew } from "./shellData";
 import styles from "./Sidebar.module.css";
@@ -26,13 +27,17 @@ export function Sidebar({
   treesFailed,
   nodes,
   openCrew,
+  account,
 }: {
   trees: TreeCard[] | undefined;
   /** Whether the newest load of the trees failed. */
   treesFailed: boolean;
   nodes: NodeHealth[] | undefined;
   openCrew: OpenCrew;
+  /** The account menu, under the brand. */
+  account?: ReactNode;
 }) {
+  const paths = usePaths();
   const { storage } = usePlatform();
   const [query, setQuery] = useState("");
   const [groupBy, setGroupBy] = useState<GroupBy>(() =>
@@ -54,6 +59,7 @@ export function Sidebar({
         </span>
         Bosun
       </div>
+      {account}
 
       <label className={styles.search}>
         <span className="visually-hidden">Find a session</span>
@@ -124,6 +130,7 @@ export function Sidebar({
 }
 
 function TreeRow({ tree, openCrew }: { tree: TreeCard; openCrew: OpenCrew }) {
+  const paths = usePaths();
   const current = useMatch(patterns.anySessionView)?.params.id;
   const isCurrent = tree.members.some((member) => member.id === current);
   const [toggled, setToggled] = useState<boolean | undefined>(undefined);
@@ -164,7 +171,10 @@ function TreeDetails({
   /** Whether the tree holds the open session. */
   isCurrent: boolean;
   openCrew: OpenCrew;
+  /** The account menu, under the brand. */
+  account?: ReactNode;
 }) {
+  const paths = usePaths();
   const onEdits = useMatch(patterns.edits)?.params.id === tree.root.id;
   // The open tree's changes come from the shell, and show nothing while its
   // crew loads. An expanded tree that is not open reads its working copy's
@@ -216,6 +226,7 @@ function TreeDetails({
 }
 
 function FileList({ rootId, files }: { rootId: string; files: ChangedFile[] }) {
+  const paths = usePaths();
   const byDir = new Map<string, ChangedFile[]>();
   for (const file of files) {
     const dir = file.path.slice(0, file.path.lastIndexOf("/") + 1);

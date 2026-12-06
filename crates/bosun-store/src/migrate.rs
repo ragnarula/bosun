@@ -1,0 +1,483 @@
+//! Applies the numbered SQL files in `migrations/` to a Postgres database.
+
+use anyhow::Context;
+use tokio_postgres::Client;
+use tracing::info;
+
+use crate::store::StoreError;
+
+struct Migration {
+    version: i64,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../migrations/0002_imports.sql"),
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_sealed_values.sql"),
+    },
+    Migration {
+        version: 4,
+        sql: include_str!("../migrations/0004_provider_keys.sql"),
+    },
+    Migration {
+        version: 5,
+        sql: include_str!("../migrations/0005_nodes.sql"),
+    },
+];
+
+/// Any fixed number: every migrator takes this advisory lock, so two of them
+/// apply migrations one after the other.
+const MIGRATION_LOCK_KEY: i64 = 0x0062_6f73_756e;
+
+/// Applies every migration not yet recorded in `schema_migrations`, in
+/// order, each in its own transaction. `client` must connect as the role
+/// that owns the tables, not as `bosun_app`, and every migration must run as
+/// that same role: the default privileges that grant `bosun_app` access to
+/// later tables cover only tables made by the role that set them.
+pub async fn migrate(client: &mut Client) -> Result<(), StoreError> {
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+               version BIGINT PRIMARY KEY,
+               applied_at_secs BIGINT NOT NULL
+             )",
+        )
+        .await
+        .context("failed to create the schema_migrations table")?;
+    for migration in MIGRATIONS {
+        let transaction = client
+            .transaction()
+            .await
+            .context("failed to start a migration transaction")?;
+        transaction
+            .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK_KEY])
+            .await
+            .context("failed to take the migration lock")?;
+        let applied = transaction
+            .query_opt(
+                "SELECT 1 FROM schema_migrations WHERE version = $1",
+                &[&migration.version],
+            )
+            .await
+            .context("failed to read schema_migrations")?
+            .is_some();
+        if applied {
+            continue;
+        }
+        transaction
+            .batch_execute(migration.sql)
+            .await
+            .with_context(|| format!("failed to apply migration {}", migration.version))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_secs)
+                 VALUES ($1, extract(epoch FROM now())::bigint)",
+                &[&migration.version],
+            )
+            .await
+            .with_context(|| format!("failed to record migration {}", migration.version))?;
+        transaction
+            .commit()
+            .await
+            .with_context(|| format!("failed to commit migration {}", migration.version))?;
+        info!(version = migration.version, "applied migration");
+    }
+    Ok(())
+}
+
+/// Whether the newest migration is recorded in `schema_migrations`. An
+/// empty database, with no `schema_migrations` table, is not current.
+pub async fn is_current(client: &Client) -> Result<bool, StoreError> {
+    let latest = MIGRATIONS.last().map_or(0, |migration| migration.version);
+    let has_table: bool = client
+        .query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])
+        .await
+        .context("failed to look for the schema_migrations table")?
+        .try_get(0)
+        .context("failed to look for the schema_migrations table")?;
+    if !has_table {
+        return Ok(false);
+    }
+    let applied = client
+        .query_opt(
+            "SELECT 1 FROM schema_migrations WHERE version = $1",
+            &[&latest],
+        )
+        .await
+        .context("failed to read schema_migrations")?
+        .is_some();
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use bosun_test_support::test_database;
+    use tokio_postgres::error::SqlState;
+
+    use super::*;
+    use crate::testing::connect_as_server;
+    use crate::testing::migrated_database;
+
+    const TEAM_A: &str = "team-a";
+    const TEAM_B: &str = "team-b";
+
+    /// Every team table with an insert of one row for the team in `$1`. Both
+    /// teams get the same key values, so an insert for the second team also
+    /// shows that `team_id` is part of each key.
+    const TEAM_TABLES: &[(&str, &str)] = &[
+        (
+            "sessions",
+            "INSERT INTO sessions (team_id, id, node, dir, model, permission, state,
+               created_at_secs, owner_id, created_by)
+             VALUES ($1, 's1', 'alpha', '/w', 'm', 'auto', 'idle', 0, 's1', 'u1')",
+        ),
+        (
+            "messages",
+            "INSERT INTO messages (team_id, session_id, role, block)
+             VALUES ($1, 's1', 'user', '{}')",
+        ),
+        (
+            "tool_calls",
+            "INSERT INTO tool_calls (team_id, session_id, call_id, name, args)
+             VALUES ($1, 's1', 'c1', 'shell', '{}')",
+        ),
+        (
+            "pending_asks",
+            "INSERT INTO pending_asks (team_id, session_id, child_id, origin_leaf, question,
+               ask_message_id)
+             VALUES ($1, 's1', 's2', 's2', 'q', 1)",
+        ),
+        (
+            "model_calls",
+            "INSERT INTO model_calls (team_id, session_id, model, provider, kind, started_at_secs)
+             VALUES ($1, 's1', 'm', 'anthropic', 'turn', 0)",
+        ),
+        (
+            "events",
+            "INSERT INTO events (team_id, session_id, payload) VALUES ($1, 's1', '{}')",
+        ),
+        (
+            "skill_repos",
+            "INSERT INTO skill_repos (team_id, repo, added_at_secs) VALUES ($1, 'o/r', 0)",
+        ),
+        (
+            "skill_packages",
+            "INSERT INTO skill_packages (team_id, address, repo, name, description, instructions,
+               sha, updated_at_secs)
+             VALUES ($1, 'o/r/p', 'o/r', 'p', 'd', 'i', 'abc', 0)",
+        ),
+        (
+            "skill_references",
+            "INSERT INTO skill_references (team_id, package, path, content)
+             VALUES ($1, 'o/r/p', 'a.md', 'c')",
+        ),
+        (
+            "push_subscriptions",
+            "INSERT INTO push_subscriptions (team_id, user_id, endpoint, p256dh, auth, origin,
+               added_at_secs)
+             VALUES ($1, 'u1', 'https://push.example/1', 'k', 'a', 'https://bosun.example', 0)",
+        ),
+        (
+            "tree_files",
+            "INSERT INTO tree_files (team_id, root_id, path, op, by_session, diff)
+             VALUES ($1, 's1', 'a.rs', 'write', 's1', '')",
+        ),
+        (
+            "mcp_servers",
+            "INSERT INTO mcp_servers (team_id, name, url, auth, added_at_secs)
+             VALUES ($1, 'docs', 'https://mcp.example', 'none', 0)",
+        ),
+        (
+            "secrets",
+            "INSERT INTO secrets (team_id, name, value, created_at_secs, updated_at_secs)
+             VALUES ($1, 'TOKEN', 'v', 0, 0)",
+        ),
+        (
+            "reader",
+            "INSERT INTO reader (team_id, user_id, seen_at_ms) VALUES ($1, 'u1', 0)",
+        ),
+        (
+            "decisions",
+            "INSERT INTO decisions (team_id, root_id, session_id, title, why, options_considered,
+               files, made, state, created_at_ms)
+             VALUES ($1, 's1', 's1', 't', 'w', '[]', '[]', 'alone', 'open', 0)",
+        ),
+        (
+            "provider_keys",
+            "INSERT INTO provider_keys (team_id, provider, label, value, created_by,
+               created_at_secs)
+             VALUES ($1, 'anthropic', 'l', '\\x00', 'u1', 0)",
+        ),
+    ];
+
+    const SERVICE_TABLES: &[&str] = &[
+        "users",
+        "identities",
+        "teams",
+        "members",
+        "invitations",
+        "auth_tokens",
+        "push_key",
+        "imports",
+        "enrolment_tokens",
+        "nodes",
+        "schema_migrations",
+    ];
+
+    /// Inserts one row in every team table for `team`, in one transaction
+    /// whose `app.team_id` is `team`.
+    async fn seed(app: &mut Client, team: &str) {
+        let transaction = app.transaction().await.unwrap();
+        set_team(&transaction, team).await;
+        for (table, insert) in TEAM_TABLES {
+            transaction
+                .execute(*insert, &[&team])
+                .await
+                .unwrap_or_else(|e| panic!("failed to seed {table}: {e}"));
+        }
+        transaction.commit().await.unwrap();
+    }
+
+    /// The same as `SET LOCAL app.team_id`, with the team as a parameter.
+    async fn set_team(transaction: &tokio_postgres::Transaction<'_>, team: &str) {
+        transaction
+            .execute("SELECT set_config('app.team_id', $1, true)", &[&team])
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn migrations_are_numbered_from_one_without_gaps() {
+        for (index, migration) in MIGRATIONS.iter().enumerate() {
+            assert_eq!(migration.version, index as i64 + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_migrated_database_is_current_for_the_app_role() {
+        let migrated = migrated_database().await;
+        assert!(is_current(&migrated.app).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_empty_database_is_not_current() {
+        let database = test_database().await;
+        let server = connect_as_server(&database).await;
+        assert!(!is_current(&server).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_database_without_the_newest_migration_is_not_current() {
+        let migrated = migrated_database().await;
+        let server = connect_as_server(&migrated.database).await;
+        let latest = MIGRATIONS.last().unwrap().version;
+        server
+            .execute(
+                "DELETE FROM schema_migrations WHERE version = $1",
+                &[&latest],
+            )
+            .await
+            .unwrap();
+        assert!(!is_current(&server).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn applying_the_migrations_twice_changes_nothing() {
+        let migrated = migrated_database().await;
+        let mut server = connect_as_server(&migrated.database).await;
+        migrate(&mut server).await.unwrap();
+        let versions: Vec<i64> = server
+            .query(
+                "SELECT version FROM schema_migrations ORDER BY version",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let expected: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
+        assert_eq!(versions, expected);
+    }
+
+    #[tokio::test]
+    async fn a_team_reads_none_of_another_teams_rows() {
+        let mut migrated = migrated_database().await;
+        seed(&mut migrated.app, TEAM_A).await;
+        seed(&mut migrated.app, TEAM_B).await;
+        let transaction = migrated.app.transaction().await.unwrap();
+        set_team(&transaction, TEAM_A).await;
+        for (table, _) in TEAM_TABLES {
+            let teams: Vec<String> = transaction
+                .query(&format!("SELECT team_id FROM {table}"), &[])
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(teams, vec![TEAM_A.to_string()], "rows read from {table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_team_cannot_insert_a_row_for_another_team() {
+        let mut migrated = migrated_database().await;
+        for (table, insert) in TEAM_TABLES {
+            let transaction = migrated.app.transaction().await.unwrap();
+            set_team(&transaction, TEAM_A).await;
+            let error = transaction
+                .execute(*insert, &[&TEAM_B])
+                .await
+                .expect_err(&format!(
+                    "an insert into {table} for another team must fail"
+                ));
+            assert_eq!(
+                error.code(),
+                Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+                "{table}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_team_every_team_table_reads_empty() {
+        let mut migrated = migrated_database().await;
+        seed(&mut migrated.app, TEAM_A).await;
+        // The connection has run a transaction with app.team_id set, as a
+        // pooled connection has, and the setting ended with it.
+        for (table, _) in TEAM_TABLES {
+            let count: i64 = migrated
+                .app
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(count, 0, "rows read from {table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_team_no_row_can_be_written_with_an_empty_team() {
+        let mut migrated = migrated_database().await;
+        seed(&mut migrated.app, TEAM_A).await;
+        // app.team_id now reads as '', which the policy alone lets through.
+        for (table, insert) in TEAM_TABLES {
+            let error = migrated
+                .app
+                .execute(*insert, &[&""])
+                .await
+                .expect_err(&format!(
+                    "an insert into {table} with an empty team must fail"
+                ));
+            assert_eq!(
+                error.code(),
+                Some(&SqlState::CHECK_VIOLATION),
+                "{table}: {error}"
+            );
+            let count: i64 = migrated
+                .app
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(count, 0, "rows read from {table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_table_but_the_service_tables_has_forced_row_level_security() {
+        let migrated = migrated_database().await;
+        let server = connect_as_server(&migrated.database).await;
+        let rows = server
+            .query(
+                "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+                   (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid),
+                   (SELECT count(*) FROM pg_constraint k
+                    WHERE k.conrelid = c.oid AND k.contype = 'c'
+                      AND pg_get_constraintdef(k.oid) = 'CHECK ((team_id <> ''''::text))')
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'public' AND c.relkind = 'r'
+                 ORDER BY c.relname",
+                &[],
+            )
+            .await
+            .unwrap();
+        let mut protected: Vec<String> = Vec::new();
+        for row in rows {
+            let table: String = row.get(0);
+            if SERVICE_TABLES.contains(&table.as_str()) {
+                continue;
+            }
+            let enabled: bool = row.get(1);
+            let forced: bool = row.get(2);
+            let policies: i64 = row.get(3);
+            let non_empty_team_checks: i64 = row.get(4);
+            assert!(
+                enabled && forced && policies == 1 && non_empty_team_checks == 1,
+                "{table} is not protected"
+            );
+            protected.push(table);
+        }
+        let mut expected: Vec<String> = TEAM_TABLES.iter().map(|(t, _)| t.to_string()).collect();
+        expected.sort();
+        assert_eq!(protected, expected);
+    }
+
+    #[tokio::test]
+    async fn the_app_role_uses_service_tables_without_a_team() {
+        let migrated = migrated_database().await;
+        migrated
+            .app
+            .batch_execute(
+                "INSERT INTO users (id, email, created_at_secs) VALUES ('u1', 'a@example.com', 0);
+                 INSERT INTO teams (id, name, personal_of) VALUES ('t1', 'a', 'u1');
+                 INSERT INTO members (team_id, user_id, role) VALUES ('t1', 'u1', 'admin');",
+            )
+            .await
+            .unwrap();
+        let count: i64 = migrated
+            .app
+            .query_one("SELECT count(*) FROM members", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn the_app_role_cannot_change_or_drop_a_table() {
+        let migrated = migrated_database().await;
+        let tables = TEAM_TABLES
+            .iter()
+            .map(|(t, _)| *t)
+            .chain(SERVICE_TABLES.iter().copied());
+        for table in tables {
+            for statement in [
+                format!("ALTER TABLE {table} ADD COLUMN extra TEXT"),
+                format!("ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY"),
+                format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"),
+                format!("DROP TABLE {table}"),
+            ] {
+                let error = migrated
+                    .app
+                    .batch_execute(&statement)
+                    .await
+                    .expect_err(&format!("{statement} must fail"));
+                assert_eq!(
+                    error.code(),
+                    Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+                    "{statement}: {error}"
+                );
+            }
+        }
+    }
+}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { usePlatform } from "../platform/context";
+import { useNotifications } from "../platform/context";
 import type { NotificationState } from "../platform/platform";
 import styles from "./Setup.module.css";
 import { useAction } from "./useAction";
@@ -15,7 +15,7 @@ const TEXT: Record<NotificationState, string> = {
 
 /** Turns push notifications on or off for the device the reader uses. */
 export function Notifications() {
-  const { notifications } = usePlatform();
+  const notifications = useNotifications();
   const [state, setState] = useState<NotificationState>();
   const { busy, error, run } = useAction();
 

@@ -32,6 +32,7 @@ use bosun_common::git_state::GitState;
 use bosun_common::git_state::working_copy_path_is_valid;
 use bosun_common::session::Session;
 use bosun_store::store::StoreError;
+use bosun_store::team_store::TeamStore;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -40,10 +41,12 @@ use tracing::instrument;
 
 use crate::api::ApiError;
 use crate::api::AppState;
+use crate::api::IdPath;
 use crate::api::message_root;
 use crate::extract::ApiJson;
 use crate::extract::ApiPath;
 use crate::extract::ApiQuery;
+use crate::extract::Caller;
 use crate::git_state_cache::Freshness;
 use crate::git_state_cache::GitRead;
 use crate::git_state_cache::WorkingCopy;
@@ -52,10 +55,11 @@ use crate::tools::call_executor;
 
 /// The session's changes against the main branch, from the control plane's
 /// last read of its working copy unless a read is due.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn changes(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiQuery(query): ApiQuery<ChangesQuery>,
 ) -> Result<Json<SessionChanges>, ApiError> {
     let freshness = if query.refresh {
@@ -63,7 +67,7 @@ pub(crate) async fn changes(
     } else {
         Freshness::Cached
     };
-    let (_, read) = git_state(&state, &id, freshness).await?;
+    let (_, read) = git_state(&state, &caller.store, &id, freshness).await?;
     Ok(Json(SessionChanges::from_git_state(
         &read.git,
         read.read_at_ms,
@@ -71,17 +75,25 @@ pub(crate) async fn changes(
 }
 
 /// One file's diff against the fork point.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn diff(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiQuery(query): ApiQuery<DiffQuery>,
 ) -> Result<Json<FileDiff>, ApiError> {
     if !working_copy_path_is_valid(&query.path) {
         return Err(ApiError::PathInvalid { path: query.path });
     }
-    let session = session(&state, &id).await?;
-    let reply = executor_call(&state, &session, "git_diff", &json!({ "path": query.path })).await?;
+    let session = session(&caller.store, &id).await?;
+    let reply = executor_call(
+        &state,
+        &caller.store,
+        &session,
+        "git_diff",
+        &json!({ "path": query.path }),
+    )
+    .await?;
     let diff: Option<FileDiff> =
         serde_json::from_value(reply).context("failed to read the node's diff")?;
     diff.map(Json)
@@ -90,10 +102,11 @@ pub(crate) async fn diff(
 
 /// The reader writes to the tree's root about the edit to one file, which
 /// the message names.
-#[instrument(skip(state, req))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn edit_message_route(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiJson(req): ApiJson<EditMessageRequest>,
 ) -> Result<StatusCode, ApiError> {
     let content = req.content.trim();
@@ -103,20 +116,27 @@ pub(crate) async fn edit_message_route(
     if !working_copy_path_is_valid(&req.path) {
         return Err(ApiError::PathInvalid { path: req.path });
     }
-    let session = session(&state, &id).await?;
-    message_root(&state, &session.owner_id, edit_message(&req.path, content)).await?;
+    let session = session(&caller.store, &id).await?;
+    message_root(
+        &state,
+        &caller.store,
+        &session.owner_id,
+        edit_message(&req.path, content),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The branch's newest pull request, or why it cannot be read.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn pull_request(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<BranchPullRequest>, ApiError> {
-    let (_, read) = git_state(&state, &id, Freshness::Cached).await?;
+    let (_, read) = git_state(&state, &caller.store, &id, Freshness::Cached).await?;
     let git = &read.git;
-    let target = match github_target(&state, git, TokenUse::Read).await? {
+    let target = match github_target(&state, &caller.store, git, TokenUse::Read).await? {
         Ok(target) => target,
         Err(reason) => return Ok(Json(BranchPullRequest::unavailable(reason))),
     };
@@ -130,18 +150,19 @@ pub(crate) async fn pull_request(
 
 /// Opens a pull request from the session's branch into the repository's
 /// default branch.
-#[instrument(skip(state, req))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn open_pull_request(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiJson(req): ApiJson<OpenPullRequestRequest>,
 ) -> Result<Json<PullRequest>, ApiError> {
     let title = req.title.trim();
     if title.is_empty() {
         return Err(ApiError::TitleEmpty);
     }
-    let (_, read) = git_state(&state, &id, Freshness::Cached).await?;
-    let target = match github_target(&state, &read.git, TokenUse::Counted).await? {
+    let (_, read) = git_state(&state, &caller.store, &id, Freshness::Cached).await?;
+    let target = match github_target(&state, &caller.store, &read.git, TokenUse::Counted).await? {
         Ok(target) => target,
         Err(PrUnavailable::NoToken) => return Err(ApiError::GithubTokenMissing),
         Err(PrUnavailable::NoOrigin) => return Err(ApiError::NoOrigin { id }),
@@ -181,15 +202,16 @@ pub(crate) async fn open_pull_request(
 /// executor's `git_push`. An `origin` on GitHub over HTTPS needs the
 /// `GITHUB_TOKEN` secret; any other `origin` pushes with the node's own
 /// credentials, such as its SSH keys.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn push(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<PushResult>, ApiError> {
-    let (session, read) = git_state(&state, &id, Freshness::Now).await?;
+    let (session, read) = git_state(&state, &caller.store, &id, Freshness::Now).await?;
     let needs_token = read.git.origin.as_deref().is_some_and(is_github_https);
     let secrets: &[&str] = if needs_token {
-        let names = state.store.secret_names().await?;
+        let names = caller.store.secret_names().await?;
         if !names.iter().any(|name| name == GITHUB_TOKEN_SECRET) {
             return Err(ApiError::GithubTokenMissing);
         }
@@ -197,15 +219,22 @@ pub(crate) async fn push(
     } else {
         &[]
     };
-    let reply = executor_call(&state, &session, "git_push", &json!({ "secrets": secrets })).await;
+    let reply = executor_call(
+        &state,
+        &caller.store,
+        &session,
+        "git_push",
+        &json!({ "secrets": secrets }),
+    )
+    .await;
     state
         .loops
         .git_states
-        .reader_changed(&WorkingCopy::of(&session));
+        .reader_changed(&WorkingCopy::of(&caller.team_id, &session));
     let reply = reply?;
     let outcome: PushOutcome =
         serde_json::from_value(reply).context("failed to read the node's push outcome")?;
-    let output = state.store.redactor().await?.redact_text(&outcome.output);
+    let output = caller.store.redactor().await?.redact_text(&outcome.output);
     if outcome.exit_code != 0 {
         return Err(ApiError::PushFailed { output });
     }
@@ -230,16 +259,15 @@ fn is_github_https(origin: &str) -> bool {
         && github_repo(origin).is_some()
 }
 
-async fn session(state: &AppState, id: &str) -> Result<Session, ApiError> {
-    state
-        .store
+async fn session(store: &TeamStore, id: &str) -> Result<Session, ApiError> {
+    store
         .get_session(id)
         .await?
         .ok_or_else(|| ApiError::SessionNotFound { id: id.to_string() })
 }
 
-fn ensure_node_up(state: &AppState, session: &Session) -> Result<(), ApiError> {
-    if state.tunnels.has_tunnel(&session.node) {
+fn ensure_node_up(state: &AppState, store: &TeamStore, session: &Session) -> Result<(), ApiError> {
+    if state.tunnels.has_tunnel(store.team_id(), &session.node) {
         Ok(())
     } else {
         Err(ApiError::NodeNotUp {
@@ -252,12 +280,13 @@ fn ensure_node_up(state: &AppState, session: &Session) -> Result<(), ApiError> {
 /// `node_rejected` with the executor's reason.
 async fn executor_call(
     state: &AppState,
+    store: &TeamStore,
     session: &Session,
     op: &str,
     args: &Value,
 ) -> Result<Value, ApiError> {
-    ensure_node_up(state, session)?;
-    let outcome = call_executor(&state.tunnels, &state.store, &session.id, op, args)
+    ensure_node_up(state, store, session)?;
+    let outcome = call_executor(&state.tunnels, store, &session.id, op, args)
         .await
         .with_context(|| format!("failed to call {op} on the node"))?;
     if outcome.is_error {
@@ -275,27 +304,37 @@ async fn executor_call(
 /// The session's working copy read through the control plane's cache.
 async fn git_state(
     state: &AppState,
+    store: &TeamStore,
     id: &str,
     freshness: Freshness,
 ) -> Result<(Session, Arc<GitRead>), ApiError> {
-    let session = session(state, id).await?;
+    let session = session(store, id).await?;
     // A cached read must not hide a node that is down.
-    ensure_node_up(state, &session)?;
+    ensure_node_up(state, store, &session)?;
     let read = async {
         let read_at_ms = bosun_common::time::unix_ms(SystemTime::now());
-        let git = read_git_state(state, &session).await?;
+        let git = read_git_state(state, store, &session).await?;
         Ok::<_, ApiError>(GitRead { git, read_at_ms })
     };
     let read = state
         .loops
         .git_states
-        .read(WorkingCopy::of(&session), Instant::now(), freshness, read)
+        .read(
+            WorkingCopy::of(store.team_id(), &session),
+            Instant::now(),
+            freshness,
+            read,
+        )
         .await?;
     Ok((session, read))
 }
 
-async fn read_git_state(state: &AppState, session: &Session) -> Result<GitState, ApiError> {
-    let reply = executor_call(state, session, "git_state", &json!({})).await?;
+async fn read_git_state(
+    state: &AppState,
+    store: &TeamStore,
+    session: &Session,
+) -> Result<GitState, ApiError> {
+    let reply = executor_call(state, store, session, "git_state", &json!({})).await?;
     let git: Option<GitState> =
         serde_json::from_value(reply).context("failed to read the node's git state")?;
     git.ok_or_else(|| ApiError::NoWorkingCopy {
@@ -331,6 +370,7 @@ enum TokenUse {
 /// there is none.
 async fn github_target(
     state: &AppState,
+    store: &TeamStore,
     git: &GitState,
     token_use: TokenUse,
 ) -> Result<Result<GithubTarget, PrUnavailable>, ApiError> {
@@ -344,11 +384,11 @@ async fn github_target(
         return Ok(Err(PrUnavailable::NotGithub));
     };
     let token = match token_use {
-        TokenUse::Read => state.store.secret_value(GITHUB_TOKEN_SECRET).await?,
+        TokenUse::Read => store.secret_value(GITHUB_TOKEN_SECRET).await?,
         TokenUse::Counted => {
             let now_secs = bosun_common::time::unix_secs(SystemTime::now());
             let names = [GITHUB_TOKEN_SECRET.to_string()];
-            match state.store.use_secrets(&names, now_secs).await {
+            match store.use_secrets(&names, now_secs).await {
                 Ok(mut env) => env.0.remove(GITHUB_TOKEN_SECRET),
                 Err(StoreError::SecretNotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
@@ -550,18 +590,21 @@ mod tests {
     use bosun_common::tool::read_tool_frame;
     use bosun_common::tool::write_tool_frame;
     use bosun_common::tunnel::Tunnel;
-    use bosun_store::store::Store;
-    use tempfile::tempdir;
+    use bosun_store::team_store::TeamStore;
+    use bosun_store::testing::TEST_USER;
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::api::tests::child_session;
+    use crate::api::tests::client;
     use crate::api::tests::error_code;
     use crate::api::tests::newest_text;
     use crate::api::tests::serve;
     use crate::api::tests::session;
+    use crate::api::tests::signed_get;
     use crate::api::tests::state_with_github;
     use crate::api::tests::test_state;
+    use crate::api::tests::test_team;
 
     const TOKEN: &str = "ghp_test_token_value";
 
@@ -622,7 +665,9 @@ mod tests {
         let (cp_side, node_side) = tokio::io::duplex(1 << 20);
         let (cp_tunnel, _) = Tunnel::new(cp_side);
         let (node_tunnel, mut opens) = Tunnel::new(node_side);
-        state.tunnels.register("n1", cp_tunnel.clone());
+        state
+            .tunnels
+            .register(&test_team(), "n1", cp_tunnel.clone());
         let seen = received.clone();
         tokio::spawn(async move {
             while let Some(event) = opens.recv().await {
@@ -756,7 +801,7 @@ mod tests {
         addr
     }
 
-    async fn with_token(store: &Store) {
+    async fn with_token(store: &TeamStore) {
         store
             .set_secret(GITHUB_TOKEN_SECRET, TOKEN, 1)
             .await
@@ -765,18 +810,23 @@ mod tests {
 
     #[tokio::test]
     async fn changes_list_the_commits_and_files_the_node_reads() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, Some(git_state_reply("git@github.com:o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-
-        let body: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/s1/changes"))
-            .await
-            .unwrap()
-            .json()
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        let addr = serve(state.clone()).await;
+
+        let body: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/s1/changes"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
 
         assert_eq!(body["branch"], "fix/heartbeat");
         assert_eq!((&body["added"], &body["removed"]), (&json!(88), &json!(31)));
@@ -800,15 +850,18 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_requests_for_the_changes_run_git_once() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, Some(git_state_reply("git@github.com:o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-        let url = format!("http://{addr}/api/v1/sessions/s1/changes");
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let url = format!("http://{addr}/api/v1/teams/team-a/sessions/s1/changes");
 
         let reads = futures_util::future::join_all((0..3).map(|_| async {
-            reqwest::get(&url)
+            signed_get(&url)
                 .await
                 .unwrap()
                 .json::<Value>()
@@ -816,7 +869,7 @@ mod tests {
                 .unwrap()
         }))
         .await;
-        let again: Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+        let again: Value = signed_get(&url).await.unwrap().json().await.unwrap();
 
         assert!(reads.iter().all(|body| body["branch"] == "fix/heartbeat"));
         assert!(again["read_at_ms"].as_u64().unwrap() > 0);
@@ -830,13 +883,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_refresh_and_a_push_read_the_working_copy_again() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, Some(git_state_reply("git@github.com:o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-        let url = format!("http://{addr}/api/v1/sessions/s1/changes");
-        let client = reqwest::Client::new();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let url = format!("http://{addr}/api/v1/teams/team-a/sessions/s1/changes");
+        let client = client();
 
         client.get(&url).send().await.unwrap();
         client
@@ -847,7 +903,9 @@ mod tests {
         assert_eq!(git_state_reads(&received), 2);
 
         let pushed = client
-            .post(format!("http://{addr}/api/v1/sessions/s1/push"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/push"
+            ))
             .send()
             .await
             .unwrap();
@@ -861,20 +919,27 @@ mod tests {
 
     #[tokio::test]
     async fn the_pull_request_reads_the_working_copy_through_the_cache() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, Some(git_state_reply("git@github.com:o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         client
-            .get(format!("http://{addr}/api/v1/sessions/s1/changes"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/changes"
+            ))
             .send()
             .await
             .unwrap();
         let read: Value = client
-            .get(format!("http://{addr}/api/v1/sessions/s1/pull-request"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/pull-request"
+            ))
             .send()
             .await
             .unwrap()
@@ -887,52 +952,72 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_read_does_not_hide_a_node_that_is_down() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let (_, tunnel) =
             fake_node_on_tunnel(&state, Some(git_state_reply("git@github.com:o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         let addr = serve(state.clone()).await;
-        let url = format!("http://{addr}/api/v1/sessions/s1/changes");
-        assert!(reqwest::get(&url).await.unwrap().status().is_success());
+        let url = format!("http://{addr}/api/v1/teams/team-a/sessions/s1/changes");
+        assert!(signed_get(&url).await.unwrap().status().is_success());
 
-        state.tunnels.unregister_if_current("n1", &tunnel);
-        let response = reqwest::get(&url).await.unwrap();
+        state
+            .tunnels
+            .unregister_if_current(&test_team(), "n1", &tunnel);
+        let response = signed_get(&url).await.unwrap();
         assert_eq!(error_code(response).await, "node_not_up");
     }
 
     #[tokio::test]
     async fn changes_answer_clearly_without_a_node_or_a_working_copy() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state.store.create_session(&session("s1")).await.unwrap();
-        let no_node = serve(state).await;
-        let response = reqwest::get(format!("http://{no_node}/api/v1/sessions/s1/changes"))
+        let state = test_state().await;
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        let no_node = serve(state.clone()).await;
+        let response = signed_get(format!(
+            "http://{no_node}/api/v1/teams/team-a/sessions/s1/changes"
+        ))
+        .await
+        .unwrap();
         assert_eq!(error_code(response).await, "node_not_up");
 
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         fake_node(&state, None);
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-        let response = reqwest::get(format!("http://{addr}/api/v1/sessions/s1/changes"))
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        let addr = serve(state.clone()).await;
+        let response = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/s1/changes"
+        ))
+        .await
+        .unwrap();
         assert_eq!(error_code(response).await, "no_working_copy");
     }
 
     #[tokio::test]
     async fn a_diff_is_read_for_a_path_inside_the_working_copy_only() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, None);
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
         let diff = |path: &str| {
-            reqwest::Client::new()
-                .get(format!("http://{addr}/api/v1/sessions/s1/changes/diff"))
+            client()
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/changes/diff"
+                ))
                 .query(&[("path", path)])
                 .send()
         };
@@ -952,14 +1037,19 @@ mod tests {
 
     #[tokio::test]
     async fn push_without_the_github_token_secret_fails_with_a_code_that_names_it() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, Some(git_state_reply("https://github.com/o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions/s1/push"))
+        let response = client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/push"
+            ))
             .send()
             .await
             .unwrap();
@@ -976,17 +1066,22 @@ mod tests {
     }
 
     async fn push(origin: &str, token: bool) -> (Value, Received) {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let received = fake_node(&state, Some(git_state_reply(origin)));
-        state.store.create_session(&session("s1")).await.unwrap();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         if token {
             with_token(&state.store).await;
         }
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
 
-        let body: Value = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions/s1/push"))
+        let body: Value = client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/push"
+            ))
             .send()
             .await
             .unwrap()
@@ -1024,22 +1119,26 @@ mod tests {
     async fn the_branchs_pull_request_is_read_with_its_checks_and_review() {
         let requests = Arc::default();
         let stub = github_stub(Arc::clone(&requests)).await;
-        let dir = tempdir().unwrap();
         let github = GitHubClient::new(&format!("http://{stub}"), "http://127.0.0.1:1", None);
-        let state = state_with_github(&dir, github);
+        let state = state_with_github(github).await;
         fake_node(&state, Some(git_state_reply("https://github.com/o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         with_token(&state.store).await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
 
-        let body: BranchPullRequest =
-            reqwest::get(format!("http://{addr}/api/v1/sessions/s1/pull-request"))
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+        let body: BranchPullRequest = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/s1/pull-request"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
 
         let pr = body.pull_request.unwrap();
         assert_eq!((pr.number, pr.state), (60, PrState::Open));
@@ -1076,23 +1175,27 @@ mod tests {
     #[tokio::test]
     async fn the_pull_request_says_why_it_cannot_be_read() {
         let read = |origin: Option<&'static str>, token: bool| async move {
-            let dir = tempdir().unwrap();
-            let state = test_state(&dir);
+            let state = test_state().await;
             let mut git = git_state_reply("");
             git.origin = origin.map(str::to_string);
             fake_node(&state, Some(git));
-            state.store.create_session(&session("s1")).await.unwrap();
+            state
+                .store
+                .create_session(&session("s1"), TEST_USER)
+                .await
+                .unwrap();
             if token {
                 with_token(&state.store).await;
             }
-            let addr = serve(state).await;
-            let body: BranchPullRequest =
-                reqwest::get(format!("http://{addr}/api/v1/sessions/s1/pull-request"))
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
+            let addr = serve(state.clone()).await;
+            let body: BranchPullRequest = signed_get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/pull-request"
+            ))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
             body.unavailable
         };
         assert_eq!(
@@ -1110,15 +1213,20 @@ mod tests {
     async fn open_pull_request_asks_github_for_the_branch_into_the_default_branch() {
         let requests = Arc::default();
         let stub = github_stub(Arc::clone(&requests)).await;
-        let dir = tempdir().unwrap();
         let github = GitHubClient::new(&format!("http://{stub}"), "http://127.0.0.1:1", None);
-        let state = state_with_github(&dir, github);
+        let state = state_with_github(github).await;
         fake_node(&state, Some(git_state_reply("git@github.com:o/r.git")));
-        state.store.create_session(&session("s1")).await.unwrap();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         let addr = serve(state.clone()).await;
         let open = |title: &str| {
-            reqwest::Client::new()
-                .post(format!("http://{addr}/api/v1/sessions/s1/pull-request"))
+            client()
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/pull-request"
+                ))
                 .json(&json!({ "title": title, "body": "Retries the heartbeat." }))
                 .send()
         };
@@ -1150,19 +1258,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_about_an_edit_reaches_the_root_naming_the_file() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        store.create_session(&session("root")).await.unwrap();
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&session("root"), TEST_USER)
             .await
             .unwrap();
-        let addr = serve(state).await;
+        store
+            .create_session(&child_session("kid", "root"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
         let send = |path: &str, content: &str| {
-            reqwest::Client::new()
+            client()
                 .post(format!(
-                    "http://{addr}/api/v1/sessions/kid/changes/messages"
+                    "http://{addr}/api/v1/teams/team-a/sessions/kid/changes/messages"
                 ))
                 .json(&json!({ "path": path, "content": content }))
                 .send()

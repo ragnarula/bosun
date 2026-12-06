@@ -5,7 +5,8 @@ How to run the test suites locally. For which kind of test to write, see [writin
 ## Run All Tests
 
 ```bash
-# Rust unit tests (fast, no dependencies needed)
+# Rust unit tests. Tests that use a store need Postgres; see deploy/dev/README.md.
+export BOSUN_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres
 cargo test
 ```
 

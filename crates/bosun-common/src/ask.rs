@@ -1,6 +1,8 @@
 //! A question an agent asks with the `ask` tool: one or more parts, each with
 //! the options the agent offers, and the reader's answer to each part.
 
+use std::fmt;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -300,7 +302,7 @@ pub fn render_questions(questions: &[Question]) -> String {
 
 /// The reader's answer to one question: an option of the question by its
 /// index, or the reader's own words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReaderAnswer {
     /// The question's index, from 0.
     pub question: usize,
@@ -310,6 +312,17 @@ pub struct ReaderAnswer {
     /// The reader's own words, instead of an option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for ReaderAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReaderAnswer")
+            .field("question", &self.question)
+            .field("option", &self.option)
+            .field("text_len", &self.text.as_ref().map(String::len))
+            .finish()
+    }
 }
 
 /// Why the reader's answers do not answer an ask. Question and option

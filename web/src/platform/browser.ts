@@ -1,4 +1,3 @@
-import { createApiClient } from "../api/client";
 import type { Platform, PlatformStorage } from "./platform";
 import { createNotifications, type PushDevice } from "./push";
 
@@ -31,10 +30,8 @@ export function createBrowserPlatform(
     // The sign-in page sends the reader back to the control plane, so it
     // opens in this tab rather than in a window a pop-up blocker may stop.
     openUrl: (url) => globals.location.assign(url),
-    notifications: createNotifications(
-      createApiClient(globals.location.origin),
-      pushDevice(globals, worker),
-    ),
+    notifications: (api, outsideTeam) =>
+      createNotifications(api, outsideTeam, pushDevice(globals, worker)),
     setBadge: (count) => {
       const { setAppBadge, clearAppBadge } = globals.navigator;
       if (setAppBadge === undefined || clearAppBadge === undefined) return;

@@ -551,10 +551,10 @@
       ]
     },
     "BranchPullRequest": {
-      "description": "The answer of `GET /api/v1/sessions/{id}/pull-request`.",
+      "description": "The answer of `GET /api/v1/teams/{team}/sessions/{id}/pull-request`.",
       "properties": {
         "can_open": {
-          "description": "Whether `POST /api/v1/sessions/{id}/pull-request` can open one: GitHub\nwas asked, the branch is on `origin`, and it has no open or draft\npull request.",
+          "description": "Whether `POST /api/v1/teams/{team}/sessions/{id}/pull-request` can open one: GitHub\nwas asked, the branch is on `origin`, and it has no open or draft\npull request.",
           "type": "boolean"
         },
         "pull_request": {
@@ -586,7 +586,7 @@
       "type": "object"
     },
     "ChangeDecisionRequest": {
-      "description": "The body of `POST /api/v1/decisions/{id}/change`.",
+      "description": "The body of `POST /api/v1/teams/{team}/decisions/{id}/change`.",
       "properties": {
         "instruction": {
           "description": "What the root should do instead.",
@@ -653,7 +653,7 @@
       ]
     },
     "ChangesQuery": {
-      "description": "The query of `GET /api/v1/sessions/{id}/changes`.",
+      "description": "The query of `GET /api/v1/teams/{team}/sessions/{id}/changes`.",
       "properties": {
         "refresh": {
           "default": false,
@@ -738,7 +738,7 @@
       "type": "object"
     },
     "CreateSessionRequest": {
-      "description": "The body of `POST /api/v1/sessions`: a root session on `node`, working on\nwhat `source` names.",
+      "description": "The body of `POST /api/v1/teams/{team}/sessions`: a root session on `node`, working on\nwhat `source` names.",
       "properties": {
         "mcp_servers": {
           "default": [],
@@ -1223,7 +1223,7 @@
       ]
     },
     "DecisionMessageRequest": {
-      "description": "The body of `POST /api/v1/decisions/{id}/messages`.",
+      "description": "The body of `POST /api/v1/teams/{team}/decisions/{id}/messages`.",
       "properties": {
         "content": {
           "type": "string"
@@ -1308,7 +1308,7 @@
       ]
     },
     "DiffQuery": {
-      "description": "The query of `GET /api/v1/sessions/{id}/changes/diff`.",
+      "description": "The query of `GET /api/v1/teams/{team}/sessions/{id}/changes/diff`.",
       "properties": {
         "path": {
           "description": "The file, relative to the top of the working copy.",
@@ -1377,7 +1377,7 @@
       "type": "object"
     },
     "EditMessageRequest": {
-      "description": "The body of `POST /api/v1/sessions/{id}/changes/messages`.",
+      "description": "The body of `POST /api/v1/teams/{team}/sessions/{id}/changes/messages`.",
       "properties": {
         "content": {
           "type": "string"
@@ -1857,6 +1857,35 @@
           "type": "object"
         },
         {
+          "description": "A failure the loop reported to the user. `code` names the failure for\na client to branch on, as an API error's code does: a turn that could\nnot call the model because the team has no key for its provider has\n`provider_key_missing`.",
+          "properties": {
+            "at_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "code": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "error",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "code",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A decision recorded or changed: the whole record as it stands now.",
           "properties": {
             "at_ms": {
@@ -1910,7 +1939,7 @@
           ]
         },
         "tail": {
-          "description": "Replay only the newest this-many messages, with the events between\nthem, when the request carries no cursor. The stream then opens with a\n`history` frame saying where the replay starts, so the client can ask\n`/api/v1/sessions/{id}/events/history` for what came before it.",
+          "description": "Replay only the newest this-many messages, with the events between\nthem, when the request carries no cursor. The stream then opens with a\n`history` frame saying where the replay starts, so the client can ask\n`/api/v1/teams/{team}/sessions/{id}/events/history` for what came before it.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -2171,6 +2200,33 @@
       ],
       "type": "object"
     },
+    "IdentityProviderKind": {
+      "enum": [
+        "oidc",
+        "github"
+      ],
+      "type": "string"
+    },
+    "IdentityProviderSummary": {
+      "description": "One identity provider as the sign-in page lists it.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/IdentityProviderKind"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name"
+      ],
+      "type": "object"
+    },
     "InterruptCause": {
       "description": "Why a session was interrupted, recorded on the session so stop semantics\ncan tell a user-requested halt from a crash.",
       "oneOf": [
@@ -2185,6 +2241,19 @@
           "type": "string"
         }
       ]
+    },
+    "InvitationStatus": {
+      "description": "Whether an invitation can still make an account.",
+      "properties": {
+        "valid": {
+          "description": "True when the invitation is unused and unexpired.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "valid"
+      ],
+      "type": "object"
     },
     "Item": {
       "description": "One item of the crew's threads.",
@@ -2456,6 +2525,27 @@
             "decision"
           ],
           "type": "object"
+        },
+        {
+          "description": "A failure the member's loop reported, such as a turn with no key for\nits model's provider. `code` is the event's code.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "code",
+            "text"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -2603,6 +2693,32 @@
       ],
       "type": "object"
     },
+    "Me": {
+      "description": "The signed-in user, the accounts that sign them in and their teams.",
+      "properties": {
+        "identities": {
+          "items": {
+            "$ref": "#/$defs/UserIdentity"
+          },
+          "type": "array"
+        },
+        "teams": {
+          "items": {
+            "$ref": "#/$defs/UserTeam"
+          },
+          "type": "array"
+        },
+        "user": {
+          "$ref": "#/$defs/User"
+        }
+      },
+      "required": [
+        "user",
+        "identities",
+        "teams"
+      ],
+      "type": "object"
+    },
     "Member": {
       "description": "One session of a tree as the crew shows it.",
       "properties": {
@@ -2697,6 +2813,14 @@
         "status"
       ],
       "type": "object"
+    },
+    "MemberRole": {
+      "description": "What a member may do in a team.",
+      "enum": [
+        "admin",
+        "member"
+      ],
+      "type": "string"
     },
     "MemberState": {
       "description": "Which ring and colour a member shows.",
@@ -2879,6 +3003,29 @@
       ],
       "type": "object"
     },
+    "NodeEnrolment": {
+      "description": "The answer to `POST /api/v1/teams/{team}/nodes/enrolment`.",
+      "properties": {
+        "command": {
+          "description": "The command that enrols a machine with the token.",
+          "type": "string"
+        },
+        "expires_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "token": {
+          "description": "The enrolment token. It is shown once: the store keeps only its hash.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token",
+        "expires_at_secs",
+        "command"
+      ],
+      "type": "object"
+    },
     "NodeHealth": {
       "properties": {
         "control_plane_version": {
@@ -2886,10 +3033,13 @@
           "type": "string"
         },
         "last_seen_at_secs": {
-          "description": "When the node last sent a heartbeat, in unix seconds.",
+          "description": "When the node last sent a heartbeat, in unix seconds. Null for an\nenrolled node that has not polled since the control plane started.",
           "format": "uint64",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "name": {
           "type": "string"
@@ -2915,14 +3065,13 @@
         "version",
         "update_status",
         "up",
-        "last_seen_at_secs",
         "control_plane_version",
         "sessions"
       ],
       "type": "object"
     },
     "NodeUpdateRequest": {
-      "description": "A demand that a node apply the control plane's version. The control plane\nfills in its own version; only the force flag travels from the CLI.",
+      "description": "A demand that a node apply the control plane's version. The control plane\nfills in its own version; only the force flag travels from the client.",
       "properties": {
         "force": {
           "default": false,
@@ -2960,7 +3109,7 @@
       "type": "object"
     },
     "OpenPullRequestRequest": {
-      "description": "The body of `POST /api/v1/sessions/{id}/pull-request`.",
+      "description": "The body of `POST /api/v1/teams/{team}/sessions/{id}/pull-request`.",
       "properties": {
         "body": {
           "type": "string"
@@ -3072,7 +3221,7 @@
       ]
     },
     "PatchSkillRepoRequest": {
-      "description": "The fields `PATCH /api/v1/skills/repos/{repo}` changes. A field left out\nkeeps its stored value.",
+      "description": "The fields `PATCH /api/v1/teams/{team}/skills/repos/{repo}` changes. A field left out\nkeeps its stored value.",
       "properties": {
         "enabled": {
           "default": null,
@@ -3153,6 +3302,67 @@
         }
       ]
     },
+    "ProviderKeyInfo": {
+      "description": "One of a team's model API keys as a client sees it. The value is never\npart of it.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "last_used_at_secs": {
+          "description": "When a model call last used the key, if one has.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "users": {
+          "description": "The ids of the users whose trees have made model calls with this\nprovider, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "provider",
+        "label",
+        "created_at_secs",
+        "users"
+      ],
+      "type": "object"
+    },
+    "ProviderKeys": {
+      "description": "The answer of `GET /api/v1/teams/{team}/keys`.",
+      "properties": {
+        "keys": {
+          "description": "The team's stored keys, by provider.",
+          "items": {
+            "$ref": "#/$defs/ProviderKeyInfo"
+          },
+          "type": "array"
+        },
+        "providers": {
+          "description": "The providers of the configured models, in order: the providers a\nteam needs a key for.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "providers",
+        "keys"
+      ],
+      "type": "object"
+    },
     "PullRequest": {
       "description": "A branch's newest pull request.",
       "properties": {
@@ -3232,7 +3442,7 @@
       "type": "object"
     },
     "PushResult": {
-      "description": "The answer of `POST /api/v1/sessions/{id}/push`.",
+      "description": "The answer of `POST /api/v1/teams/{team}/sessions/{id}/push`.",
       "properties": {
         "output": {
           "description": "What `git push` printed, with every secret value replaced.",
@@ -3287,7 +3497,7 @@
       "type": "object"
     },
     "Reader": {
-      "description": "What `PUT /api/v1/reader` answers.",
+      "description": "What `PUT /api/v1/teams/{team}/reader` answers.",
       "properties": {
         "seen_at_ms": {
           "description": "When the reader last left the Work list, in unix milliseconds.",
@@ -3991,8 +4201,24 @@
       ],
       "type": "object"
     },
+    "SetProviderKeyRequest": {
+      "description": "The body of `PUT /api/v1/teams/{team}/keys/{provider}`.",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
     "SetSecretRequest": {
-      "description": "The body of `PUT /api/v1/secrets/{name}`.",
+      "description": "The body of `PUT /api/v1/teams/{team}/secrets/{name}`.",
       "properties": {
         "value": {
           "type": "string"
@@ -4001,6 +4227,26 @@
       "required": [
         "value"
       ],
+      "type": "object"
+    },
+    "SignInStartQuery": {
+      "description": "The query of a sign-in start.",
+      "properties": {
+        "invitation": {
+          "description": "An invitation code, for a person who has no account yet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "return_to": {
+          "description": "The path to open after sign-in. Anything but a path on this origin\nbecomes `/`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "SinceYouLeft": {
@@ -4380,7 +4626,7 @@
       "type": "object"
     },
     "TreesQuery": {
-      "description": "The query of `GET /api/v1/trees`.",
+      "description": "The query of `GET /api/v1/teams/{team}/trees`.",
       "properties": {
         "q": {
           "default": null,
@@ -4394,11 +4640,11 @@
       "type": "object"
     },
     "UpdateDecisionRequest": {
-      "description": "The body of `PATCH /api/v1/decisions/{id}`.",
+      "description": "The body of `PATCH /api/v1/teams/{team}/decisions/{id}`.",
       "properties": {
         "state": {
           "$ref": "#/$defs/DecisionState",
-          "description": "The state the reader moves the decision to. Only `kept` is taken\nhere: a change goes through `POST /api/v1/decisions/{id}/change`,\nwhich also tells the root what to change."
+          "description": "The state the reader moves the decision to. Only `kept` is taken\nhere: a change goes through `POST /api/v1/teams/{team}/decisions/{id}/change`,\nwhich also tells the root what to change."
         }
       },
       "required": [
@@ -4407,7 +4653,7 @@
       "type": "object"
     },
     "UpdateMcpServerRequest": {
-      "description": "The fields `PATCH /api/v1/mcp/servers/{name}` changes. A field left out\nkeeps its stored value.",
+      "description": "The fields `PATCH /api/v1/teams/{team}/mcp/servers/{name}` changes. A field left out\nkeeps its stored value.",
       "properties": {
         "auth": {
           "anyOf": [
@@ -4459,7 +4705,7 @@
       "type": "object"
     },
     "UpdateSessionRequest": {
-      "description": "The fields `PATCH /api/v1/sessions/{id}` changes.",
+      "description": "The fields `PATCH /api/v1/teams/{team}/sessions/{id}` changes.",
       "properties": {
         "permission": {
           "anyOf": [
@@ -4512,6 +4758,69 @@
           "type": "string"
         }
       ]
+    },
+    "User": {
+      "description": "A user of the control plane.",
+      "properties": {
+        "email": {
+          "description": "The email of the identity the user first signed in with, for display.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "UserIdentity": {
+      "description": "A provider account that signs a user in.",
+      "properties": {
+        "email": {
+          "description": "The email the provider gave, for display.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "UserTeam": {
+      "description": "A team a user is a member of.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "personal": {
+          "description": "True for the team the user's first sign-in made or claimed.",
+          "type": "boolean"
+        },
+        "role": {
+          "$ref": "#/$defs/MemberRole"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "personal",
+        "role"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

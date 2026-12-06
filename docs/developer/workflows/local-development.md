@@ -8,13 +8,12 @@ This guide covers running Bosun locally for development.
 cargo run -p bosun -- serve --config cmd/bosun/settings/serve.toml
 ```
 
-The control plane reads its config from `--config`. See [config.md](../config.md) for the fields. A control plane needs at least one configured model and one persona; set `[models.default]`, `[personas.coder]`, and `default_persona` in the config and export the key the model references, for example:
+The control plane reads its config from `--config`. See [config.md](../config.md) for the fields. A control plane needs at least one configured model and one persona; set `[models.default]`, `[personas.coder]`, and `default_persona` in the config, for example:
 
 ```toml
 [models.default]
 provider = "anthropic"
 name = "claude-sonnet-4-5"
-api_key = "env:ANTHROPIC_API_KEY"
 
 [personas.coder]
 model = "default"
@@ -24,6 +23,9 @@ description = "Makes changes directly"
 
 default_persona = "coder"
 ```
+
+The config holds no model key. After you sign in, add a key for each provider
+in Setup, Keys.
 
 The control plane serves the web front end at `http://127.0.0.1:8090/`. The
 front end is built into the binary, so a change under `web/` needs a new
@@ -75,10 +77,20 @@ The `--log-filter` flag overrides `RUST_LOG`.
 
 ## Driving a session
 
-Sessions are driven through the client API. Start a session from a repository:
+Sessions are driven through the client API. Every route that reads or
+changes a team's data is below `/api/v1/teams/{team}/` and needs the
+`bosun_session` cookie of a member of that team. Sign in through the front
+end, then copy the cookie's value and the team id from `GET /api/v1/me`:
 
 ```bash
-curl -s http://127.0.0.1:8090/api/v1/sessions \
+TEAM=<team id>
+COOKIE='bosun_session=<token>'
+```
+
+Start a session from a repository:
+
+```bash
+curl -s -b "$COOKIE" http://127.0.0.1:8090/api/v1/teams/$TEAM/sessions \
   -H 'content-type: application/json' \
   -d '{"node": "node-1", "source": {"clone": {"repo_url": "file:///path/to/repo"}}}'
 ```
@@ -86,10 +98,10 @@ curl -s http://127.0.0.1:8090/api/v1/sessions \
 Send it a message, and watch its events:
 
 ```bash
-curl -s http://127.0.0.1:8090/api/v1/sessions/<id>/messages \
+curl -s -b "$COOKIE" http://127.0.0.1:8090/api/v1/teams/$TEAM/sessions/<id>/messages \
   -H 'content-type: application/json' \
   -d '{"content": "Read the README"}'
-curl -N http://127.0.0.1:8090/api/v1/sessions/<id>/events
+curl -N -b "$COOKIE" http://127.0.0.1:8090/api/v1/teams/$TEAM/sessions/<id>/events
 ```
 
 With no `prompt`, a new session idles at `waiting_for_input`; with a `prompt`
@@ -122,13 +134,13 @@ committed; `npm run generate` writes it alone.
 
 A session can start in an existing directory on a node, without cloning. The
 node must have `browse_roots` set in its config. `GET
-/api/v1/nodes/{name}/dirs` lists the directories below the roots:
+/api/v1/teams/{team}/nodes/{name}/dirs` lists the directories below the roots:
 
 ```bash
 # node.toml
 browse_roots = ["/home/me/code"]
 
-curl -s http://127.0.0.1:8090/api/v1/sessions \
+curl -s -b "$COOKIE" http://127.0.0.1:8090/api/v1/teams/$TEAM/sessions \
   -H 'content-type: application/json' \
   -d '{"node": "node-1", "source": {"dir": {"path": "/home/me/code/app"}}}'
 ```

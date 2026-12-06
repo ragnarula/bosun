@@ -1,14 +1,22 @@
 # Control plane for the local test setup. Fields: docs/developer/config.md.
 listen_addr = "0.0.0.0:8090"
 data_dir = "/data"
+database_url = "postgres://bosun_app:bosun@postgres:5432/bosun"
+# Boot applies the migrations with the owner of the tables.
+database_owner_url = "postgres://postgres:postgres@postgres:5432/bosun"
+# compose.yaml sets a fixed key for local testing only.
+master_key = "env:BOSUN_MASTER_KEY"
+# The address compose.yaml publishes. Invitation links and the sign-in
+# callback start with it.
+public_url = "http://127.0.0.1:8091"
 default_persona = "lead"
 
-# DeepSeek through the Vercel AI Gateway's OpenAI-compatible API.
+# DeepSeek through the Vercel AI Gateway's OpenAI-compatible API. Add the
+# gateway key for openai in Setup, Keys.
 [models.flash]
 provider = "openai"
 name = "deepseek/deepseek-v4.1-flash"
 base_url = "https://ai-gateway.vercel.sh/v1"
-api_key = "env:AI_GATEWAY_API_KEY"
 price_input_per_mtok = 0.30
 price_output_per_mtok = 1.20
 
@@ -19,3 +27,13 @@ model = "flash"
 permission = "read_write"
 allowed_tools = "*"
 description = "Leads a piece of work and coordinates subagents."
+
+# A provider to sign in with. Register a GitHub OAuth app whose callback URL
+# is http://127.0.0.1:8091/api/v1/auth/callback/github, and set
+# BOSUN_GITHUB_CLIENT_SECRET in .env. See README.md.
+# [[identity_providers]]
+# id = "github"
+# kind = "github"
+# name = "GitHub"
+# client_id = "Iv1.0123456789abcdef"
+# client_secret = "env:BOSUN_GITHUB_CLIENT_SECRET"

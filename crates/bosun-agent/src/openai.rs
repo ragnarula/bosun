@@ -29,9 +29,15 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
-    pub fn new(model: &str, api_key: &str, base_url: Option<&str>, max_output_tokens: u32) -> Self {
+    pub fn new(
+        client: reqwest::Client,
+        model: &str,
+        api_key: &str,
+        base_url: Option<&str>,
+        max_output_tokens: u32,
+    ) -> Self {
         Self {
-            inner: ProviderAdapter::new(model, api_key, base_url, DEFAULT_BASE_URL),
+            inner: ProviderAdapter::new(client, model, api_key, base_url, DEFAULT_BASE_URL),
             max_output_tokens,
         }
     }
@@ -295,6 +301,7 @@ mod tests {
     async fn request_headers_and_body_match_the_provider_shape() {
         let server = FakeProvider::start(|_| sse_response(&[])).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -327,6 +334,7 @@ mod tests {
     async fn the_session_context_ends_the_request_and_the_system_prompt_is_untouched() {
         let server = FakeProvider::start(|_| sse_response(&[])).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -401,6 +409,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -458,6 +467,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -496,6 +506,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -535,6 +546,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -586,6 +598,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -643,6 +656,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -677,6 +691,7 @@ mod tests {
         })
         .await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),
@@ -740,6 +755,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = OpenAi::new(
+            reqwest::Client::new(),
             "gpt-test",
             "sk-test",
             Some(&server.url()),

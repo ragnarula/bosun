@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use bosun_agent::adapters::Models;
 use bosun_agent::agent_loop::COMPACT_AT_INPUT_TOKENS;
 use bosun_agent::agent_loop::ChildSpawner;
 use bosun_agent::agent_loop::DeltaSink;
@@ -16,9 +17,9 @@ use bosun_agent::agent_loop::LoopMailbox;
 use bosun_agent::agent_loop::McpConnections;
 use bosun_agent::agent_loop::SUMMARY_IDLE_BEFORE;
 use bosun_agent::agent_loop::spawn_loop;
-use bosun_agent::provider::Provider;
 use bosun_common::config::PersonaConfig;
-use bosun_store::store::Store;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
 use futures_util::Stream;
 use futures_util::stream;
 use tokio::sync::broadcast;
@@ -26,6 +27,7 @@ use tracing::debug;
 
 use crate::commands::CommandQueue;
 use crate::git_state_cache::GitStateCache;
+use crate::mcp_manager::McpManagers;
 use crate::registry::NodeRegistry;
 use crate::spawn::ChildSessionSpawner;
 use crate::tools::TunnelToolExecutor;
@@ -35,12 +37,31 @@ use crate::tunnel::TunnelRegistry;
 /// drops the oldest deltas instead of blocking the loop.
 const LIVE_CHANNEL_CAPACITY: usize = 512;
 
-/// The running loop handle and live-delta broadcast channel per session.
+/// Values kept per session of each team. A session id is unique only within
+/// its team, so every lookup names the team.
+type PerSession<T> = HashMap<TeamId, HashMap<String, T>>;
+
+fn get<'a, T>(map: &'a PerSession<T>, team: &TeamId, session_id: &str) -> Option<&'a T> {
+    map.get(team)?.get(session_id)
+}
+
+fn remove<T>(map: &mut PerSession<T>, team: &TeamId, session_id: &str) -> Option<T> {
+    let sessions = map.get_mut(team)?;
+    let removed = sessions.remove(session_id);
+    if sessions.is_empty() {
+        map.remove(team);
+    }
+    removed
+}
+
+/// The running loop handle and live-delta broadcast channel per session of
+/// each team.
 pub struct AgentRegistry {
-    loops: RwLock<HashMap<String, LoopHandle>>,
-    live: RwLock<HashMap<String, broadcast::Sender<String>>>,
-    /// Providers for persona models, keyed by model name.
-    pub providers: HashMap<String, Arc<dyn Provider>>,
+    loops: RwLock<PerSession<LoopHandle>>,
+    live: RwLock<PerSession<broadcast::Sender<String>>>,
+    /// The configured models. A loop builds each call's provider from here
+    /// with its team's key.
+    pub models: Models,
     /// Configured personas, keyed by persona name. The loop resolves the
     /// `spawn` tool's persona from here.
     pub personas: HashMap<String, PersonaConfig>,
@@ -50,9 +71,9 @@ pub struct AgentRegistry {
     /// the registry exists (it holds a weak reference back to it). None
     /// disables the `spawn` tool.
     spawner: RwLock<Option<Arc<dyn ChildSpawner>>>,
-    /// The control plane's shared MCP connections. Set at boot; None leaves
-    /// every session with the canonical tools only.
-    pub mcp: Option<Arc<dyn McpConnections>>,
+    /// The control plane's MCP connections of every team. Set at boot; None
+    /// leaves every session with the canonical tools only.
+    pub mcp: Option<Arc<McpManagers>>,
     /// The control plane's `nudge` setting, handed to every loop this
     /// registry starts. Set from the config at boot; `new` leaves it on, the
     /// default an absent config field gets.
@@ -64,14 +85,14 @@ pub struct AgentRegistry {
 
 impl AgentRegistry {
     pub fn new(
-        providers: HashMap<String, Arc<dyn Provider>>,
+        models: Models,
         personas: HashMap<String, PersonaConfig>,
         prices: HashMap<String, (f64, f64)>,
     ) -> Self {
         Self {
             loops: RwLock::new(HashMap::new()),
             live: RwLock::new(HashMap::new()),
-            providers,
+            models,
             personas,
             prices,
             spawner: RwLock::new(None),
@@ -99,29 +120,36 @@ impl AgentRegistry {
         }));
     }
 
-    /// Starts one loop task for the session and publishes a live-delta
-    /// channel for it. Replacing an existing loop drops the old handle. The
-    /// loop receives this registry as its mailbox, so a child session can
-    /// wake its parent and a parent can wake a child it messages.
+    /// Starts one loop task for the session of the store's team and
+    /// publishes a live-delta channel for it. Replacing an existing loop
+    /// drops the old handle. The loop receives this registry as its mailbox
+    /// for its own team, so a child session can wake its parent and a parent
+    /// can wake a child it messages.
     pub fn start(
         self: &Arc<Self>,
         session_id: &str,
-        store: Store,
-        provider: Arc<dyn Provider>,
+        store: TeamStore,
         tunnels: Arc<TunnelRegistry>,
         model_name: &str,
     ) {
+        let team = store.team_id().clone();
         let (sender, _receiver) = broadcast::channel::<String>(LIVE_CHANNEL_CAPACITY);
         self.live
             .write()
             .unwrap()
+            .entry(team.clone())
+            .or_default()
             .insert(session_id.to_string(), sender.clone());
         let (price_input_per_mtok, price_output_per_mtok) =
             self.prices.get(model_name).copied().unwrap_or((0.0, 0.0));
         let tool_store = store.clone();
+        let mcp = self
+            .mcp
+            .as_ref()
+            .map(|mcp| Arc::new(mcp.for_team(&store)) as Arc<dyn McpConnections>);
         let deps = LoopDeps {
             store,
-            provider,
+            models: self.models.clone(),
             tools: Arc::new(TunnelToolExecutor {
                 tunnels,
                 store: tool_store,
@@ -131,37 +159,49 @@ impl AgentRegistry {
             compact_at_input_tokens: COMPACT_AT_INPUT_TOKENS,
             summary_idle_before: SUMMARY_IDLE_BEFORE,
             personas: self.personas.clone(),
-            providers: self.providers.clone(),
             prices: self.prices.clone(),
             price_input_per_mtok,
             price_output_per_mtok,
             spawner: self.spawner.read().unwrap().clone(),
-            mailbox: Some(self.clone()),
-            mcp: self.mcp.clone(),
+            mailbox: Some(self.mailbox(&team)),
+            mcp,
             nudge: self.nudge,
         };
         let handle = spawn_loop(session_id.to_string(), Arc::new(deps));
         self.loops
             .write()
             .unwrap()
+            .entry(team.clone())
+            .or_default()
             .insert(session_id.to_string(), handle);
         debug!(
             msg = "agent loop started",
+            team_id = %team.as_str(),
             session_id = %session_id,
             model = %model_name
         );
     }
 
-    pub fn interrupt(&self, session_id: &str) {
-        if let Some(handle) = self.loops.read().unwrap().get(session_id) {
-            handle.send(LoopEvent::Interrupt);
+    /// The mailbox of one team's loops.
+    pub fn mailbox(self: &Arc<Self>, team: &TeamId) -> Arc<dyn LoopMailbox> {
+        Arc::new(TeamMailbox {
+            registry: self.clone(),
+            team: team.clone(),
+        })
+    }
+
+    pub fn send(&self, team: &TeamId, session_id: &str, event: LoopEvent) {
+        if let Some(handle) = get(&self.loops.read().unwrap(), team, session_id) {
+            handle.send(event);
         }
     }
 
-    pub fn wake(&self, session_id: &str) {
-        if let Some(handle) = self.loops.read().unwrap().get(session_id) {
-            handle.send(LoopEvent::Wake);
-        }
+    pub fn interrupt(&self, team: &TeamId, session_id: &str) {
+        self.send(team, session_id, LoopEvent::Interrupt);
+    }
+
+    pub fn wake(&self, team: &TeamId, session_id: &str) {
+        self.send(team, session_id, LoopEvent::Wake);
     }
 
     /// Resumes a session whose work a control-plane restart cut off: its loop
@@ -169,45 +209,42 @@ impl AgentRegistry {
     /// again. The control plane sends this once per session per boot — a
     /// session that crashes the plane is resumed again by the next one — and a
     /// node never sends it: a node waits for the re-issue.
-    pub fn resume(&self, session_id: &str) {
-        if let Some(handle) = self.loops.read().unwrap().get(session_id) {
-            handle.send(LoopEvent::Resume);
-        }
+    pub fn resume(&self, team: &TeamId, session_id: &str) {
+        self.send(team, session_id, LoopEvent::Resume);
     }
 
-    pub fn subscribe(&self, session_id: &str) -> Option<broadcast::Receiver<String>> {
-        self.live
-            .read()
-            .unwrap()
-            .get(session_id)
-            .map(broadcast::Sender::subscribe)
+    pub fn subscribe(
+        &self,
+        team: &TeamId,
+        session_id: &str,
+    ) -> Option<broadcast::Receiver<String>> {
+        get(&self.live.read().unwrap(), team, session_id).map(broadcast::Sender::subscribe)
     }
 
-    pub fn stop(&self, session_id: &str) {
-        if let Some(handle) = self.loops.write().unwrap().remove(session_id) {
+    pub fn stop(&self, team: &TeamId, session_id: &str) {
+        if let Some(handle) = remove(&mut self.loops.write().unwrap(), team, session_id) {
             handle.stop();
         }
-        self.live.write().unwrap().remove(session_id);
+        remove(&mut self.live.write().unwrap(), team, session_id);
     }
 }
 
-impl LoopMailbox for AgentRegistry {
+/// The loops of one team, as a loop's mailbox: a loop names sessions of its
+/// own team only.
+struct TeamMailbox {
+    registry: Arc<AgentRegistry>,
+    team: TeamId,
+}
+
+impl LoopMailbox for TeamMailbox {
     fn send(&self, session_id: &str, event: LoopEvent) {
-        if let Some(handle) = self.loops.read().unwrap().get(session_id) {
-            handle.send(event);
-        }
+        self.registry.send(&self.team, session_id, event);
     }
 }
 
 /// Forwards the loop's streaming text to a live broadcast channel.
 pub struct LiveSink {
     pub tx: broadcast::Sender<String>,
-}
-
-impl Default for AgentRegistry {
-    fn default() -> Self {
-        Self::new(HashMap::new(), HashMap::new(), HashMap::new())
-    }
 }
 
 impl DeltaSink for LiveSink {
@@ -234,6 +271,7 @@ pub fn live_output(receiver: broadcast::Receiver<String>) -> impl Stream<Item = 
 mod tests {
     use std::time::Duration;
 
+    use bosun_agent::provider::Provider;
     use bosun_agent::provider::ProviderCall;
     use bosun_agent::provider::ProviderError;
     use bosun_agent::provider::StopReason;
@@ -241,12 +279,13 @@ mod tests {
     use bosun_common::session::Permission;
     use bosun_common::session::Session;
     use bosun_common::session::SessionState;
-    use bosun_store::store::Store;
+    use bosun_store::testing::TEST_USER;
+    use bosun_store::testing::test_master_key;
+    use bosun_store::testing::test_store;
     use bosun_test_support::wait_for;
     use futures_util::StreamExt;
     use futures_util::stream;
     use futures_util::stream::BoxStream;
-    use tempfile::tempdir;
 
     use super::*;
     use crate::tunnel::TunnelRegistry;
@@ -296,55 +335,58 @@ mod tests {
 
     #[tokio::test]
     async fn start_then_interrupt_and_stop() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                id: "s1".into(),
-                node: "node-1".into(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/work".into(),
-                model: "mock-model".into(),
-                persona: None,
-                parent_id: None,
-                owner_id: "s1".into(),
-                permission: Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::Creating,
-                interrupt_cause: None,
-                created_at_secs: 1_700_000_000,
-                prompt: None,
-                summary: None,
-            })
+            .create_session(
+                &Session {
+                    id: "s1".into(),
+                    node: "node-1".into(),
+                    repo_url: None,
+                    git_ref: None,
+                    dir: "/work".into(),
+                    model: "mock-model".into(),
+                    persona: None,
+                    parent_id: None,
+                    owner_id: "s1".into(),
+                    permission: Permission::ReadWrite,
+                    allowed_tools: "*".into(),
+                    mcp_servers: "".into(),
+                    state: SessionState::Creating,
+                    interrupt_cause: None,
+                    created_at_secs: 1_700_000_000,
+                    prompt: None,
+                    summary: None,
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
         let registry = Arc::new(AgentRegistry::new(
-            HashMap::new(),
+            Models::fixed(HashMap::new(), Some(Arc::new(TrivialProvider))),
             HashMap::new(),
             HashMap::from([("mock-model".to_string(), (3.0, 15.0))]),
         ));
         registry.start(
             "s1",
             store.clone(),
-            Arc::new(TrivialProvider),
             Arc::new(TunnelRegistry::new()),
             "mock-model",
         );
 
-        let receiver = registry.subscribe("s1").expect("a subscribe channel");
+        let receiver = registry
+            .subscribe(store.team_id(), "s1")
+            .expect("a subscribe channel");
         drop(receiver);
 
-        registry.interrupt("s1");
+        registry.interrupt(store.team_id(), "s1");
         // Nothing is in flight, so the interrupt is ignored: the session
         // stays creating until a wake starts a turn.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let stored = store.get_session("s1").await.unwrap().unwrap();
         assert_eq!(stored.state, SessionState::Creating);
 
-        registry.wake("s1");
+        registry.wake(store.team_id(), "s1");
         wait_for("the wake to run a turn", || {
             let store = store.clone();
             async move {
@@ -354,9 +396,9 @@ mod tests {
         })
         .await;
 
-        registry.stop("s1");
+        registry.stop(store.team_id(), "s1");
 
-        assert!(registry.subscribe("s1").is_none());
+        assert!(registry.subscribe(store.team_id(), "s1").is_none());
         assert!(
             registry.loops.read().unwrap().is_empty(),
             "stop leaves no loop handle"
@@ -365,6 +407,86 @@ mod tests {
             registry.live.read().unwrap().is_empty(),
             "stop leaves no live channel"
         );
+    }
+
+    fn creating_session(id: &str) -> Session {
+        Session {
+            id: id.into(),
+            node: "node-1".into(),
+            repo_url: None,
+            git_ref: None,
+            dir: "/work".into(),
+            model: "mock-model".into(),
+            persona: None,
+            parent_id: None,
+            owner_id: id.into(),
+            permission: Permission::ReadWrite,
+            allowed_tools: "*".into(),
+            mcp_servers: "".into(),
+            state: SessionState::Creating,
+            interrupt_cause: None,
+            created_at_secs: 1_700_000_000,
+            prompt: None,
+            summary: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn two_teams_sessions_with_one_id_run_separate_loops() {
+        let store_a = test_store().await;
+        let team_b = TeamId::trusted("team-b".to_string()).unwrap();
+        bosun_store::team_store::Directory::new(store_a.database.pool.clone())
+            .ensure_team(&team_b, "B")
+            .await
+            .unwrap();
+        let store_b = TeamStore::for_team(
+            store_a.database.pool.clone(),
+            &test_master_key(),
+            team_b.clone(),
+        );
+        for store in [&store_a.store, &store_b] {
+            store
+                .create_session(&creating_session("s1"), TEST_USER)
+                .await
+                .unwrap();
+        }
+        let registry = Arc::new(AgentRegistry::new(
+            Models::fixed(HashMap::new(), Some(Arc::new(TrivialProvider))),
+            HashMap::new(),
+            HashMap::new(),
+        ));
+        for store in [&store_a.store, &store_b] {
+            registry.start(
+                "s1",
+                store.clone(),
+                Arc::new(TunnelRegistry::new()),
+                "mock-model",
+            );
+        }
+
+        registry.wake(store_a.team_id(), "s1");
+        wait_for("team A's loop to run a turn", || {
+            let store = store_a.store.clone();
+            async move {
+                store.get_session("s1").await.unwrap().unwrap().state
+                    == SessionState::WaitingForInput
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store_b.get_session("s1").await.unwrap().unwrap().state,
+            SessionState::Creating,
+            "the wake reaches team A's loop only"
+        );
+
+        registry.stop(store_a.team_id(), "s1");
+        assert!(registry.subscribe(store_a.team_id(), "s1").is_none());
+        assert!(
+            registry.subscribe(&team_b, "s1").is_some(),
+            "team B's loop keeps running"
+        );
+        registry.stop(&team_b, "s1");
     }
 
     /// Answers every turn with the prose the nudge exists for: a sentence that
@@ -401,43 +523,48 @@ mod tests {
 
     #[tokio::test]
     async fn nudge_off_starts_loops_that_leave_an_announcing_reply_alone() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                id: "s1".into(),
-                node: "node-1".into(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/work".into(),
-                model: "mock-model".into(),
-                persona: None,
-                parent_id: None,
-                owner_id: "s1".into(),
-                permission: Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::Creating,
-                interrupt_cause: None,
-                created_at_secs: 1_700_000_000,
-                prompt: None,
-                summary: None,
-            })
+            .create_session(
+                &Session {
+                    id: "s1".into(),
+                    node: "node-1".into(),
+                    repo_url: None,
+                    git_ref: None,
+                    dir: "/work".into(),
+                    model: "mock-model".into(),
+                    persona: None,
+                    parent_id: None,
+                    owner_id: "s1".into(),
+                    permission: Permission::ReadWrite,
+                    allowed_tools: "*".into(),
+                    mcp_servers: "".into(),
+                    state: SessionState::Creating,
+                    interrupt_cause: None,
+                    created_at_secs: 1_700_000_000,
+                    prompt: None,
+                    summary: None,
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
-        let mut registry = AgentRegistry::new(HashMap::new(), HashMap::new(), HashMap::new());
+        let mut registry = AgentRegistry::new(
+            Models::fixed(HashMap::new(), Some(Arc::new(AnnouncingProvider))),
+            HashMap::new(),
+            HashMap::new(),
+        );
         registry.nudge = false;
         let registry = Arc::new(registry);
         registry.start(
             "s1",
             store.clone(),
-            Arc::new(AnnouncingProvider),
             Arc::new(TunnelRegistry::new()),
             "mock-model",
         );
 
-        registry.wake("s1");
+        registry.wake(store.team_id(), "s1");
         wait_for("the wake to wait for input", || {
             let store = store.clone();
             async move {
@@ -457,50 +584,51 @@ mod tests {
             messages
         );
 
-        registry.stop("s1");
+        registry.stop(store.team_id(), "s1");
     }
 
     #[tokio::test]
     async fn start_without_a_configured_price_defaults_to_zero() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                id: "s1".into(),
-                node: "node-1".into(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/work".into(),
-                model: "mock-model".into(),
-                persona: None,
-                parent_id: None,
-                owner_id: "s1".into(),
-                permission: Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::Creating,
-                interrupt_cause: None,
-                created_at_secs: 1_700_000_000,
-                prompt: None,
-                summary: None,
-            })
+            .create_session(
+                &Session {
+                    id: "s1".into(),
+                    node: "node-1".into(),
+                    repo_url: None,
+                    git_ref: None,
+                    dir: "/work".into(),
+                    model: "mock-model".into(),
+                    persona: None,
+                    parent_id: None,
+                    owner_id: "s1".into(),
+                    permission: Permission::ReadWrite,
+                    allowed_tools: "*".into(),
+                    mcp_servers: "".into(),
+                    state: SessionState::Creating,
+                    interrupt_cause: None,
+                    created_at_secs: 1_700_000_000,
+                    prompt: None,
+                    summary: None,
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
         let registry = Arc::new(AgentRegistry::new(
-            HashMap::new(),
+            Models::fixed(HashMap::new(), Some(Arc::new(TrivialProvider))),
             HashMap::new(),
             HashMap::new(),
         ));
         registry.start(
             "s1",
             store.clone(),
-            Arc::new(TrivialProvider),
             Arc::new(TunnelRegistry::new()),
             "mock-model",
         );
 
-        registry.wake("s1");
+        registry.wake(store.team_id(), "s1");
         wait_for("the wake to run a turn", || {
             let store = store.clone();
             async move {
@@ -514,6 +642,6 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].cost, Some(0.0), "an absent price costs nothing");
 
-        registry.stop("s1");
+        registry.stop(store.team_id(), "s1");
     }
 }

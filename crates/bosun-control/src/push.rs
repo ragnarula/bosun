@@ -14,12 +14,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bosun_common::crew::RootQuestion;
 use bosun_common::crew::open_question;
 use bosun_common::error::ErrorExt;
+use bosun_common::seal::MasterKey;
 use bosun_common::session::Session;
 use bosun_common::session::SessionOverview;
 use bosun_common::session::SessionState;
 use bosun_store::store::PushSubscription;
-use bosun_store::store::Store;
 use bosun_store::store::StoreError;
+use bosun_store::team_store::Directory;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
+use bosun_store::team_store::UserPushSubscription;
 use ring::aead;
 use ring::agreement;
 use ring::hmac;
@@ -36,6 +40,8 @@ use tracing::debug;
 use tracing::info;
 use tracing::instrument;
 use tracing::warn;
+
+use crate::team_stores;
 
 /// How often the loop reads the trees' state while a browser is subscribed.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -69,11 +75,11 @@ pub struct PushKey {
 
 impl PushKey {
     /// Reads the stored key, or stores a new one when there is none.
-    pub async fn load(store: &Store) -> Result<Self, StoreError> {
+    pub async fn load(directory: &Directory) -> Result<Self, StoreError> {
         let rng = SystemRandom::new();
         let candidate = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .map_err(|_| anyhow!("failed to generate a push key"))?;
-        let pkcs8 = store.keep_push_key(candidate.as_ref().to_vec()).await?;
+        let pkcs8 = directory.keep_push_key(candidate.as_ref().to_vec()).await?;
         let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng)
             .map_err(|error| anyhow!("the stored push key does not parse: {error}"))?;
         Ok(Self { pair })
@@ -241,7 +247,7 @@ fn truncate(text: &str) -> String {
 
 /// The notification for a tree whose root is `root`. `question` is the root's
 /// unanswered question, when it has one.
-pub fn notice(root: &Session, trigger: Trigger, question: Option<&str>) -> Notice {
+pub fn notice(team: &TeamId, root: &Session, trigger: Trigger, question: Option<&str>) -> Notice {
     let who = root.persona.as_deref().unwrap_or("Bosun");
     let what = root
         .summary
@@ -256,20 +262,12 @@ pub fn notice(root: &Session, trigger: Trigger, question: Option<&str>) -> Notic
         title,
         body: truncate(body),
         tag: root.id.clone(),
-        url: format!("{}/s/{}", crate::ui::work_path(), url_component(&root.id)),
+        url: format!(
+            "{}/s/{}",
+            crate::ui::work_path(team.as_str()),
+            crate::ui::url_component(&root.id)
+        ),
     }
-}
-
-fn url_component(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> hmac::Tag {
@@ -419,13 +417,17 @@ async fn send(
 /// Sends `notice` to every subscription, and removes the ones the push
 /// service says are gone. One failed browser does not stop the others.
 async fn deliver(
-    store: &Store,
+    store: &TeamStore,
     client: &reqwest::Client,
     key: &PushKey,
-    subscriptions: &[PushSubscription],
+    subscriptions: &[UserPushSubscription],
     notice: &Notice,
 ) {
-    for subscription in subscriptions {
+    for UserPushSubscription {
+        user_id,
+        subscription,
+    } in subscriptions
+    {
         // The endpoint's path is the browser's address at its push service,
         // so only the host is logged.
         let host = reqwest::Url::parse(&subscription.endpoint)
@@ -438,7 +440,10 @@ async fn deliver(
             }
             Ok(Delivery::Gone) => {
                 info!(push_host = %host, "push subscription gone; removing it");
-                if let Err(error) = store.remove_push_subscription(&subscription.endpoint).await {
+                if let Err(error) = store
+                    .remove_push_subscription(user_id, &subscription.endpoint)
+                    .await
+                {
                     warn!(
                         error = %error.display_chain(),
                         "failed to remove a gone push subscription"
@@ -457,7 +462,7 @@ async fn deliver(
 
 /// Every live session with its overview. A session removed between the list
 /// and its overview is left out.
-async fn live_members(store: &Store) -> Result<Vec<(Session, SessionOverview)>, StoreError> {
+async fn live_members(store: &TeamStore) -> Result<Vec<(Session, SessionOverview)>, StoreError> {
     let mut members = Vec::new();
     for session in store.list_work_sessions().await? {
         if matches!(
@@ -477,77 +482,130 @@ async fn live_members(store: &Store) -> Result<Vec<(Session, SessionOverview)>, 
 
 /// The question the root `root` puts to the reader, when its newest message
 /// is an unanswered ask.
-pub async fn question(store: &Store, root: &str) -> Result<Option<RootQuestion>, StoreError> {
+pub async fn question(store: &TeamStore, root: &str) -> Result<Option<RootQuestion>, StoreError> {
     Ok(store
         .newest_message_event(root)
         .await?
         .and_then(|newest| open_question(&newest.event, root)))
 }
 
-/// Reads the trees every `POLL_INTERVAL` while any browser is subscribed, and
-/// notifies every subscribed browser of each tree that started asking or
-/// completed its tasks since the read before. The first read after a start,
+/// Reads every team's trees every `POLL_INTERVAL`, and notifies every
+/// browser subscribed in a team of each of its trees that started asking or
+/// completed its tasks since the read before. Each pass lists the teams again,
+/// so a team added later is read too. The first read of a team after a start,
 /// or after a time with no subscriptions, only records the trees' state, so a
 /// restart does not repeat old notifications.
 #[instrument(skip_all)]
-pub async fn run(store: Store) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("a reqwest client with a timeout builds");
-    let mut key: Option<PushKey> = None;
-    let mut before: Option<HashMap<String, TreeState>> = None;
+pub async fn run(directory: Directory, master_key: MasterKey) {
+    let mut notifier = Notifier::new(directory, master_key);
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        let result = async {
-            let subscriptions = store.push_subscriptions().await?;
-            if subscriptions.is_empty() {
-                before = None;
-                return Ok::<(), StoreError>(());
+        notifier.read().await;
+    }
+}
+
+/// What the push loop keeps between reads: the signing key once a
+/// notification needs it, and each team's trees as the read before saw them.
+struct Notifier {
+    directory: Directory,
+    master_key: MasterKey,
+    client: reqwest::Client,
+    key: Option<PushKey>,
+    before: HashMap<TeamId, HashMap<String, TreeState>>,
+}
+
+impl Notifier {
+    fn new(directory: Directory, master_key: MasterKey) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("a reqwest client with a timeout builds");
+        Self {
+            directory,
+            master_key,
+            client,
+            key: None,
+            before: HashMap::new(),
+        }
+    }
+
+    /// One read of every team's trees. One team's failure does not stop the
+    /// others.
+    async fn read(&mut self) {
+        let stores = match team_stores(&self.directory, &self.master_key).await {
+            Ok(stores) => stores,
+            Err(error) => {
+                warn!(error = %error.display_chain(), "push notifications skipped a read");
+                return;
             }
-            let members = live_members(&store).await?;
-            let now = tree_states(&members);
-            let Some(was) = before.replace(now.clone()) else {
-                return Ok(());
+        };
+        self.before
+            .retain(|team, _| stores.iter().any(|store| store.team_id() == team));
+        for store in &stores {
+            if let Err(error) = self.read_team(store).await {
+                warn!(
+                    team_id = %store.team_id().as_str(),
+                    error = %error.display_chain(),
+                    "push notifications skipped a read"
+                );
+            }
+        }
+    }
+
+    /// One read of one team's trees, and the notifications it fires.
+    async fn read_team(&mut self, store: &TeamStore) -> Result<(), StoreError> {
+        let team = store.team_id();
+        let subscriptions = store.push_subscriptions().await?;
+        if subscriptions.is_empty() {
+            self.before.remove(team);
+            return Ok(());
+        }
+        let members = live_members(store).await?;
+        let now = tree_states(&members);
+        let Some(was) = self.before.insert(team.clone(), now.clone()) else {
+            return Ok(());
+        };
+        let fired = triggers(&was, &now);
+        if fired.is_empty() {
+            return Ok(());
+        }
+        if self.key.is_none() {
+            self.key = Some(PushKey::load(&self.directory).await?);
+        }
+        let key = self.key.as_ref().expect("the key was loaded above");
+        for (tree, trigger) in fired {
+            let Some((root, _)) = members.iter().find(|(session, _)| session.id == tree) else {
+                continue;
             };
-            let fired = triggers(&was, &now);
-            if fired.is_empty() {
-                return Ok(());
-            }
-            if key.is_none() {
-                key = Some(PushKey::load(&store).await?);
-            }
-            let key = key.as_ref().expect("the key was loaded above");
-            for (tree, trigger) in fired {
-                let Some((root, _)) = members.iter().find(|(session, _)| session.id == tree) else {
-                    continue;
-                };
-                let asked = match trigger {
-                    Trigger::Question => question(&store, &tree)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|question| question.message),
-                    Trigger::TasksComplete => None,
-                };
-                let notice = notice(root, trigger, asked.as_deref());
-                deliver(&store, &client, key, &subscriptions, &notice).await;
-            }
-            Ok(())
+            let asked = match trigger {
+                Trigger::Question => question(store, &tree)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|question| question.message),
+                Trigger::TasksComplete => None,
+            };
+            let notice = notice(team, root, trigger, asked.as_deref());
+            deliver(store, &self.client, key, &subscriptions, &notice).await;
         }
-        .await;
-        if let Err(error) = result {
-            warn!(error = %error.display_chain(), "push notifications skipped a read");
-        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use bosun_common::session::Permission;
     use bosun_common::session::TaskCounts;
+    use bosun_store::testing::TEST_USER;
+    use bosun_store::testing::migrated_database;
+    use bosun_store::testing::test_master_key;
+    use bosun_store::testing::test_store;
     use ring::signature::ECDSA_P256_SHA256_FIXED;
     use ring::signature::UnparsedPublicKey;
 
@@ -610,11 +668,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_signature_verifies_with_the_key_browsers_subscribe_with() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("store.db")).unwrap();
-        let key = PushKey::load(&store).await.unwrap();
+        let database = migrated_database().await;
+        let directory = Directory::new(database.pool.clone());
+        let key = PushKey::load(&directory).await.unwrap();
         assert_eq!(
-            PushKey::load(&store).await.unwrap().public_key(),
+            PushKey::load(&directory).await.unwrap().public_key(),
             key.public_key(),
             "the key survives a restart, so subscriptions stay valid"
         );
@@ -789,30 +847,30 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_names_the_question_or_the_tree_and_opens_its_root() {
+    fn a_notice_names_the_question_or_the_tree_and_opens_its_root_in_its_team() {
+        let team = TeamId::trusted("team-b".into()).unwrap();
         let (mut root, _) = member("s 1", "s 1", true, 0, 0);
-        let asked = notice(&root, Trigger::Question, Some("Merge now?"));
+        let asked = notice(&team, &root, Trigger::Question, Some("Merge now?"));
         assert_eq!(asked.title, "lead asks");
         assert_eq!(asked.body, "Merge now?");
         assert_eq!(asked.tag, "s 1");
-        assert_eq!(asked.url, "/work/s/s%201");
+        assert_eq!(asked.url, "/t/team-b/work/s/s%201");
 
         root.summary = Some("Fixing the build".into());
-        let done = notice(&root, Trigger::TasksComplete, None);
+        let done = notice(&team, &root, Trigger::TasksComplete, None);
         assert_eq!(done.title, "All tasks complete");
         assert_eq!(done.body, "Fixing the build");
 
         let long = "x".repeat(BODY_CHARS + 50);
-        let cut = notice(&root, Trigger::Question, Some(&long));
+        let cut = notice(&team, &root, Trigger::Question, Some(&long));
         assert_eq!(cut.body.chars().count(), BODY_CHARS + 1);
     }
 
     #[tokio::test]
     async fn a_chat_about_a_decision_is_no_tree_to_notify_about() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("store.db")).unwrap();
+        let store = test_store().await;
         let (root, _) = member("root", "root", false, 0, 0);
-        store.create_session(&root).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
         let decision = store
             .record_decision(
                 "root",
@@ -829,7 +887,7 @@ mod tests {
             .unwrap();
         let (chat, _) = member("chat", "chat", false, 0, 0);
         store
-            .open_decision_chat(decision.id, &chat, &[], "why?")
+            .open_decision_chat(decision.id, &chat, TEST_USER, &[], "why?")
             .await
             .unwrap();
         let ids: Vec<String> = live_members(&store)
@@ -839,6 +897,75 @@ mod tests {
             .map(|(session, _)| session.id)
             .collect();
         assert_eq!(ids, ["root"]);
+    }
+
+    /// A push service that accepts every message and counts them.
+    async fn counting_push_service() -> (String, Arc<AtomicUsize>) {
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let app = axum::Router::new().route(
+            "/push",
+            axum::routing::post(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::CREATED }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/push"), received)
+    }
+
+    /// A browser's subscription at `endpoint`.
+    fn browser_subscription(endpoint: String) -> PushSubscription {
+        let browser =
+            agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
+                .unwrap();
+        PushSubscription {
+            endpoint,
+            p256dh: URL_SAFE_NO_PAD.encode(browser.compute_public_key().unwrap().as_ref()),
+            auth: URL_SAFE_NO_PAD.encode([7u8; 16]),
+            origin: "https://pane.example".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trees_notification_reaches_only_its_teams_browsers() {
+        let first = test_store().await;
+        let directory = Directory::new(first.database.pool.clone());
+        let team_b = TeamId::trusted("team-b".into()).unwrap();
+        directory.ensure_team(&team_b, "B").await.unwrap();
+        let store = TeamStore::for_team(first.database.pool.clone(), &test_master_key(), team_b);
+        let (endpoint, received) = counting_push_service().await;
+        store
+            .add_push_subscription(TEST_USER, &browser_subscription(endpoint))
+            .await
+            .unwrap();
+        let (first_endpoint, first_received) = counting_push_service().await;
+        first
+            .add_push_subscription(TEST_USER, &browser_subscription(first_endpoint))
+            .await
+            .unwrap();
+        let (root, _) = member("root", "root", false, 0, 0);
+        store.create_session(&root, TEST_USER).await.unwrap();
+
+        let mut notifier = Notifier::new(directory, test_master_key());
+        notifier.read().await;
+        store
+            .set_todos(
+                "root",
+                &[serde_json::json!({ "id": "1", "content": "a", "status": "done" })],
+            )
+            .await
+            .unwrap();
+        notifier.read().await;
+
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first_received.load(Ordering::SeqCst),
+            0,
+            "a browser of another team gets nothing"
+        );
     }
 
     #[test]

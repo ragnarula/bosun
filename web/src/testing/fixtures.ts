@@ -1,11 +1,14 @@
+import type { Account } from "../account/account";
 import type {
   ChangedFile,
   Decision,
+  Me,
   Member,
   NodeHealth,
   SessionChanges,
   TreeCard,
   TreeDecisions,
+  UserTeam,
 } from "../api/types";
 import type { Platform } from "../platform/platform";
 
@@ -13,14 +16,39 @@ import type { Platform } from "../platform/platform";
 export const testPlatform: Platform = {
   apiBase: () => "http://cp.test",
   storage: { get: () => null, set: () => {}, remove: () => {} },
-  notifications: {
+  notifications: () => ({
     state: async () => "unsupported",
     subscribe: async () => "unsupported",
     unsubscribe: async () => "unsupported",
-  },
+  }),
   confirm: () => true,
   openUrl: () => {},
   setBadge: () => {},
+};
+
+const personalTeam: UserTeam = {
+  id: "team-1",
+  name: "Ada",
+  personal: true,
+  role: "admin",
+};
+
+/** A user in two teams, the first their personal team. */
+export const testMe: Me = {
+  user: { id: "user-1", email: "ada@example.com" },
+  identities: [{ provider: "corp", email: "ada@example.com" }],
+  teams: [
+    personalTeam,
+    { id: "team-2", name: "Platform", personal: false, role: "member" },
+  ],
+};
+
+/** The signed-in account of a screen's test, in the personal team. */
+export const testAccount: Account = {
+  me: testMe,
+  team: personalTeam,
+  onUnauthenticated: () => {},
+  signOut: async () => {},
 };
 
 export function member(id: string, fields: Partial<Member> = {}): Member {

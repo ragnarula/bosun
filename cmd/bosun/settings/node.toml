@@ -1,6 +1,8 @@
 # Node configuration. Every field is optional.
+# https, or http to localhost, 127.0.0.1 or ::1 only.
 cp_url = "http://127.0.0.1:8090"
 node_name = "node-1"
+# Also holds node-token, which `bosun node --join <token>` writes.
 # work_dir = "work"
 # The launch directory; lets a session start in this repository.
 browse_roots = ["."]

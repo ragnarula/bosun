@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   act,
   cleanup,
@@ -15,6 +16,7 @@ import { PlatformContext } from "../platform/context";
 import { FakeEventSource } from "../testing/fakeEventSource";
 import { json, stubFetch, type Call } from "../testing/fakeFetch";
 import {
+  testAccount,
   decision,
   keptMoves,
   member,
@@ -105,9 +107,11 @@ beforeEach(() => {
 function renderView(crew: CrewView) {
   render(
     <PlatformContext value={testPlatform}>
-      <MemoryRouter>
-        <DecisionsView crew={crew} />
-      </MemoryRouter>
+      <AccountContext value={testAccount}>
+        <MemoryRouter>
+          <DecisionsView crew={crew} />
+        </MemoryRouter>
+      </AccountContext>
     </PlatformContext>,
   );
 }
@@ -138,7 +142,7 @@ describe("DecisionsView", () => {
       within(open)
         .getByRole("link", { name: "Answer in the session" })
         .getAttribute("href"),
-    ).toBe("/work/s/root");
+    ).toBe("/t/team-1/work/s/root");
 
     const backoff = screen.getByRole("article", {
       name: "Exponential backoff with jitter",
@@ -167,7 +171,7 @@ describe("DecisionsView", () => {
       within(backoff)
         .getByRole("link", { name: "node/health.rs" })
         .getAttribute("href"),
-    ).toBe("/work/s/root/edits");
+    ).toBe("/t/team-1/work/s/root/edits");
 
     const articles = screen.getAllByRole("article");
     expect(articles.map((each) => each.getAttribute("aria-label"))).toEqual([
@@ -267,7 +271,7 @@ describe("DecisionsView", () => {
       expect(
         FakeEventSource.last().url,
         "the first message's answer names the chat, which the card follows",
-      ).toBe("http://cp.test/api/v1/sessions/chat-2/crew/stream"),
+      ).toBe("http://cp.test/api/v1/teams/team-1/sessions/chat-2/crew/stream"),
     );
   });
 
@@ -297,7 +301,7 @@ describe("DecisionsView", () => {
     fireEvent.click(within(card).getByRole("button", { name: /Chat/ }));
     const source = FakeEventSource.last();
     expect(source.url).toBe(
-      "http://cp.test/api/v1/sessions/chat-2/crew/stream",
+      "http://cp.test/api/v1/teams/team-1/sessions/chat-2/crew/stream",
     );
     act(() => source.emit("snapshot", JSON.stringify(chatCrew())));
 
@@ -382,13 +386,15 @@ describe("Thread", () => {
     ] as Item[];
     render(
       <PlatformContext value={testPlatform}>
-        <MemoryRouter>
-          <Thread
-            crew={crewOf({ items, decisions: noDecisions })}
-            live={{}}
-            memberId="root"
-          />
-        </MemoryRouter>
+        <AccountContext value={testAccount}>
+          <MemoryRouter>
+            <Thread
+              crew={crewOf({ items, decisions: noDecisions })}
+              live={{}}
+              memberId="root"
+            />
+          </MemoryRouter>
+        </AccountContext>
       </PlatformContext>,
     );
     const card = screen.getByRole("article", {

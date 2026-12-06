@@ -1,12 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 
-/** Answers the `method` requests to paths that match `glob` below `/api/v1`
+/** Answers the `method` requests to paths that match `glob` below a team's path
  * with `status`, and records the bodies sent. Each check runs on a phone and
  * on a laptop against one seeded router, so a check that kept or changed the
  * seeded decision would change what the other one sees. */
 async function intercept(page: Page, method: string, glob: string) {
   const sent: unknown[] = [];
-  await page.route(`**/api/v1${glob}`, async (route) => {
+  await page.route(`**/api/v1/teams/*${glob}`, async (route) => {
     if (route.request().method() !== method) return route.fallback();
     sent.push(route.request().postDataJSON());
     await route.fulfill({ status: 204 });
@@ -20,7 +20,9 @@ test("the Decisions view lists the open question on its own, the open decision a
   page,
 }) => {
   await page.goto("/work/s/decisions-session");
-  await page.getByRole("link", { name: "1 decision needs you" }).click();
+  await page
+    .getByRole("link", { name: "1 decision needs you", exact: true })
+    .click();
   await expect(page).toHaveURL(/\/work\/s\/decisions-session\/decisions$/);
 
   const view = page.getByRole("region", { name: "Decisions" });
@@ -35,10 +37,10 @@ test("the Decisions view lists the open question on its own, the open decision a
 
   const open = view.getByRole("article", { name: OPEN });
   await expect(
-    open.getByText(
-      "Other options looked at: a fixed 5 s delay, linear backoff.",
-    ),
-  ).toBeVisible();
+    open
+      .getByRole("list", { name: "Other options looked at" })
+      .getByRole("listitem"),
+  ).toHaveText(["a fixed 5 s delay", "linear backoff"]);
   await expect(
     open.getByRole("link", { name: "node/health.rs" }),
   ).toBeVisible();

@@ -4,13 +4,14 @@ import type {
   McpServer,
   NodeHealth,
   PersonaSummary,
+  ProviderKeys,
   SecretInfo,
   SessionChanges,
   SinceYouLeft,
   SkillRepo,
   TreeCard,
 } from "../api/types";
-import { useApi } from "../platform/context";
+import { useApi, useApiOutsideTeam } from "../platform/context";
 import { useDebounced } from "./useDebounced";
 import { usePoll } from "./usePoll";
 
@@ -73,7 +74,7 @@ export function useNodes() {
 }
 
 export function usePersonas() {
-  const api = useApi();
+  const api = useApiOutsideTeam();
   return usePoll(
     "personas",
     () => api.get<PersonaSummary[]>("/personas"),
@@ -104,6 +105,15 @@ export function useSecrets() {
   return usePoll(
     "secrets",
     () => api.get<SecretInfo[]>("/secrets"),
+    SETUP_INTERVAL_MS,
+  );
+}
+
+export function useProviderKeys() {
+  const api = useApi();
+  return usePoll(
+    "keys",
+    () => api.get<ProviderKeys>("/keys"),
     SETUP_INTERVAL_MS,
   );
 }

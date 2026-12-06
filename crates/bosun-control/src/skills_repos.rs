@@ -11,7 +11,7 @@ use bosun_common::error::ErrorExt;
 use bosun_common::skills::SkillPackage;
 use bosun_common::skills::SkillReference;
 use bosun_common::skills::parse_skill_metadata;
-use bosun_store::store::Store;
+use bosun_store::team_store::TeamStore;
 use bytes::Bytes;
 use serde::Deserialize;
 use thiserror::Error;
@@ -28,7 +28,7 @@ const BINARY_SCAN_BYTES: usize = 8192;
 const PACKAGE_HOST: &str = "github.com";
 /// Sent on every GitHub request; the API refuses requests without a
 /// recognized user agent.
-const GITHUB_USER_AGENT: &str = "bosun/0.9.2";
+pub(crate) const GITHUB_USER_AGENT: &str = "bosun/0.9.2";
 
 #[derive(Debug, Error)]
 pub enum SkillsFetchError {
@@ -358,7 +358,7 @@ struct TreeEntryJson {
 #[instrument(skip_all)]
 pub async fn fetch_and_index(
     client: &GitHubClient,
-    store: &Store,
+    store: &TeamStore,
     repo: &str,
     r#ref: Option<&str>,
 ) -> Result<String, SkillsFetchError> {
@@ -384,7 +384,7 @@ pub async fn fetch_and_index(
 /// the tree fetch that feeds it) is skipped.
 async fn index_repo(
     client: &GitHubClient,
-    store: &Store,
+    store: &TeamStore,
     repo: &str,
     r#ref: Option<&str>,
 ) -> Result<String, SkillsFetchError> {
@@ -592,9 +592,9 @@ mod tests {
     use std::sync::Mutex;
 
     use bosun_common::skills::SkillAd;
+    use bosun_store::testing::test_store;
     use serde_json::Value;
     use serde_json::json;
-    use tempfile::tempdir;
     use tokio::net::TcpListener;
 
     use super::*;
@@ -826,8 +826,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", None)
             .await
@@ -978,8 +977,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1120,8 +1118,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/ghost", "github.com", None)
             .await
@@ -1153,8 +1150,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1193,8 +1189,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1238,8 +1233,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1299,8 +1293,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1344,8 +1337,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1444,8 +1436,7 @@ mod tests {
         let second_log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let second_addr = stub_server(second, second_log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1512,8 +1503,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await
@@ -1598,8 +1588,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::<RequestLog>::new()));
         let addr = stub_server(routes, log.clone()).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
             .await

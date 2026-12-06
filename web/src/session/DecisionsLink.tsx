@@ -1,6 +1,6 @@
+import { usePaths } from "../account/account";
 import { Link } from "react-router";
 import type { TreeDecisions } from "../api/types";
-import { paths } from "../routes";
 import { StatusDot } from "../shell/StatusDot";
 import styles from "./DecisionsLink.module.css";
 import { count } from "./threadBlocks";
@@ -14,6 +14,7 @@ export function DecisionsLink({
   rootId: string;
   decisions: TreeDecisions;
 }) {
+  const paths = usePaths();
   const { need_you, settled } = decisions;
   if (decisions.decisions.length === 0) {
     return null;

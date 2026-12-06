@@ -19,7 +19,7 @@ test("the manifest names the icons, and they load", async ({
     icons: { src: string; sizes: string }[];
   };
   expect(manifest.name).toBe("Bosun");
-  expect(manifest.start_url).toBe("/work");
+  expect(manifest.start_url).toBe("/");
   expect(manifest.display).toBe("standalone");
   expect(manifest.icons.map((icon) => icon.sizes)).toContain("512x512");
   for (const icon of manifest.icons) {
@@ -40,6 +40,8 @@ test("the worker answers the page offline after one load", async ({
   context,
 }) => {
   await page.goto("/work");
+  // The page keeps the signed-in account once `/me` answers.
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Work");
   await controlled(page);
 
   await context.setOffline(true);
@@ -47,7 +49,7 @@ test("the worker answers the page offline after one load", async ({
   expect(answer?.fromServiceWorker()).toBe(true);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Work");
   const api = await page.evaluate(() =>
-    fetch("/api/v1/trees").then(
+    fetch("/api/v1/teams/team-a/trees").then(
       () => "answered",
       () => "failed",
     ),
@@ -94,7 +96,7 @@ test("turning notifications on subscribes with the control plane's key", async (
     };
   });
   const posted: unknown[] = [];
-  await page.route("**/api/v1/push/subscriptions", async (route) => {
+  await page.route("**/api/v1/teams/*/push/subscriptions", async (route) => {
     posted.push(route.request().postDataJSON());
     await route.fulfill({ status: 204 });
   });

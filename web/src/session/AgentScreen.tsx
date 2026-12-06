@@ -1,7 +1,7 @@
+import { usePaths } from "../account/account";
 import { useState } from "react";
 import { Link } from "react-router";
 import type { CrewView, Member } from "../api/types";
-import { paths } from "../routes";
 import { StatusDot } from "../shell/StatusDot";
 import { TopBar } from "../shell/TopBar";
 import styles from "./AgentScreen.module.css";
@@ -21,6 +21,7 @@ export function AgentScreen({
   live: Record<string, string>;
   agent: Member;
 }) {
+  const paths = usePaths();
   const [shown, setShown] = useState<ThreadOrLog>("thread");
   const lead = crew.members.find((member) => member.id === crew.root_id);
   return (

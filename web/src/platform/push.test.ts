@@ -72,7 +72,8 @@ function setUp(fake: PushDevice | null) {
     return undefined;
   });
   const notifications = createNotifications(
-    createApiClient("http://cp.test"),
+    createApiClient("http://cp.test", "team-1"),
+    createApiClient("http://cp.test", null),
     fake,
   );
   return { calls, notifications };

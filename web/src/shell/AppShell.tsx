@@ -4,7 +4,8 @@ import type { TreeCard } from "../api/types";
 import { useChanges, useNodes, useTrees } from "../data/queries";
 import { useCrew } from "../data/useCrew";
 import { useMediaQuery } from "../data/useMediaQuery";
-import { usePlatform } from "../platform/context";
+import { AccountMenu } from "../account/AccountMenu";
+import { useNotifications, usePlatform } from "../platform/context";
 import styles from "./AppShell.module.css";
 import { patterns } from "../routes";
 import { useSeenOnLeave } from "../work/useSeenOnLeave";
@@ -31,6 +32,7 @@ export function AppShell() {
   const changes = useChanges(state.crew?.root_id ?? null);
   const openCrew: OpenCrew = { state, changes };
   useBadge(trees.data);
+  useResentSubscription();
   useSeenOnLeave(useMatch(patterns.work) !== null);
   return (
     <div className={styles.shell}>
@@ -41,13 +43,16 @@ export function AppShell() {
             treesFailed={treesFailed}
             nodes={nodes}
             openCrew={openCrew}
+            account={<AccountMenu />}
           />
         </div>
       )}
       <main className={styles.main}>
         {!laptop && treesFailed && <Unreachable />}
         <Outlet
-          context={{ trees: trees.data, nodes, openCrew } satisfies ShellData}
+          context={
+            { trees: trees.data, nodes, openCrew, laptop } satisfies ShellData
+          }
         />
       </main>
       {!laptop && <TabBar trees={trees.data} />}
@@ -60,6 +65,17 @@ export function AppShell() {
 function rootOf(trees: TreeCard[] | undefined, id: string): string {
   const tree = trees?.find((each) => each.members.some((m) => m.id === id));
   return tree?.root.id ?? id;
+}
+
+/** Sends a subscription this device holds again once per team load, so a
+ * control plane that lost it sends to it again. */
+function useResentSubscription() {
+  const notifications = useNotifications();
+  useEffect(() => {
+    notifications.state().catch((error: unknown) => {
+      console.warn("notifications could not be checked", error);
+    });
+  }, [notifications]);
 }
 
 /** Shows the number of trees that need the reader on the app's icon. */

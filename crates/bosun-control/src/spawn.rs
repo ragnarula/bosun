@@ -24,8 +24,9 @@ use bosun_common::session::SessionState;
 use bosun_common::types::CommandResult;
 use bosun_common::types::NodeCommand;
 use bosun_common::types::SessionInfo;
-use bosun_store::store::Store;
 use bosun_store::store::StoreError;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
 use tokio::sync::oneshot;
 use tracing::info;
 
@@ -51,7 +52,7 @@ pub struct ChildSessionSpawner {
 impl ChildSpawner for ChildSessionSpawner {
     fn spawn(
         &self,
-        store: Store,
+        store: TeamStore,
         request: SpawnChild,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<String, SpawnError>> + Send>> {
         let registry = self.registry.clone();
@@ -74,7 +75,7 @@ async fn spawn_child(
     nodes: &NodeRegistry,
     commands: &CommandQueue,
     tunnels: Arc<TunnelRegistry>,
-    store: Store,
+    store: TeamStore,
     request: SpawnChild,
 ) -> Result<String, SpawnError> {
     let registry = registry
@@ -92,6 +93,7 @@ async fn spawn_child(
     let persona_log_name = persona_name.clone();
     let placement = placement(
         nodes,
+        store.team_id(),
         &parent,
         node.as_deref(),
         dir.as_deref(),
@@ -111,7 +113,8 @@ async fn spawn_child(
         dir: placement.dir.clone(),
         permission: persona.permission,
     };
-    let node_session = enqueue_and_await(commands, &placement.node, command).await?;
+    let node_session =
+        enqueue_and_await(commands, store.team_id(), &placement.node, command).await?;
 
     let dir = node_session
         .dir
@@ -146,22 +149,26 @@ async fn spawn_child(
         prompt: Some(instructions.clone()),
         summary: None,
     };
-    store.create_session(&child).await.map_err(store_error)?;
+    store
+        .create_child_session(&child)
+        .await
+        .map_err(store_error)?;
 
     // The child's loop and its first turn reuse the root start flow: the
     // executor is already up, the assignment is the child's first user
     // message, and the child runs its own turns from here on.
-    let provider = registry
-        .providers
-        .get(&persona.model)
-        .cloned()
-        .ok_or_else(|| SpawnError::Failed(format!("no provider for model {}", persona.model)))?;
-    registry.start(&child_id, store.clone(), provider, tunnels, &persona.model);
+    if !registry.models.contains(&persona.model) {
+        return Err(SpawnError::Failed(format!(
+            "no provider for model {}",
+            persona.model
+        )));
+    }
+    registry.start(&child_id, store.clone(), tunnels, &persona.model);
     store
         .append_message(&child_id, Role::User, &Block::Text { text: instructions })
         .await
         .map_err(store_error)?;
-    registry.wake(&child_id);
+    registry.wake(store.team_id(), &child_id);
     info!(
         session_id = %child_id,
         parent_id = %parent_log_id,
@@ -182,10 +189,11 @@ struct Placement {
 
 /// Resolves the placement the tool asked for. With no node the child keeps the
 /// parent's place, unchanged: the parent's node and the parent's working copy.
-/// A named node must be registered and up, and a directory needs a node to
-/// confine it to that node's browse roots.
+/// A named node must be one of the team's, registered and up, and a directory
+/// needs a node to confine it to that node's browse roots.
 fn placement(
     nodes: &NodeRegistry,
+    team_id: &TeamId,
     parent: &Session,
     node: Option<&str>,
     dir: Option<&str>,
@@ -198,7 +206,7 @@ fn placement(
                     .to_string(),
             ));
         }
-        if nodes.node(&parent.node, now).is_none() {
+        if nodes.node(team_id, &parent.node, now).is_none() {
             return Err(SpawnError::Failed(format!(
                 "node {} is not up",
                 parent.node
@@ -209,9 +217,13 @@ fn placement(
             dir: Some(PathBuf::from(&parent.dir)),
         });
     };
-    let Some(health) = nodes.node(named, now) else {
+    let Some(health) = nodes.node(team_id, named, now) else {
         return Err(SpawnError::Failed(
-            if nodes.list(now).iter().any(|health| health.name == named) {
+            if nodes
+                .list(team_id, now)
+                .iter()
+                .any(|health| health.name == named)
+            {
                 format!("node {named} is not up")
             } else {
                 format!("unknown node {named}")
@@ -268,11 +280,12 @@ fn store_error(error: StoreError) -> SpawnError {
 /// dev request path in api.rs.
 async fn enqueue_and_await(
     commands: &CommandQueue,
+    team_id: &TeamId,
     node: &str,
     command: NodeCommand,
 ) -> Result<SessionInfo, SpawnError> {
     let (reply, reply_rx) = oneshot::channel();
-    commands.enqueue(node, command, Some(reply));
+    commands.enqueue(team_id, node, command, Some(reply));
     let result = match tokio::time::timeout(SPAWN_TIMEOUT, reply_rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => {
@@ -323,12 +336,17 @@ mod tests {
         }
     }
 
+    fn test_team() -> TeamId {
+        TeamId::trusted("team-a".into()).unwrap()
+    }
+
     /// A registry holding one record per node, last heard from at `seen`, each
     /// reporting this binary's version.
     fn nodes(seen: &[(&str, SystemTime)]) -> NodeRegistry {
         let registry = NodeRegistry::new(Duration::from_secs(10));
         for (name, at) in seen {
             registry.upsert(
+                &test_team(),
                 name,
                 bosun_common::version::VERSION,
                 UpdateStatus::UpToDate,
@@ -342,8 +360,15 @@ mod tests {
     fn a_spawn_with_no_node_keeps_the_parents_place() {
         let now = SystemTime::now();
         let registry = nodes(&[("n1", now)]);
-        let placement = placement(&registry, &parent("n1", "/work/repo"), None, None, now)
-            .expect("a spawn with no node keeps today's place");
+        let placement = placement(
+            &registry,
+            &test_team(),
+            &parent("n1", "/work/repo"),
+            None,
+            None,
+            now,
+        )
+        .expect("a spawn with no node keeps today's place");
         assert_eq!(placement.node, "n1");
         assert_eq!(
             placement.dir,
@@ -358,6 +383,7 @@ mod tests {
         let registry = nodes(&[("n1", now), ("n2", now)]);
         let placement = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("n2"),
             Some("/work/other"),
@@ -374,6 +400,7 @@ mod tests {
         let registry = nodes(&[("n1", now), ("n2", now)]);
         let placement = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("n2"),
             None,
@@ -393,6 +420,7 @@ mod tests {
         let registry = nodes(&[("n1", now)]);
         let error = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("ghost"),
             None,
@@ -409,6 +437,7 @@ mod tests {
         let registry = nodes(&[("n1", now), ("n2", stale)]);
         let error = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("n2"),
             None,
@@ -423,8 +452,15 @@ mod tests {
         let now = SystemTime::now();
         let stale = now - Duration::from_secs(60);
         let registry = nodes(&[("n1", stale)]);
-        let error = placement(&registry, &parent("n1", "/work/repo"), None, None, now)
-            .expect_err("the unchanged path still needs the parent's node up");
+        let error = placement(
+            &registry,
+            &test_team(),
+            &parent("n1", "/work/repo"),
+            None,
+            None,
+            now,
+        )
+        .expect_err("the unchanged path still needs the parent's node up");
         assert_eq!(error.to_string(), "node n1 is not up");
     }
 
@@ -434,6 +470,7 @@ mod tests {
         let registry = nodes(&[("n1", now)]);
         let error = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             None,
             Some("/work/other"),
@@ -451,8 +488,8 @@ mod tests {
         let now = SystemTime::now();
         let registry = nodes(&[("n1", now)]);
         let parent = parent("n1", "/work/repo");
-        let placement =
-            placement(&registry, &parent, None, None, now).expect("the unchanged path resolves");
+        let placement = placement(&registry, &test_team(), &parent, None, None, now)
+            .expect("the unchanged path resolves");
         let (repo_url, git_ref) = inherited_repo(&parent, &placement);
         assert_eq!(
             repo_url, parent.repo_url,
@@ -470,6 +507,7 @@ mod tests {
         // need not hold the parent's clone, so the child must not claim it.
         let placement = placement(
             &registry,
+            &test_team(),
             &parent,
             Some("n2"),
             Some(parent.dir.as_str()),
@@ -491,8 +529,15 @@ mod tests {
         let now = SystemTime::now();
         let registry = nodes(&[("n1", now)]);
         let parent = parent("n1", "/work/repo");
-        let placement = placement(&registry, &parent, Some("n1"), Some("/work/other"), now)
-            .expect("the parent's own node may be named with another directory");
+        let placement = placement(
+            &registry,
+            &test_team(),
+            &parent,
+            Some("n1"),
+            Some("/work/other"),
+            now,
+        )
+        .expect("the parent's own node may be named with another directory");
         let (repo_url, git_ref) = inherited_repo(&parent, &placement);
         assert_eq!(repo_url, None);
         assert_eq!(git_ref, None);
@@ -502,10 +547,11 @@ mod tests {
     fn a_node_older_than_this_release_needs_a_directory() {
         let now = SystemTime::now();
         let registry = NodeRegistry::new(Duration::from_secs(10));
-        registry.upsert("n1", "0.0.1", UpdateStatus::UpToDate, now);
+        registry.upsert(&test_team(), "n1", "0.0.1", UpdateStatus::UpToDate, now);
 
         let error = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("n1"),
             None,
@@ -520,6 +566,7 @@ mod tests {
         // Naming a directory still works: that command carries no new field.
         let placement = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("n1"),
             Some("/work/repo"),
@@ -533,10 +580,11 @@ mod tests {
     fn a_node_whose_version_cannot_be_read_needs_a_directory() {
         let now = SystemTime::now();
         let registry = NodeRegistry::new(Duration::from_secs(10));
-        registry.upsert("n1", "unknown", UpdateStatus::UpToDate, now);
+        registry.upsert(&test_team(), "n1", "unknown", UpdateStatus::UpToDate, now);
 
         let error = placement(
             &registry,
+            &test_team(),
             &parent("n1", "/work/repo"),
             Some("n1"),
             None,
@@ -547,5 +595,29 @@ mod tests {
             error.to_string(),
             "node n1 runs unknown, which cannot start a session without a directory; update the node or name one"
         );
+    }
+
+    #[test]
+    fn a_node_of_another_team_is_unknown_to_a_spawn() {
+        let now = SystemTime::now();
+        let registry = nodes(&[("n1", now)]);
+        let other = TeamId::trusted("team-b".into()).unwrap();
+        registry.upsert(
+            &other,
+            "n2",
+            bosun_common::version::VERSION,
+            UpdateStatus::UpToDate,
+            now,
+        );
+        let error = placement(
+            &registry,
+            &test_team(),
+            &parent("n1", "/work/repo"),
+            Some("n2"),
+            Some("/work/other"),
+            now,
+        )
+        .expect_err("another team's node is not a placement");
+        assert!(matches!(error, SpawnError::Failed(message) if message == "unknown node n2"));
     }
 }

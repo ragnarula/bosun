@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createApiClient } from "../api/client";
 import {
   createBrowserPlatform,
   registerServiceWorker,
@@ -20,6 +21,8 @@ function memoryStorage(): Storage {
 }
 
 const assigned: string[] = [];
+const team = createApiClient("http://cp.test:8090", "team-1");
+const outsideTeam = createApiClient("http://cp.test:8090", null);
 
 function globals(localStorage: () => Storage): BrowserGlobals {
   return {
@@ -94,7 +97,9 @@ describe("createBrowserPlatform", () => {
 
   it("cannot notify without push, a service worker or a secure context", async () => {
     const without = createBrowserPlatform(globals(memoryStorage));
-    expect(await without.notifications.state()).toBe("unsupported");
+    expect(await without.notifications(team, outsideTeam).state()).toBe(
+      "unsupported",
+    );
 
     const insecure = createBrowserPlatform({
       ...globals(memoryStorage),
@@ -106,7 +111,9 @@ describe("createBrowserPlatform", () => {
         requestPermission: async () => "granted",
       },
     });
-    expect(await insecure.notifications.state()).toBe("unsupported");
+    expect(await insecure.notifications(team, outsideTeam).state()).toBe(
+      "unsupported",
+    );
   });
 
   it("cannot notify when the service worker did not register", async () => {
@@ -127,7 +134,9 @@ describe("createBrowserPlatform", () => {
       pushCapable,
       registerServiceWorker(pushCapable),
     );
-    expect(await platform.notifications.state()).toBe("unsupported");
+    expect(await platform.notifications(team, outsideTeam).state()).toBe(
+      "unsupported",
+    );
   });
 
   it("shows the count on the app's icon, and clears it at 0", () => {

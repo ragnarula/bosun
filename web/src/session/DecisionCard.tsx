@@ -1,3 +1,4 @@
+import { usePaths } from "../account/account";
 import { useId, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import type { Decision } from "../api/types";
@@ -5,7 +6,6 @@ import { ago } from "../data/duration";
 import { useCrew } from "../data/useCrew";
 import { Markdown } from "../markdown/Markdown";
 import { useApi } from "../platform/context";
-import { paths } from "../routes";
 import { useAction } from "../setup/useAction";
 import styles from "./DecisionCard.module.css";
 import { decisionActions } from "./decisions";
@@ -29,6 +29,7 @@ export function DecisionCard({
   /** The agent's name, shown in the thread's form. */
   author?: string;
 }) {
+  const paths = usePaths();
   const api = useApi();
   const actions = decisionActions(api);
   const { busy, error, run } = useAction();

@@ -40,6 +40,8 @@ export function describeEvent(event: Event): { label: string; text: string } {
       return { label: "tasks", text: `${event.items.length} tasks` };
     case "warning":
       return { label: "warning", text: event.text };
+    case "error":
+      return { label: "error", text: event.text };
     case "decision":
       return {
         label: "decision",

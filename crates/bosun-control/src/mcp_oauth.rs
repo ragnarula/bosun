@@ -12,11 +12,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use bosun_agent::config::resolve_api_key;
-use bosun_agent::provider::ProviderError;
+use bosun_common::config::names_env_var;
 use bosun_common::mcp::McpServerSecret;
-use bosun_store::store::Store;
+use bosun_common::seal::MasterKey;
 use bosun_store::store::StoreError;
+use bosun_store::team_store::Directory;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
 use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
 use sha2::Digest;
@@ -41,8 +43,10 @@ pub enum McpOAuthError {
     #[error("oauth_client_id is required to authorize the MCP server")]
     ClientIdRequired,
 
-    #[error("environment variable {var} is not set")]
-    MissingEnvVar { var: String },
+    #[error(
+        "the stored {field} starts with \"env:\", which a team's MCP server does not read; enter the value itself"
+    )]
+    CredentialEnvNotAllowed { field: &'static str },
 
     #[error("OAuth discovery failed: {detail}")]
     DiscoveryFailed { detail: String },
@@ -82,7 +86,10 @@ fn store_error(error: StoreError) -> McpOAuthError {
 /// `state` query parameter. It is removed on use, so a state value is
 /// single-use.
 #[derive(Debug, Clone)]
-struct PendingFlow {
+pub(crate) struct PendingFlow {
+    /// The team whose server the flow authorizes. The callback finds the
+    /// team here, through the `state` value it carries.
+    team: TeamId,
     server_name: String,
     code_verifier: String,
     expected_issuer: String,
@@ -97,6 +104,12 @@ struct PendingFlow {
     /// Unix seconds when this flow was recorded; older entries are dropped so
     /// the pending map cannot grow without bound.
     added_at: i64,
+}
+
+impl PendingFlow {
+    pub(crate) fn team(&self) -> &TeamId {
+        &self.team
+    }
 }
 
 /// The flow pending for one server, as the connection manager reads it: the
@@ -152,21 +165,19 @@ pub struct OAuthCallbackQuery {
 }
 
 /// The OAuth machinery the authorize and callback routes share: one reqwest
-/// client, the store the tokens land in, the configured redirect URI, and
-/// the in-memory map of pending flows. It is cheap to clone.
+/// client, the configured redirect URI, and the in-memory map of pending
+/// flows of every team. It is cheap to clone.
 #[derive(Clone)]
 pub struct McpOAuthContext {
     client: reqwest::Client,
-    store: Store,
     redirect_uri: Option<String>,
     pending: Arc<tokio::sync::RwLock<HashMap<String, PendingFlow>>>,
 }
 
 impl McpOAuthContext {
-    pub fn new(client: reqwest::Client, store: Store, redirect_uri: Option<String>) -> Self {
+    pub fn new(client: reqwest::Client, redirect_uri: Option<String>) -> Self {
         Self {
             client,
-            store,
             redirect_uri,
             pending: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
@@ -181,6 +192,7 @@ impl McpOAuthContext {
     #[instrument(skip_all)]
     pub async fn start_authorization(
         &self,
+        team: &TeamId,
         server: &McpServerSecret,
     ) -> Result<String, McpOAuthError> {
         let discovery = self.resolve_all(server).await?;
@@ -190,7 +202,7 @@ impl McpOAuthContext {
             .clone()
             .unwrap_or_else(|| discovery.resource.scopes_supported.join(" "));
         let scope = union_scopes(server.oauth_scope.as_deref().unwrap_or(""), &scope);
-        self.begin(server, &scope, &discovery).await
+        self.begin(team, server, &scope, &discovery).await
     }
 
     /// Re-runs authorize-start for a step-up after the server challenged for
@@ -203,6 +215,7 @@ impl McpOAuthContext {
     #[instrument(skip_all)]
     pub async fn reauthorize_with_scopes(
         &self,
+        team: &TeamId,
         server: &McpServerSecret,
         challenge_scope: Option<&str>,
     ) -> Result<String, McpOAuthError> {
@@ -215,20 +228,33 @@ impl McpOAuthContext {
             Some(_) => scope,
             None => union_scopes(&scope, &discovery.resource.scopes_supported.join(" ")),
         };
-        self.begin(server, &scope, &discovery).await
+        self.begin(team, server, &scope, &discovery).await
     }
 
-    /// Completes the callback: validates `state` and `iss`, exchanges the
-    /// code, and stores the access and refresh tokens with the expiry.
-    /// Returns the name of the server that was authorized, so the caller can
-    /// connect it with the tokens it just stored.
-    #[instrument(skip_all)]
-    pub async fn complete_authorization(
+    /// Removes and returns the flow the callback's `state` names, so the
+    /// state cannot be used again whatever the callback answers.
+    pub(crate) async fn take_flow(
         &self,
         query: &OAuthCallbackQuery,
-    ) -> Result<String, McpOAuthError> {
+    ) -> Result<PendingFlow, McpOAuthError> {
         let state = query.state.as_deref().ok_or(McpOAuthError::StateMismatch)?;
-        let pending = self.take_pending(state).await?;
+        self.take_pending(state).await
+    }
+
+    /// Completes the callback of the flow [`Self::take_flow`] took: validates
+    /// `iss`, exchanges the code, and stores the access and refresh tokens
+    /// with the expiry in the store of the team the flow was started for.
+    /// Returns that store and the name of the server that was authorized, so
+    /// the caller can connect it with the tokens it just stored.
+    #[instrument(skip_all)]
+    pub(crate) async fn complete_authorization(
+        &self,
+        directory: &Directory,
+        master_key: &MasterKey,
+        pending: PendingFlow,
+        query: &OAuthCallbackQuery,
+    ) -> Result<(TeamStore, String), McpOAuthError> {
+        let store = TeamStore::for_team(directory.pool().clone(), master_key, pending.team.clone());
 
         // RFC 9207: validate iss before acting on the redirect, so an
         // attacker-supplied error cannot be honoured on a mismatch.
@@ -252,8 +278,7 @@ impl McpOAuthContext {
             .ok_or_else(|| McpOAuthError::TokenExchangeFailed {
                 detail: "authorization response had no code".to_string(),
             })?;
-        let server = self
-            .store
+        let server = store
             .load_mcp_server(&pending.server_name)
             .await
             .map_err(store_error)?
@@ -294,7 +319,7 @@ impl McpOAuthContext {
         let scope =
             named_scope(&token).or((!requested_scope.is_empty()).then_some(requested_scope));
         let expires_at = expires_at(token.expires_in);
-        self.store
+        store
             .set_mcp_oauth_tokens(
                 &server.name,
                 &access_token,
@@ -304,21 +329,24 @@ impl McpOAuthContext {
             )
             .await
             .map_err(store_error)?;
-        self.store
+        store
             .clear_mcp_server_error(&server.name)
             .await
             .map_err(store_error)?;
-        info!(server = %server.name, "MCP server authorized");
-        Ok(server.name)
+        info!(team_id = %pending.team.as_str(), server = %server.name, "MCP server authorized");
+        Ok((store, server.name))
     }
 
     /// Refreshes a stored access token using the stored refresh token, and
     /// stores the replacement pair. When the response rotates the refresh
     /// token, the stored one is replaced.
     #[instrument(skip_all)]
-    pub async fn refresh_mcp_token(&self, name: &str) -> Result<(), McpOAuthError> {
-        let server = self
-            .store
+    pub async fn refresh_mcp_token(
+        &self,
+        store: &TeamStore,
+        name: &str,
+    ) -> Result<(), McpOAuthError> {
+        let server = store
             .load_mcp_server(name)
             .await
             .map_err(store_error)?
@@ -355,7 +383,7 @@ impl McpOAuthContext {
         let scope = named_scope(&token)
             .map(str::to_string)
             .or_else(|| server.oauth_scope.clone());
-        self.store
+        store
             .set_mcp_oauth_tokens(
                 &server.name,
                 &access_token,
@@ -373,6 +401,7 @@ impl McpOAuthContext {
     /// the flow.
     async fn begin(
         &self,
+        team: &TeamId,
         server: &McpServerSecret,
         requested_scope: &str,
         discovery: &Discovery,
@@ -385,7 +414,7 @@ impl McpOAuthContext {
             .map(str::trim)
             .filter(|client_id| !client_id.is_empty())
             .ok_or(McpOAuthError::ClientIdRequired)?;
-        let client_id = resolve_credential(client_id)?;
+        let client_id = stored_credential("oauth_client_id", client_id)?;
 
         match &discovery
             .authorization_server
@@ -406,7 +435,7 @@ impl McpOAuthContext {
         {
             let mut query = url.query_pairs_mut();
             query.append_pair("response_type", "code");
-            query.append_pair("client_id", &client_id);
+            query.append_pair("client_id", client_id);
             query.append_pair("redirect_uri", &redirect_uri);
             if !requested_scope.is_empty() {
                 query.append_pair("scope", requested_scope);
@@ -423,6 +452,7 @@ impl McpOAuthContext {
         self.insert_pending(
             state,
             PendingFlow {
+                team: team.clone(),
                 server_name: server.name.clone(),
                 code_verifier: verifier,
                 expected_issuer: discovery.issuer.clone(),
@@ -452,15 +482,15 @@ impl McpOAuthContext {
     }
 
     /// Records a pending flow, dropping any flow older than ten minutes and
-    /// any earlier flow for the same server. Both bounds keep the map small:
-    /// one entry per server, none older than the TTL, so repeated authorize
-    /// requests cannot grow it without limit.
+    /// any earlier flow for the same server of the same team. Both bounds
+    /// keep the map small: one entry per server, none older than the TTL, so
+    /// repeated authorize requests cannot grow it without limit.
     async fn insert_pending(&self, state: String, flow: PendingFlow) {
         let cutoff = bosun_common::time::unix_secs(SystemTime::now()) - PENDING_FLOW_TTL_SECS;
-        let server_name = flow.server_name.clone();
         let mut pending = self.pending.write().await;
         pending.retain(|_, existing| {
-            existing.added_at >= cutoff && existing.server_name != server_name
+            existing.added_at >= cutoff
+                && !(existing.team == flow.team && existing.server_name == flow.server_name)
         });
         pending.insert(state, flow);
     }
@@ -478,12 +508,18 @@ impl McpOAuthContext {
     /// the scopes that flow asks for, so a caller can name the scopes the
     /// operator will actually grant. A flow is single-use and expires, so a
     /// flow a callback consumed or the TTL dropped is not returned.
-    pub(crate) async fn pending_authorize(&self, server_name: &str) -> Option<PendingAuthorize> {
+    pub(crate) async fn pending_authorize(
+        &self,
+        team: &TeamId,
+        server_name: &str,
+    ) -> Option<PendingAuthorize> {
         let cutoff = bosun_common::time::unix_secs(SystemTime::now()) - PENDING_FLOW_TTL_SECS;
         let pending = self.pending.read().await;
         pending
             .values()
-            .find(|flow| flow.server_name == server_name && flow.added_at >= cutoff)
+            .find(|flow| {
+                flow.team == *team && flow.server_name == server_name && flow.added_at >= cutoff
+            })
             .map(|flow| PendingAuthorize {
                 url: flow.authorize_url.clone(),
                 scope: flow.requested_scope.clone(),
@@ -534,19 +570,19 @@ impl McpOAuthContext {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or("");
             if let Some(metadata_url) = resource_metadata_url(challenge) {
-                let mut metadata = self
-                    .fetch_metadata::<ProtectedResourceMetadata>(&metadata_url)
-                    .await?
-                    .ok_or_else(|| McpOAuthError::DiscoveryFailed {
-                        detail: format!("resource metadata {metadata_url} was not served"),
-                    })?;
+                let mut metadata =
+                    fetch_metadata::<ProtectedResourceMetadata>(&self.client, &metadata_url)
+                        .await?
+                        .ok_or_else(|| McpOAuthError::DiscoveryFailed {
+                            detail: format!("resource metadata {metadata_url} was not served"),
+                        })?;
                 metadata.challenge_scope = auth_param(challenge, "scope");
                 return Ok(metadata);
             }
         }
 
         for candidate in protected_resource_well_knowns(&server_url) {
-            if let Some(metadata) = self.fetch_metadata(&candidate).await? {
+            if let Some(metadata) = fetch_metadata(&self.client, &candidate).await? {
                 return Ok(metadata);
             }
         }
@@ -564,9 +600,8 @@ impl McpOAuthContext {
     ) -> Result<AuthorizationServerMetadata, McpOAuthError> {
         let candidates = authorization_server_well_knowns(issuer)?;
         for candidate in &candidates {
-            let Some(metadata) = self
-                .fetch_metadata::<AuthorizationServerMetadata>(candidate)
-                .await?
+            let Some(metadata) =
+                fetch_metadata::<AuthorizationServerMetadata>(&self.client, candidate).await?
             else {
                 continue;
             };
@@ -585,33 +620,6 @@ impl McpOAuthContext {
         })
     }
 
-    /// Fetches and parses a metadata document; a non-success answer is `None`
-    /// so a caller can move on to the next candidate.
-    async fn fetch_metadata<T>(&self, url: &str) -> Result<Option<T>, McpOAuthError>
-    where
-        T: for<'de> Deserialize<'de>,
-    {
-        let response =
-            self.client
-                .get(url)
-                .send()
-                .await
-                .map_err(|error| McpOAuthError::DiscoveryFailed {
-                    detail: format!("request to {url} failed: {error}"),
-                })?;
-        if !response.status().is_success() {
-            return Ok(None);
-        }
-        let metadata =
-            response
-                .json::<T>()
-                .await
-                .map_err(|error| McpOAuthError::DiscoveryFailed {
-                    detail: format!("failed to parse metadata from {url}: {error}"),
-                })?;
-        Ok(Some(metadata))
-    }
-
     /// POSTs a token request. A confidential client (a stored secret) sends
     /// HTTP Basic auth; a public client sends its `client_id` in the body.
     async fn token_request(
@@ -624,15 +632,18 @@ impl McpOAuthContext {
         let request = match &server.oauth_client_secret {
             Some(secret) => {
                 let client_id = match &server.oauth_client_id {
-                    Some(client_id) => resolve_credential(client_id)?,
-                    None => String::new(),
+                    Some(client_id) => stored_credential("oauth_client_id", client_id)?,
+                    None => "",
                 };
-                let secret = resolve_credential(secret)?;
-                request.header(AUTHORIZATION, basic_auth(&client_id, &secret))
+                let secret = stored_credential("oauth_client_secret", secret)?;
+                request.header(AUTHORIZATION, basic_auth(client_id, secret))
             }
             None => {
                 if let Some(client_id) = &server.oauth_client_id {
-                    params.push(("client_id".to_string(), resolve_credential(client_id)?));
+                    params.push((
+                        "client_id".to_string(),
+                        stored_credential("oauth_client_id", client_id)?.to_string(),
+                    ));
                 }
                 request
             }
@@ -661,6 +672,35 @@ impl McpOAuthContext {
                 detail: format!("failed to parse the token response: {error}"),
             })
     }
+}
+
+/// Fetches and parses a metadata document; a non-success answer is `None`
+/// so a caller can move on to the next candidate.
+pub(crate) async fn fetch_metadata<T>(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Option<T>, McpOAuthError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let response =
+        client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| McpOAuthError::DiscoveryFailed {
+                detail: format!("request to {url} failed: {error}"),
+            })?;
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let metadata = response
+        .json::<T>()
+        .await
+        .map_err(|error| McpOAuthError::DiscoveryFailed {
+            detail: format!("failed to parse metadata from {url}: {error}"),
+        })?;
+    Ok(Some(metadata))
 }
 
 struct Discovery {
@@ -884,17 +924,19 @@ fn authorization_server_well_knowns(issuer: &str) -> Result<Vec<String>, McpOAut
     }
 }
 
-/// Resolves one stored credential field the way a model `api_key` resolves:
-/// `env:VAR` reads `VAR` from the environment, anything else is used
-/// literally.
-fn resolve_credential(value: &str) -> Result<String, McpOAuthError> {
-    match resolve_api_key(value) {
-        Ok(resolved) => Ok(resolved),
-        Err(ProviderError::MissingEnvVar { var }) => Err(McpOAuthError::MissingEnvVar { var }),
-        Err(error) => Err(McpOAuthError::Internal(
-            anyhow::Error::from(error).context("failed to resolve an OAuth client credential"),
-        )),
+/// One stored credential field of a team's MCP server, used as entered.
+/// Every team shares the control plane's environment, so a value in the
+/// `env:VAR` form is never resolved: it is refused, naming the field and not
+/// the value. The API refuses that form, but a row stored before it did may
+/// still hold one.
+pub(crate) fn stored_credential<'a>(
+    field: &'static str,
+    value: &'a str,
+) -> Result<&'a str, McpOAuthError> {
+    if names_env_var(value) {
+        return Err(McpOAuthError::CredentialEnvNotAllowed { field });
     }
+    Ok(value)
 }
 
 /// The HTTP Basic credential for a confidential client: standard base64 of
@@ -929,10 +971,27 @@ fn form_encode(value: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use bosun_common::mcp::McpAuth;
+    use bosun_store::testing::TestStore;
+    use bosun_store::testing::test_master_key;
+    use bosun_store::testing::test_store;
     use serde_json::Value;
     use serde_json::json;
 
     use super::*;
+
+    impl McpOAuthContext {
+        /// Takes the flow and completes it, as the callback route does for a
+        /// member of the flow's team.
+        pub(crate) async fn callback(
+            &self,
+            directory: &Directory,
+            query: &OAuthCallbackQuery,
+        ) -> Result<(TeamStore, String), McpOAuthError> {
+            let pending = self.take_flow(query).await?;
+            self.complete_authorization(directory, &test_master_key(), pending, query)
+                .await
+        }
+    }
 
     pub(crate) fn test_server(url: &str) -> McpServerSecret {
         McpServerSecret {
@@ -961,6 +1020,7 @@ pub(crate) mod tests {
     /// vary left at fixed values.
     fn pending_flow(added_at: i64) -> PendingFlow {
         PendingFlow {
+            team: team_a(),
             server_name: "srv".to_string(),
             code_verifier: "verifier".to_string(),
             expected_issuer: "issuer".to_string(),
@@ -1196,11 +1256,18 @@ pub(crate) mod tests {
         assert_eq!(error.to_string(), "failed to load MCP server srv");
     }
 
-    async fn context(dir: &tempfile::TempDir) -> (McpOAuthContext, Store) {
-        let store = Store::open(&dir.path().join("store.db")).unwrap();
-        let context =
-            McpOAuthContext::new(reqwest::Client::new(), store.clone(), Some(redirect_uri()));
+    async fn context() -> (McpOAuthContext, TestStore) {
+        let store = test_store().await;
+        let context = McpOAuthContext::new(reqwest::Client::new(), Some(redirect_uri()));
         (context, store)
+    }
+
+    fn directory(store: &TestStore) -> Directory {
+        Directory::new(store.database.pool.clone())
+    }
+
+    fn team_a() -> TeamId {
+        TeamId::trusted(bosun_store::testing::TEST_TEAM.to_string()).unwrap()
     }
 
     fn state_from_url(authorize_url: &str) -> String {
@@ -1222,13 +1289,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn full_flow_exchanges_the_code_and_stores_tokens() {
         let (addr, issuer, _, token_requests, token_authorizations) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let server = test_server(&format!("http://{addr}/mcp"));
         store.insert_mcp_server(&server).await.unwrap();
 
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let state = state_from_url(&authorize_url);
@@ -1250,8 +1319,10 @@ pub(crate) mod tests {
             error: None,
             iss: Some(issuer),
         };
-        let authorized = context.complete_authorization(&query).await.unwrap();
+        let (authorized_store, authorized) =
+            context.callback(&directory(&store), &query).await.unwrap();
         assert_eq!(authorized, "srv");
+        assert_eq!(authorized_store.team_id(), store.team_id());
 
         // The guard is scoped so it is not held across the store call below.
         {
@@ -1290,17 +1361,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_callback_stores_the_tokens_in_the_team_the_flow_was_started_for() {
+        let (addr, issuer, _, _, _) = oauth_stub().await;
+        let (context, store_a) = context().await;
+        let team_b = TeamId::trusted("team-b".to_string()).unwrap();
+        directory(&store_a).ensure_team(&team_b, "B").await.unwrap();
+        let store_b = TeamStore::for_team(
+            store_a.database.pool.clone(),
+            &test_master_key(),
+            team_b.clone(),
+        );
+        let server = test_server(&format!("http://{addr}/mcp"));
+        store_a.insert_mcp_server(&server).await.unwrap();
+        store_b.insert_mcp_server(&server).await.unwrap();
+
+        let authorize_url = context
+            .start_authorization(
+                &team_b,
+                &store_b.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(context.pending_authorize(&team_b, "srv").await.is_some());
+        assert!(context.pending_authorize(&team_a(), "srv").await.is_none());
+        let query = OAuthCallbackQuery {
+            code: Some("stub-code".to_string()),
+            state: Some(state_from_url(&authorize_url)),
+            error: None,
+            iss: Some(issuer),
+        };
+        let (authorized_store, _) = context
+            .callback(&directory(&store_a), &query)
+            .await
+            .unwrap();
+
+        assert_eq!(authorized_store.team_id(), &team_b);
+        let stored_b = store_b.load_mcp_server("srv").await.unwrap().unwrap();
+        assert_eq!(stored_b.oauth_access_token.as_deref(), Some("access"));
+        let stored_a = store_a.load_mcp_server("srv").await.unwrap().unwrap();
+        assert_eq!(stored_a.oauth_access_token, None);
+    }
+
+    #[tokio::test]
     async fn a_challenge_scope_wins_over_scopes_supported() {
         let (addr, _issuer, _, _, _) = oauth_stub_with_scope(Some("files:read")).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         store
             .insert_mcp_server(&test_server(&format!("http://{addr}/mcp")))
             .await
             .unwrap();
 
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(query_value(&authorize_url, "scope"), "files:read");
@@ -1309,8 +1424,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_granted_scope_the_token_response_names_is_what_the_row_records() {
         let (addr, issuer, token_response, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         store
             .insert_mcp_server(&test_server(&format!("http://{addr}/mcp")))
             .await
@@ -1325,7 +1439,10 @@ pub(crate) mod tests {
             "scope": "read",
         });
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(query_value(&authorize_url, "scope"), "read write");
@@ -1335,7 +1452,7 @@ pub(crate) mod tests {
             error: None,
             iss: Some(issuer.clone()),
         };
-        context.complete_authorization(&query).await.unwrap();
+        context.callback(&directory(&store), &query).await.unwrap();
 
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.oauth_scope.as_deref(), Some("read"));
@@ -1343,7 +1460,10 @@ pub(crate) mod tests {
         // A response that names no scope granted the requested one.
         *token_response.lock().unwrap() = json!({ "access_token": "access-2" });
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let query = OAuthCallbackQuery {
@@ -1352,7 +1472,7 @@ pub(crate) mod tests {
             error: None,
             iss: Some(issuer.clone()),
         };
-        context.complete_authorization(&query).await.unwrap();
+        context.callback(&directory(&store), &query).await.unwrap();
 
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.oauth_scope.as_deref(), Some("read write"));
@@ -1363,7 +1483,10 @@ pub(crate) mod tests {
             "scope": "   ",
         });
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let query = OAuthCallbackQuery {
@@ -1372,7 +1495,7 @@ pub(crate) mod tests {
             error: None,
             iss: Some(issuer),
         };
-        context.complete_authorization(&query).await.unwrap();
+        context.callback(&directory(&store), &query).await.unwrap();
 
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.oauth_scope.as_deref(), Some("read write"));
@@ -1384,14 +1507,16 @@ pub(crate) mod tests {
         // carries `files:read`. Neither is a scope the resource advertises, so
         // the request names both only if the stored scopes are joined in.
         let (addr, _issuer, _, _, _) = oauth_stub_with_scope(Some("files:write")).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_scope = Some("files:read".to_string());
         store.insert_mcp_server(&server).await.unwrap();
 
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1404,15 +1529,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_iss_mismatch_is_rejected_and_stores_no_tokens() {
         let (addr, _issuer, _, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         store
             .insert_mcp_server(&test_server(&format!("http://{addr}/mcp")))
             .await
             .unwrap();
 
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let state = state_from_url(&authorize_url);
@@ -1424,7 +1551,7 @@ pub(crate) mod tests {
             iss: Some("http://evil.example".to_string()),
         };
         assert!(matches!(
-            context.complete_authorization(&query).await,
+            context.callback(&directory(&store), &query).await,
             Err(McpOAuthError::IssuerMismatch)
         ));
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
@@ -1435,15 +1562,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_missing_iss_is_rejected_when_the_server_requires_it() {
         let (addr, _issuer, _, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         store
             .insert_mcp_server(&test_server(&format!("http://{addr}/mcp")))
             .await
             .unwrap();
 
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let state = state_from_url(&authorize_url);
@@ -1455,7 +1584,7 @@ pub(crate) mod tests {
             iss: None,
         };
         assert!(matches!(
-            context.complete_authorization(&query).await,
+            context.callback(&directory(&store), &query).await,
             Err(McpOAuthError::MissingIss)
         ));
     }
@@ -1463,8 +1592,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refresh_uses_and_rotates_the_stored_refresh_token() {
         let (addr, _issuer, token_response, token_requests, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_refresh_token = Some("old-refresh".to_string());
         store.insert_mcp_server(&server).await.unwrap();
@@ -1474,7 +1602,7 @@ pub(crate) mod tests {
             "refresh_token": "new-refresh",
             "expires_in": 120,
         });
-        context.refresh_mcp_token("srv").await.unwrap();
+        context.refresh_mcp_token(&store, "srv").await.unwrap();
 
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.oauth_access_token.as_deref(), Some("new-access"));
@@ -1502,15 +1630,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refresh_without_a_new_expiry_keeps_the_stored_one() {
         let (addr, _issuer, token_response, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_refresh_token = Some("old-refresh".to_string());
         server.oauth_expires_at_secs = Some(1_800_000_100);
         store.insert_mcp_server(&server).await.unwrap();
 
         *token_response.lock().unwrap() = json!({ "access_token": "new-access" });
-        context.refresh_mcp_token("srv").await.unwrap();
+        context.refresh_mcp_token(&store, "srv").await.unwrap();
 
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.oauth_access_token.as_deref(), Some("new-access"));
@@ -1520,8 +1647,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refresh_keeps_the_stored_scope_unless_the_response_names_one() {
         let (addr, _issuer, token_response, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_refresh_token = Some("old-refresh".to_string());
         server.oauth_scope = Some("files:read".to_string());
@@ -1530,7 +1656,7 @@ pub(crate) mod tests {
         // RFC 6749 section 5.1: a response with no `scope` grants the same
         // scope as the request, which a refresh carries none of.
         *token_response.lock().unwrap() = json!({ "access_token": "access-1" });
-        context.refresh_mcp_token("srv").await.unwrap();
+        context.refresh_mcp_token(&store, "srv").await.unwrap();
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.oauth_scope.as_deref(), Some("files:read"));
 
@@ -1538,7 +1664,7 @@ pub(crate) mod tests {
             "access_token": "access-2",
             "scope": "files:read files:write",
         });
-        context.refresh_mcp_token("srv").await.unwrap();
+        context.refresh_mcp_token(&store, "srv").await.unwrap();
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(
             stored.oauth_scope.as_deref(),
@@ -1550,7 +1676,7 @@ pub(crate) mod tests {
             "access_token": "access-3",
             "scope": "  ",
         });
-        context.refresh_mcp_token("srv").await.unwrap();
+        context.refresh_mcp_token(&store, "srv").await.unwrap();
         let stored = store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(
             stored.oauth_scope.as_deref(),
@@ -1561,15 +1687,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refresh_without_a_stored_refresh_token_asks_to_reauthorize() {
         let (addr, _issuer, _, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         store
             .insert_mcp_server(&test_server(&format!("http://{addr}/mcp")))
             .await
             .unwrap();
 
         assert!(matches!(
-            context.refresh_mcp_token("srv").await,
+            context.refresh_mcp_token(&store, "srv").await,
             Err(McpOAuthError::NoRefreshToken)
         ));
     }
@@ -1577,15 +1702,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_blank_client_id_is_refused() {
         let (addr, _issuer, _, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_client_id = Some("   ".to_string());
         store.insert_mcp_server(&server).await.unwrap();
 
         assert!(matches!(
             context
-                .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+                .start_authorization(
+                    store.team_id(),
+                    &store.load_mcp_server("srv").await.unwrap().unwrap()
+                )
                 .await,
             Err(McpOAuthError::ClientIdRequired)
         ));
@@ -1594,14 +1721,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_confidential_client_sends_basic_auth_on_the_token_exchange() {
         let (addr, issuer, _, _, token_authorizations) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_client_secret = Some("secret".to_string());
         store.insert_mcp_server(&server).await.unwrap();
 
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let query = OAuthCallbackQuery {
@@ -1610,7 +1739,7 @@ pub(crate) mod tests {
             error: None,
             iss: Some(issuer),
         };
-        context.complete_authorization(&query).await.unwrap();
+        context.callback(&directory(&store), &query).await.unwrap();
 
         let authorizations = token_authorizations.lock().unwrap();
         assert_eq!(authorizations.len(), 1);
@@ -1621,78 +1750,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn env_var_client_credentials_resolve_before_they_are_sent() {
-        let id_var = "BOSUN_TEST_MCP_CLIENT_ID";
-        let secret_var = "BOSUN_TEST_MCP_CLIENT_SECRET";
+    async fn a_stored_env_client_id_is_never_read_from_the_environment() {
+        let var = "BOSUN_TEST_MCP_STORED_ENV_CLIENT_ID";
         unsafe {
-            std::env::set_var(id_var, "resolved-id");
-            std::env::set_var(secret_var, "resolved-secret");
+            std::env::set_var(var, "marker-from-env");
         }
-        let (addr, issuer, _, _, token_authorizations) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
-        let mut server = test_server(&format!("http://{addr}/mcp"));
-        server.oauth_client_id = Some(format!("env:{id_var}"));
-        server.oauth_client_secret = Some(format!("env:{secret_var}"));
-        store.insert_mcp_server(&server).await.unwrap();
-
-        let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(query_value(&authorize_url, "client_id"), "resolved-id");
-        let query = OAuthCallbackQuery {
-            code: Some("stub-code".to_string()),
-            state: Some(state_from_url(&authorize_url)),
-            error: None,
-            iss: Some(issuer),
-        };
-        context.complete_authorization(&query).await.unwrap();
-
-        let authorizations = token_authorizations.lock().unwrap();
-        let expected = format!("Basic {}", standard_base64(b"resolved-id:resolved-secret"));
-        assert_eq!(authorizations[0].as_deref(), Some(expected.as_str()));
-    }
-
-    #[tokio::test]
-    async fn a_missing_env_var_client_id_is_named_in_the_error() {
-        let var = "BOSUN_TEST_MCP_MISSING_CLIENT_ID";
         let (addr, _issuer, _, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
+        // A row stored before the API refused the `env:` form.
         server.oauth_client_id = Some(format!("env:{var}"));
         store.insert_mcp_server(&server).await.unwrap();
 
-        // The variable must be absent for the error to be the one asserted.
-        unsafe {
-            std::env::remove_var(var);
-        }
+        let started = context
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
+            .await;
+
         assert!(matches!(
-            context
-                .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
-                .await,
-            Err(McpOAuthError::MissingEnvVar { var }) if var == "BOSUN_TEST_MCP_MISSING_CLIENT_ID"
+            started,
+            Err(McpOAuthError::CredentialEnvNotAllowed {
+                field: "oauth_client_id"
+            })
         ));
     }
 
     #[tokio::test]
-    async fn a_missing_env_var_client_secret_is_named_in_the_error() {
-        let var = "BOSUN_TEST_MCP_MISSING_CLIENT_SECRET";
-        let (addr, issuer, _, _, _) = oauth_stub().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+    async fn a_stored_env_client_secret_is_never_read_from_the_environment() {
+        let var = "BOSUN_TEST_MCP_STORED_ENV_CLIENT_SECRET";
+        unsafe {
+            std::env::set_var(var, "marker-from-env");
+        }
+        let (addr, issuer, _, token_requests, token_authorizations) = oauth_stub().await;
+        let (context, store) = context().await;
         let mut server = test_server(&format!("http://{addr}/mcp"));
         server.oauth_client_secret = Some(format!("env:{var}"));
         store.insert_mcp_server(&server).await.unwrap();
-        unsafe {
-            std::env::remove_var(var);
-        }
 
-        // The client id resolves, because the flow starts with it; the secret
-        // only reaches the token request, which fails on the missing variable.
+        // The literal client id starts the flow; the secret is only read for
+        // the token request, which is refused before it is sent.
         let authorize_url = context
-            .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+            .start_authorization(
+                store.team_id(),
+                &store.load_mcp_server("srv").await.unwrap().unwrap(),
+            )
             .await
             .unwrap();
         let query = OAuthCallbackQuery {
@@ -1701,17 +1804,20 @@ pub(crate) mod tests {
             error: None,
             iss: Some(issuer),
         };
+
         assert!(matches!(
-            context.complete_authorization(&query).await,
-            Err(McpOAuthError::MissingEnvVar { var })
-                if var == "BOSUN_TEST_MCP_MISSING_CLIENT_SECRET"
+            context.callback(&directory(&store), &query).await,
+            Err(McpOAuthError::CredentialEnvNotAllowed {
+                field: "oauth_client_secret"
+            })
         ));
+        assert!(token_requests.lock().unwrap().is_empty());
+        assert!(token_authorizations.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn pending_authorize_returns_a_live_flow_and_ignores_an_expired_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (context, _) = context(&dir).await;
+        let (context, _store) = context().await;
         let now = bosun_common::time::unix_secs(SystemTime::now());
         let stale = now - PENDING_FLOW_TTL_SECS - 1;
         context
@@ -1719,21 +1825,25 @@ pub(crate) mod tests {
             .await;
 
         // A flow that has expired cannot complete, so it is not returned.
-        assert!(context.pending_authorize("srv").await.is_none());
+        assert!(context.pending_authorize(&team_a(), "srv").await.is_none());
 
         context
             .insert_pending("fresh".to_string(), pending_flow(now))
             .await;
-        let pending = context.pending_authorize("srv").await.unwrap();
+        let pending = context.pending_authorize(&team_a(), "srv").await.unwrap();
         assert_eq!(pending.url, "https://issuer.example/authorize");
         assert_eq!(pending.scope, "files:read");
-        assert!(context.pending_authorize("other").await.is_none());
+        assert!(
+            context
+                .pending_authorize(&team_a(), "other")
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn a_pending_flow_older_than_the_ttl_is_not_returned() {
-        let dir = tempfile::tempdir().unwrap();
-        let (context, _) = context(&dir).await;
+        let (context, _store) = context().await;
         let stale = bosun_common::time::unix_secs(SystemTime::now()) - PENDING_FLOW_TTL_SECS - 1;
         let now = bosun_common::time::unix_secs(SystemTime::now());
         context
@@ -1760,8 +1870,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_second_flow_for_one_server_replaces_the_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let (context, _) = context(&dir).await;
+        let (context, _store) = context().await;
         let now = bosun_common::time::unix_secs(SystemTime::now());
         context
             .insert_pending("first".to_string(), pending_flow(now))
@@ -1779,14 +1888,28 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_second_flow_for_a_different_server_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let (context, _) = context(&dir).await;
+        let (context, _store) = context().await;
         let now = bosun_common::time::unix_secs(SystemTime::now());
         context
             .insert_pending("first".to_string(), pending_flow(now))
             .await;
         let mut other = pending_flow(now);
         other.server_name = "other".to_string();
+        context.insert_pending("second".to_string(), other).await;
+
+        let pending = context.pending.read().await;
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn flows_for_one_server_name_in_two_teams_are_both_kept() {
+        let (context, _store) = context().await;
+        let now = bosun_common::time::unix_secs(SystemTime::now());
+        context
+            .insert_pending("first".to_string(), pending_flow(now))
+            .await;
+        let mut other = pending_flow(now);
+        other.team = TeamId::trusted("team-b".to_string()).unwrap();
         context.insert_pending("second".to_string(), other).await;
 
         let pending = context.pending.read().await;
@@ -1870,8 +1993,7 @@ pub(crate) mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let dir = tempfile::tempdir().unwrap();
-        let (context, store) = context(&dir).await;
+        let (context, store) = context().await;
         store
             .insert_mcp_server(&test_server(&format!("http://{addr}/mcp")))
             .await
@@ -1879,7 +2001,10 @@ pub(crate) mod tests {
 
         assert!(matches!(
             context
-                .start_authorization(&store.load_mcp_server("srv").await.unwrap().unwrap())
+                .start_authorization(
+                    store.team_id(),
+                    &store.load_mcp_server("srv").await.unwrap().unwrap()
+                )
                 .await,
             Err(McpOAuthError::PkceUnsupported)
         ));

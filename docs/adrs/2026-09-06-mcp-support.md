@@ -73,3 +73,7 @@ This decision adds MCP support: Bosun acts as an MCP client for HTTP servers, an
 - A server needs prompts, resources, sampling, elicitation, or roots; each needs its capability declared and its result mapped.
 - The model needs image or audio MCP content, which needs provider adapters that carry those blocks.
 - Serving Bosun to other MCP clients becomes useful, which is its own surface.
+
+## Notes
+
+- 2026-12-06: MCP credentials are no longer `env:VAR`. Teams enter them, and every team shares the control plane's environment, so a team could name the master key's variable and receive its value at an MCP server it controls. The API refuses a `bearer_token`, `oauth_client_id` or `oauth_client_secret` that starts with `env:` with `credential_env_not_allowed`, and a stored one is never resolved at connect. See `2026-12-06-team-model-keys-sealed-at-rest.md`.

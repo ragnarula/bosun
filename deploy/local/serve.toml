@@ -13,14 +13,12 @@ oauth_redirect_uri = "http://192.168.1.18:8090/oauth/callback"
 [models.opus]
 provider = "anthropic"
 name = "claude-opus-5-5"
-api_key = "env:ANTHROPIC_API_KEY"
 price_input_per_mtok = 4
 price_output_per_mtok = 20
 
 [models.sonnet]
 provider = "anthropic"
 name = "claude-sonnet-5-5"
-api_key = "env:ANTHROPIC_API_KEY"
 price_input_per_mtok = 2
 price_output_per_mtok = 10
 

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -10,7 +11,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CrewView, Item } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { stubFetch, type Call } from "../testing/fakeFetch";
-import { member, noDecisions, testPlatform } from "../testing/fixtures";
+import {
+  testAccount,
+  member,
+  noDecisions,
+  testPlatform,
+} from "../testing/fixtures";
 import { Composer } from "./Composer";
 
 const question = {
@@ -51,7 +57,9 @@ const onSend = vi.fn();
 function renderComposer(asking = false) {
   render(
     <PlatformContext value={testPlatform}>
-      <Composer crew={crewOf(asking)} onSend={onSend} />
+      <AccountContext value={testAccount}>
+        <Composer crew={crewOf(asking)} onSend={onSend} />
+      </AccountContext>
     </PlatformContext>,
   );
 }

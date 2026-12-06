@@ -45,7 +45,7 @@ const pullRequest = {
  * files session are answered here, and each request is recorded. */
 async function interceptEdits(page: Page) {
   const sent: { method: string; path: string; body: unknown }[] = [];
-  const prefix = `/api/v1/sessions/${SESSION}/`;
+  const prefix = `/api/v1/teams/team-a/sessions/${SESSION}/`;
   await page.route(
     (url) =>
       url.pathname.startsWith(prefix) &&

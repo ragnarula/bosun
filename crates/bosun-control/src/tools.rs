@@ -20,8 +20,9 @@ use bosun_common::tool::ToolOp;
 use bosun_common::tool::read_tool_frame;
 use bosun_common::tool::write_tool_frame;
 use bosun_common::tunnel::LogicalStream;
-use bosun_store::store::Store;
 use bosun_store::store::StoreError;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -39,7 +40,7 @@ use crate::tunnel::TunnelRegistry;
 /// session's in-process executor.
 pub struct TunnelToolExecutor {
     pub tunnels: Arc<TunnelRegistry>,
-    pub store: Store,
+    pub store: TeamStore,
     /// Marked stale when a call may have changed the session's working copy.
     pub git_states: Arc<GitStateCache>,
 }
@@ -65,7 +66,9 @@ impl ToolExecutor for TunnelToolExecutor {
                     .await
                     .ok()
                     .flatten()
-                    .map(|session| git_states.agent_change_guard(WorkingCopy::of(&session)))
+                    .map(|session| {
+                        git_states.agent_change_guard(WorkingCopy::of(store.team_id(), &session))
+                    })
             } else {
                 None
             };
@@ -108,7 +111,7 @@ impl ToolExecutor for TunnelToolExecutor {
 /// `git_state`. A shell run's output is dropped.
 pub async fn call_executor(
     tunnels: &TunnelRegistry,
-    store: &Store,
+    store: &TeamStore,
     session_id: &str,
     name: &str,
     args: &Value,
@@ -141,7 +144,7 @@ const CONTROL_PLANE_SECRET_TOOLS: &[&str] = &["shell", "git_push"];
 #[allow(clippy::too_many_arguments)] // `secret_tools` says which caller this is
 async fn call_tool(
     tunnels: &TunnelRegistry,
-    store: &Store,
+    store: &TeamStore,
     session_id: &str,
     run_id: &str,
     name: &str,
@@ -175,7 +178,7 @@ async fn call_tool(
         SecretEnv::default()
     };
     let node = resolve_session_node(store, session_id).await?;
-    let mut conn = open_connection(tunnels, &node, session_id).await?;
+    let mut conn = open_connection(tunnels, store.team_id(), &node, session_id).await?;
     write_tool_frame(
         &mut conn,
         &ToolOp::Call {
@@ -275,7 +278,10 @@ async fn call_tool(
 /// The values of the secrets a call names in `secrets`, each use
 /// counted, or the reason the call is refused: the argument is not a list of
 /// names, or a name has no stored secret.
-async fn resolve_secrets(store: &Store, args: &Value) -> anyhow::Result<Result<SecretEnv, String>> {
+async fn resolve_secrets(
+    store: &TeamStore,
+    args: &Value,
+) -> anyhow::Result<Result<SecretEnv, String>> {
     let names: Vec<String> = match args.get("secrets") {
         None | Some(Value::Null) => return Ok(Ok(SecretEnv::default())),
         Some(Value::Array(items)) => {
@@ -305,12 +311,12 @@ async fn resolve_secrets(store: &Store, args: &Value) -> anyhow::Result<Result<S
 
 async fn cancel_tool(
     tunnels: &TunnelRegistry,
-    store: &Store,
+    store: &TeamStore,
     session_id: &str,
     run_id: &str,
 ) -> anyhow::Result<()> {
     let node = resolve_session_node(store, session_id).await?;
-    let mut conn = open_connection(tunnels, &node, session_id).await?;
+    let mut conn = open_connection(tunnels, store.team_id(), &node, session_id).await?;
     write_tool_frame(
         &mut conn,
         &ToolOp::Cancel {
@@ -332,11 +338,12 @@ async fn cancel_tool(
 /// permission too.
 pub async fn set_executor_permission(
     tunnels: &TunnelRegistry,
+    team_id: &TeamId,
     node: &str,
     session_id: &str,
     permission: Permission,
 ) -> anyhow::Result<()> {
-    let mut conn = open_connection(tunnels, node, session_id).await?;
+    let mut conn = open_connection(tunnels, team_id, node, session_id).await?;
     write_tool_frame(&mut conn, &ToolOp::SetPermission { permission })
         .await
         .context("failed to send the permission request")?;
@@ -355,7 +362,7 @@ pub async fn set_executor_permission(
 
 /// Resolves the node a session runs on from the store. The session row is the
 /// control plane's record of where the session's executor lives.
-async fn resolve_session_node(store: &Store, session_id: &str) -> anyhow::Result<String> {
+async fn resolve_session_node(store: &TeamStore, session_id: &str) -> anyhow::Result<String> {
     let session = store
         .get_session(session_id)
         .await
@@ -364,13 +371,15 @@ async fn resolve_session_node(store: &Store, session_id: &str) -> anyhow::Result
     Ok(session.node)
 }
 
-/// Opens a logical connection on the session's node tunnel.
+/// Opens a logical connection on the session's node tunnel. `team_id` is the
+/// session's team: a node of another team with the same name is never used.
 async fn open_connection(
     tunnels: &TunnelRegistry,
+    team_id: &TeamId,
     node: &str,
     session_id: &str,
 ) -> anyhow::Result<LogicalStream> {
-    match tunnels.open(node, session_id).await {
+    match tunnels.open(team_id, node, session_id).await {
         Ok(stream) => Ok(stream),
         Err(TunnelError::NoTunnel { .. }) | Err(TunnelError::TunnelClosed { .. }) => {
             debug!(
@@ -390,11 +399,13 @@ mod tests {
     use bosun_common::session::Session;
     use bosun_common::session::SessionState;
     use bosun_common::tunnel::Tunnel;
-    use bosun_store::store::Store;
-    use tempfile::tempdir;
+    use bosun_store::testing::TEST_USER;
+    use bosun_store::testing::TestStore;
+    use bosun_store::testing::test_store;
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::api::tests::test_team;
     use crate::git_state_cache::Freshness;
     use crate::git_state_cache::MIN_READ_INTERVAL;
     use crate::git_state_cache::tests::git_read;
@@ -409,6 +420,7 @@ mod tests {
         String,
         Arc<Mutex<Vec<String>>>,
         Arc<Mutex<Vec<Permission>>>,
+        TestStore,
     ) {
         let (cp_side, node_side) = tokio::io::duplex(1 << 20);
         let (cp_tunnel, _) = Tunnel::new(cp_side);
@@ -416,32 +428,34 @@ mod tests {
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let node = "node-1".to_string();
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         store
-            .create_session(&Session {
-                id: session_id.clone(),
-                node: node.clone(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/work".into(),
-                model: "mock".into(),
-                persona: None,
-                parent_id: None,
-                owner_id: session_id.clone(),
-                permission: Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::WaitingForInput,
-                interrupt_cause: None,
-                created_at_secs: 1_700_000_000,
-                prompt: None,
-                summary: None,
-            })
+            .create_session(
+                &Session {
+                    id: session_id.clone(),
+                    node: node.clone(),
+                    repo_url: None,
+                    git_ref: None,
+                    dir: "/work".into(),
+                    model: "mock".into(),
+                    persona: None,
+                    parent_id: None,
+                    owner_id: session_id.clone(),
+                    permission: Permission::ReadWrite,
+                    allowed_tools: "*".into(),
+                    mcp_servers: "".into(),
+                    state: SessionState::WaitingForInput,
+                    interrupt_cause: None,
+                    created_at_secs: 1_700_000_000,
+                    prompt: None,
+                    summary: None,
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         let tunnels = TunnelRegistry::new();
-        tunnels.register(&node, cp_tunnel);
+        tunnels.register(store.team_id(), &node, cp_tunnel);
 
         let cancels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let permissions: Arc<Mutex<Vec<Permission>>> = Arc::new(Mutex::new(Vec::new()));
@@ -534,13 +548,14 @@ mod tests {
         (
             TunnelToolExecutor {
                 tunnels: Arc::new(tunnels),
-                store,
+                store: store.clone(),
                 git_states: Arc::default(),
             },
             session_id,
             node,
             cancels,
             permissions,
+            store,
         )
     }
 
@@ -548,8 +563,9 @@ mod tests {
     /// again once the interval has passed after a call to `tool` with
     /// `args`, which is dropped if it has not answered within 200 ms.
     async fn a_call_marks_the_git_state_stale(tool: &str, args: Value) -> bool {
-        let (executor, session_id, node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, node, _cancels, _permissions, store) = stub_node().await;
         let copy = WorkingCopy {
+            team: store.team_id().clone(),
             node,
             dir: "/work".into(),
         };
@@ -602,7 +618,7 @@ mod tests {
 
     #[tokio::test]
     async fn call_dispatches_json_tools() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         let outcome = executor
@@ -622,7 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn call_streams_shell_output() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel();
 
         let outcome = executor
@@ -650,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_shell_call_sends_the_values_of_the_secrets_it_names() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         executor
             .store
             .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
@@ -680,7 +696,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_control_planes_push_gets_the_secrets_it_names() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         executor
             .store
             .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
@@ -715,7 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_secret_fails_the_call_before_it_reaches_the_node() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         let outcome = executor
@@ -746,7 +762,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_secrets_argument_that_is_not_a_list_of_names_fails_the_call() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         for secrets in [json!("GITHUB_TOKEN"), json!([1])] {
@@ -771,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn call_reports_an_error_reply_as_a_tool_error_outcome() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         let outcome = executor
@@ -794,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_spilled_reply_becomes_a_file_and_preview_result() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         let outcome = executor
@@ -833,7 +849,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_nonzero_exit_code_marks_the_outcome_as_error() {
-        let (executor, session_id, _node, _cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, _cancels, _permissions, _store) = stub_node().await;
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         let outcome = executor
@@ -856,7 +872,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_sends_a_cancel_operation() {
-        let (executor, session_id, _node, cancels, _permissions) = stub_node().await;
+        let (executor, session_id, _node, cancels, _permissions, _store) = stub_node().await;
 
         executor.cancel(session_id, "run-9".into()).await.unwrap();
 
@@ -868,11 +884,17 @@ mod tests {
 
     #[tokio::test]
     async fn set_executor_permission_sends_the_permission_operation() {
-        let (executor, session_id, node, _cancels, permissions) = stub_node().await;
+        let (executor, session_id, node, _cancels, permissions, _store) = stub_node().await;
 
-        set_executor_permission(&executor.tunnels, &node, &session_id, Permission::ReadOnly)
-            .await
-            .unwrap();
+        set_executor_permission(
+            &executor.tunnels,
+            executor.store.team_id(),
+            &node,
+            &session_id,
+            Permission::ReadOnly,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             *permissions.lock().unwrap(),
@@ -887,7 +909,7 @@ mod tests {
         let (cp_tunnel, _) = Tunnel::new(cp_side);
         let (node_tunnel, mut opens) = Tunnel::new(node_side);
         let tunnels = TunnelRegistry::new();
-        tunnels.register("node-1", cp_tunnel);
+        tunnels.register(&test_team(), "node-1", cp_tunnel);
         tokio::spawn(async move {
             while let Some(event) = opens.recv().await {
                 let tunnel = node_tunnel.clone();
@@ -907,9 +929,15 @@ mod tests {
             }
         });
 
-        let error = set_executor_permission(&tunnels, "node-1", "ghost", Permission::ReadOnly)
-            .await
-            .expect_err("an error reply must fail the permission change");
+        let error = set_executor_permission(
+            &tunnels,
+            &test_team(),
+            "node-1",
+            "ghost",
+            Permission::ReadOnly,
+        )
+        .await
+        .expect_err("an error reply must fail the permission change");
         assert!(
             error.to_string().contains("no such session"),
             "the error names the executor's reason: {error}"
@@ -918,34 +946,36 @@ mod tests {
 
     #[tokio::test]
     async fn call_reports_a_missing_node_tunnel_as_no_live_tunnel() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let session_id = uuid::Uuid::new_v4().to_string();
         store
-            .create_session(&Session {
-                id: session_id.clone(),
-                node: "node-down".into(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/work".into(),
-                model: "mock".into(),
-                persona: None,
-                parent_id: None,
-                owner_id: session_id.clone(),
-                permission: Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::WaitingForInput,
-                interrupt_cause: None,
-                created_at_secs: 1_700_000_000,
-                prompt: None,
-                summary: None,
-            })
+            .create_session(
+                &Session {
+                    id: session_id.clone(),
+                    node: "node-down".into(),
+                    repo_url: None,
+                    git_ref: None,
+                    dir: "/work".into(),
+                    model: "mock".into(),
+                    persona: None,
+                    parent_id: None,
+                    owner_id: session_id.clone(),
+                    permission: Permission::ReadWrite,
+                    allowed_tools: "*".into(),
+                    mcp_servers: "".into(),
+                    state: SessionState::WaitingForInput,
+                    interrupt_cause: None,
+                    created_at_secs: 1_700_000_000,
+                    prompt: None,
+                    summary: None,
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         let executor = TunnelToolExecutor {
             tunnels: Arc::new(TunnelRegistry::new()),
-            store,
+            store: store.clone(),
             git_states: Arc::default(),
         };
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();

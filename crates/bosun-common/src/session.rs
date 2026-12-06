@@ -433,6 +433,15 @@ pub enum Event {
     Warning {
         text: String,
     },
+    /// A failure the loop reported to the user. `code` names the failure for
+    /// a client to branch on, as an API error's code does: a turn that could
+    /// not call the model because the team has no key for its provider has
+    /// `provider_key_missing`.
+    Error {
+        at_ms: Option<u64>,
+        code: String,
+        text: String,
+    },
     /// A decision recorded or changed: the whole record as it stands now.
     Decision {
         at_ms: Option<u64>,
@@ -453,6 +462,7 @@ impl Event {
             | Event::Persona { at_ms, .. }
             | Event::ModelCall { at_ms, .. }
             | Event::Todos { at_ms, .. }
+            | Event::Error { at_ms, .. }
             | Event::Decision { at_ms, .. } => *at_ms,
             Event::Activity { at_ms, .. } => Some(*at_ms),
             Event::Warning { .. } => None,

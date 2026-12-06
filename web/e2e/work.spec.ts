@@ -12,7 +12,7 @@ test("starting work on any free machine posts no node and opens the session", as
   page,
 }) => {
   const posted: unknown[] = [];
-  await page.route("**/api/v1/sessions", async (route) => {
+  await page.route("**/api/v1/teams/*/sessions", async (route) => {
     if (route.request().method() !== "POST") return route.fallback();
     posted.push(route.request().postDataJSON());
     await route.fulfill({ json: { id: "started-session" } });

@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useState } from "react";
 import { openStream, type FrameHandlers } from "../api/stream";
 import type { HistoryPage, SessionEventsFrame } from "../api/types";
-import { useApi, usePlatform } from "../platform/context";
+import { useApi } from "../platform/context";
 import { describeEvent } from "./describeEvent";
 import { FollowEnd } from "./FollowEnd";
 import styles from "./LogView.module.css";
@@ -18,7 +18,6 @@ const TAIL_MESSAGES = 50;
 /** Every event of one session, newest last. It holds its own connection to
  * the session's `/events` only while it is shown. */
 export function LogView({ sessionId }: { sessionId: string }) {
-  const platform = usePlatform();
   const api = useApi();
   const [state, dispatch] = useReducer(logReducer, initialLogState);
   const [loading, setLoading] = useState(false);
@@ -38,7 +37,7 @@ export function LogView({ sessionId }: { sessionId: string }) {
       },
       delta: (data) => send({ event: "delta", data }),
     };
-    const url = `${platform.apiBase().replace(/\/+$/, "")}/api/v1/sessions/${id}/events`;
+    const url = api.url(`/sessions/${id}/events`);
     const stream = openStream<SessionEventsFrame>(
       () =>
         lastSeq === undefined
@@ -47,7 +46,7 @@ export function LogView({ sessionId }: { sessionId: string }) {
       handlers,
     );
     return () => stream.close();
-  }, [platform, id]);
+  }, [api, id]);
 
   async function loadEarlier() {
     const before = state.events[0]?.seq;

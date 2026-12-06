@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -18,7 +19,7 @@ import type {
 import { useChanges } from "../data/queries";
 import { PlatformContext } from "../platform/context";
 import { json, stubFetch, type Call } from "../testing/fakeFetch";
-import { member, testPlatform } from "../testing/fixtures";
+import { testAccount, member, testPlatform } from "../testing/fixtures";
 import { EditsView, FileEdit } from "./EditsView";
 
 const changes: SessionChanges = {
@@ -127,9 +128,11 @@ function ReadChanges() {
 function renderView() {
   render(
     <PlatformContext value={testPlatform}>
-      <MemoryRouter>
-        <ReadChanges />
-      </MemoryRouter>
+      <AccountContext value={testAccount}>
+        <MemoryRouter>
+          <ReadChanges />
+        </MemoryRouter>
+      </AccountContext>
     </PlatformContext>,
   );
 }
@@ -269,9 +272,11 @@ describe("EditsView", () => {
     const file = changes.files[0] as ChangedFile;
     const view = (added: number) => (
       <PlatformContext value={testPlatform}>
-        <MemoryRouter>
-          <FileEdit rootId="root" file={{ ...file, added }} />
-        </MemoryRouter>
+        <AccountContext value={testAccount}>
+          <MemoryRouter>
+            <FileEdit rootId="root" file={{ ...file, added }} />
+          </MemoryRouter>
+        </AccountContext>
       </PlatformContext>
     );
     const { rerender } = render(view(88));

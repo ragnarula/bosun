@@ -1,6 +1,6 @@
+import { usePaths } from "../account/account";
 import { Link } from "react-router";
 import type { TreeCard, TreeGroup } from "../api/types";
-import { paths } from "../routes";
 import { groupTrees, memberTitle } from "../shell/sidebarGroups";
 import styles from "./WorkList.module.css";
 
@@ -55,6 +55,7 @@ export function EmptyWork({ title, hint }: { title: string; hint?: string }) {
 }
 
 function WorkRow({ tree, now }: { tree: TreeCard; now: number }) {
+  const paths = usePaths();
   const { done, total } = tree.tasks;
   const title = memberTitle(tree.root);
   const action = ACTIONS[tree.group];

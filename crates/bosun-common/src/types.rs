@@ -41,6 +41,24 @@ pub struct PollRequest {
     pub update_status: UpdateStatus,
 }
 
+/// The body of `POST /node/v1/enrol`: an enrolment token from the team's
+/// Setup, and the name the node enrols under. It has no `Debug`, so its
+/// token cannot reach a log line.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct EnrolRequest {
+    pub token: String,
+    pub node_name: String,
+}
+
+/// The answer to `POST /node/v1/enrol`. The node sends `node_token` as
+/// `Authorization: Bearer` on every later request. It has no `Debug`, so its
+/// token cannot reach a log line.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct EnrolResponse {
+    pub node_token: String,
+    pub team_id: String,
+}
+
 /// The node's update state as of its last poll. The node computes it from the
 /// control plane's version, its own version, its update config, and the
 /// outcome of its last update attempt.
@@ -143,7 +161,7 @@ impl NodeCommand {
 }
 
 /// A demand that a node apply the control plane's version. The control plane
-/// fills in its own version; only the force flag travels from the CLI.
+/// fills in its own version; only the force flag travels from the client.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct NodeUpdateRequest {
     #[serde(default)]
@@ -190,9 +208,9 @@ impl CommandResult {
     }
 }
 
-/// The body of `POST /api/v1/sessions`: a root session on `node`, working on
+/// The body of `POST /api/v1/teams/{team}/sessions`: a root session on `node`, working on
 /// what `source` names.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CreateSessionRequest {
     /// The node the session runs on. With none, the control plane picks the
     /// up node with the fewest sessions that have not stopped. A `dir`
@@ -209,6 +227,19 @@ pub struct CreateSessionRequest {
     /// The MCP servers the session may borrow, by name. Defaults to none.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+}
+
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for CreateSessionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateSessionRequest")
+            .field("node", &self.node)
+            .field("source", &self.source)
+            .field("persona", &self.persona)
+            .field("prompt_len", &self.prompt.as_ref().map(String::len))
+            .field("mcp_servers", &self.mcp_servers)
+            .finish()
+    }
 }
 
 /// What a new session works on: a fresh clone of a repository, or a

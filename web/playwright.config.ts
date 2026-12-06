@@ -9,13 +9,34 @@ if (baseURL === undefined) {
   );
 }
 
+// The checks run signed in as the seeded user, whose token the test passes.
+const token = process.env.BOSUN_SESSION_TOKEN ?? "";
+
 export default defineConfig({
   testDir: "e2e",
   forbidOnly: true,
   reporter: "list",
   // A service worker would keep pages between checks, and Playwright's routes
   // do not see a request a worker answers. `pwa.spec.ts` allows it.
-  use: { baseURL, serviceWorkers: "block" },
+  use: {
+    baseURL,
+    serviceWorkers: "block",
+    storageState: {
+      cookies: [
+        {
+          name: "bosun_session",
+          value: token,
+          domain: new URL(baseURL).hostname,
+          path: "/",
+          expires: -1,
+          httpOnly: true,
+          secure: false,
+          sameSite: "Lax",
+        },
+      ],
+      origins: [],
+    },
+  },
   projects: [
     { name: "phone", use: { ...devices["Pixel 7"] } },
     { name: "laptop", use: { ...devices["Desktop Chrome"] } },

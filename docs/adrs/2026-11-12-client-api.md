@@ -220,3 +220,7 @@ It would also list the routes, but it needs the router wrapped by `aide` or ever
 - Polling Home costs too much, or Home must update at once: add a stream of tree cards.
 - A client is built by someone who needs generated bindings for the routes: add OpenAPI with `aide`.
 - Authentication or a second user arrives: it goes on the `/api/v1` and `/node/v1` prefixes.
+
+## Notes
+
+- 2026-12-06: Every client route that reads or changes team data is under `/api/v1/teams/{team}/` and needs the `bosun_session` cookie: see `2026-12-06-identity-providers-and-invitations.md`. `router` builds the client routes from two tables, `api_routes` and `team_routes`, and `client_routes` lists them for `tests/isolation.rs`. The new error codes are `unauthenticated`, `forbidden`, `team_not_found`, `invitation_required`, `invitation_invalid`, `provider_not_found`, `sign_in_failed`, `provider_unknown`, `provider_key_invalid`, `provider_key_not_found`, `provider_key_missing`, `enrolment_token_invalid`, `node_name_invalid`, `node_name_taken`, `node_not_found` and `credential_env_not_allowed`. The node routes gain `POST /node/v1/enrol`: see `2026-12-06-node-enrolment.md`.

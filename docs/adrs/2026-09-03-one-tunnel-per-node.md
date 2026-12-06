@@ -50,3 +50,7 @@ This supersedes the tunnel sections of `2026-08-21-nodes-dial-out-only.md` (one 
 
 - Sessions move between nodes at runtime, or the control plane must reach a node without a session row.
 - A tool call must survive the tunnel reconnecting mid-request, instead of failing and being retried by the model.
+
+## Notes
+
+- 2026-12-06: `TunnelRegistry` keys tunnels by `(team_id, node)`, and a tool call finds the tunnel by its session's team and node. A tunnel request carries the node token. See `2026-12-06-node-enrolment.md`.

@@ -1,3 +1,4 @@
+import { usePaths } from "../account/account";
 import {
   useEffect,
   useEffectEvent,
@@ -20,7 +21,6 @@ import { usePullRequest } from "../data/queries";
 import { useNow } from "../data/useNow";
 import type { Polled } from "../data/usePoll";
 import { useApi } from "../platform/context";
-import { paths } from "../routes";
 import { useAction } from "../setup/useAction";
 import { StatusDot } from "../shell/StatusDot";
 import { failureText } from "./actions";
@@ -246,6 +246,7 @@ const UNAVAILABLE_TEXT = {
 
 /** The pull request's link, review and checks, or why they cannot be read. */
 function PullRequestFacts({ read }: { read?: BranchPullRequest }) {
+  const paths = usePaths();
   if (read === undefined) return null;
   if (read.unavailable === "no_token") {
     return (

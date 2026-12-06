@@ -1,5 +1,7 @@
 # Node for the local test setup. Fields: docs/developer/config.md.
-cp_url = "http://control:8090"
+# compose.yaml puts the node in the control plane's network, so the control
+# plane is on loopback.
+cp_url = "http://127.0.0.1:8090"
 node_name = "node-1"
 work_dir = "/work"
 browse_roots = ["/work"]

@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +16,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::rejection::PathRejection;
 use axum::extract::rejection::QueryRejection;
+use axum::handler::Handler;
 use axum::http::HeaderMap;
 use axum::http::HeaderValue;
 use axum::http::Method;
@@ -22,28 +25,30 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::middleware::Next;
 use axum::middleware::from_fn;
+use axum::middleware::from_fn_with_state;
 use axum::response::IntoResponse;
 use axum::response::Redirect;
 use axum::response::Response;
 use axum::response::sse::Event as SseEvent;
 use axum::response::sse::KeepAlive;
 use axum::response::sse::Sse;
+use axum::routing::MethodFilter;
+use axum::routing::MethodRouter;
 use axum::routing::any;
 use axum::routing::get;
-use axum::routing::patch;
+use axum::routing::on;
 use axum::routing::post;
-use axum::routing::put;
+use bosun_agent::adapters::ConnectError;
 use bosun_agent::agent_loop::CRASH_FAILURE_TEXT;
 use bosun_agent::agent_loop::LoopEvent;
-use bosun_agent::agent_loop::LoopMailbox;
 use bosun_agent::agent_loop::RESTART_REPORT_TEXT;
 use bosun_agent::agent_loop::author_child_event;
-use bosun_agent::provider::Provider;
 use bosun_common::ask::InvalidAnswers;
 use bosun_common::ask::ReaderAnswer;
 use bosun_common::ask::answer_texts;
 use bosun_common::ask::delivered_text;
 use bosun_common::config::PersonaConfig;
+use bosun_common::config::names_env_var;
 use bosun_common::crew::RootQuestion;
 use bosun_common::crew::SessionWithStatus;
 use bosun_common::crew::SinceYouLeft;
@@ -62,6 +67,7 @@ use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpServer;
 use bosun_common::mcp::McpServerSecret;
+use bosun_common::seal::MasterKey;
 use bosun_common::secrets::MAX_SECRET_NAME_BYTES;
 use bosun_common::secrets::MAX_SECRET_VALUE_BYTES;
 use bosun_common::secrets::MIN_SECRET_VALUE_CHARS;
@@ -86,6 +92,8 @@ use bosun_common::tunnel::Tunnel;
 use bosun_common::types::CommandResult;
 use bosun_common::types::CreateSessionRequest;
 use bosun_common::types::DirListing;
+use bosun_common::types::EnrolRequest;
+use bosun_common::types::EnrolResponse;
 use bosun_common::types::ErrorBody;
 use bosun_common::types::ErrorDetail;
 use bosun_common::types::NodeCommand;
@@ -93,14 +101,20 @@ use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
 use bosun_common::types::SessionSource;
+use bosun_store::nodes::ENROLMENT_TOKEN_SECS;
+use bosun_store::nodes::EnrolledNode;
+use bosun_store::nodes::Enrolment;
 use bosun_store::store::DecisionChatOpen;
 use bosun_store::store::DecisionStateChange;
 use bosun_store::store::EventScope;
 use bosun_store::store::ModelCall;
 use bosun_store::store::RouteAnswer;
 use bosun_store::store::ScopedEvent;
-use bosun_store::store::Store;
 use bosun_store::store::StoreError;
+use bosun_store::team_store::Directory;
+use bosun_store::team_store::ProviderKeyInfo;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
 use futures_util::Stream;
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -116,25 +130,35 @@ use tracing::instrument;
 use tracing::warn;
 
 use crate::commands::CommandQueue;
+use crate::extract::Admin;
 use crate::extract::ApiJson;
 use crate::extract::ApiPath;
 use crate::extract::ApiQuery;
+use crate::extract::AuthenticatedNode;
+use crate::extract::Caller;
+use crate::extract::SignedIn;
+use crate::identity::IdentityProviderSummary;
+use crate::identity::IdentityProviders;
 use crate::loops::AgentRegistry;
 use crate::loops::live_output;
-use crate::mcp_manager::McpManager;
+use crate::mcp_manager::McpManagers;
 use crate::mcp_oauth::McpOAuthContext;
 use crate::mcp_oauth::McpOAuthError;
 use crate::mcp_oauth::OAuthCallbackQuery;
 use crate::registry::NodeHealth;
 use crate::registry::NodeRegistry;
 use crate::registry::least_busy;
+use crate::sign_in::SignIn;
 use crate::skills_repos::GitHubClient;
 use crate::skills_repos::SkillsFetchError;
 use crate::skills_repos::fetch_and_index;
+use crate::team_stores;
 use crate::tools::set_executor_permission;
 use crate::tunnel::TunnelRegistry;
 
 const SPAWN_TIMEOUT_SECS: u64 = 300;
+/// The longest node name, in bytes.
+const MAX_NODE_NAME_BYTES: usize = 64;
 /// How often the events stream polls the store for new durable events, so a
 /// client that joined mid-turn still sees the terminal state quickly.
 pub(crate) const EVENTS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -256,6 +280,10 @@ pub enum ApiError {
     #[error("MCP server URL is not a valid http or https URL")]
     McpServerUrlInvalid,
     #[error(
+        "{field} starts with \"env:\": a team's credentials are used exactly as entered and never read from the control plane's environment, so enter the value itself"
+    )]
+    CredentialEnvNotAllowed { field: &'static str },
+    #[error(
         "secret name {name} is not valid: it starts with A to Z and holds only A to Z, 0 to 9 and _, at most {MAX_SECRET_NAME_BYTES} long"
     )]
     SecretNameInvalid { name: String },
@@ -303,6 +331,40 @@ pub enum ApiError {
     InvalidQuery(#[from] QueryRejection),
     #[error("the tunnel request for node {node} is not an upgrade to bosun-tunnel")]
     TunnelUpgradeRequired { node: String },
+    #[error("sign in first")]
+    Unauthenticated,
+    #[error("the enrolment token is not valid; make a new one in Setup, Machines")]
+    EnrolmentTokenInvalid,
+    #[error(
+        "node name {node} is not valid: it holds 1 to {MAX_NODE_NAME_BYTES} of A to Z, a to z, 0 to 9, ., _ and -"
+    )]
+    NodeNameInvalid { node: String },
+    #[error("the team has a node named {node} already")]
+    NodeNameTaken { node: String },
+    #[error("the team has no node named {node}")]
+    NodeNotFound { node: String },
+    #[error("only a team administrator can do this")]
+    Forbidden,
+    #[error("provider {provider} is not the provider of any configured model")]
+    ProviderUnknown { provider: String },
+    #[error(
+        "a provider key is 1 to {MAX_PROVIDER_KEY_BYTES} bytes long and its label at most {MAX_PROVIDER_KEY_LABEL_CHARS} characters"
+    )]
+    ProviderKeyInvalid,
+    #[error("the team has no key for provider {provider}")]
+    ProviderKeyNotFound { provider: String },
+    #[error("the team has no key for provider {provider}; a team admin can add one in Setup, Keys")]
+    ProviderKeyMissing { provider: String },
+    #[error("team {team} was not found")]
+    TeamNotFound { team: String },
+    #[error("an invitation is needed to create an account")]
+    InvitationRequired,
+    #[error("the invitation is not valid")]
+    InvitationInvalid,
+    #[error("identity provider {provider} is not in service")]
+    ProviderNotFound { provider: String },
+    #[error("sign-in failed: {step}")]
+    SignInFailed { step: String },
     #[error("no route serves {path}")]
     NotFound { path: String },
     #[error("{path} does not take {method}")]
@@ -332,6 +394,9 @@ impl From<StoreError> for ApiError {
             }
             StoreError::McpServerNotFound { name } => ApiError::McpServerNotFound { name },
             StoreError::SecretNotFound { name } => ApiError::SecretNotFound { name },
+            StoreError::ProviderKeyNotFound { provider } => {
+                ApiError::ProviderKeyNotFound { provider }
+            }
             StoreError::PackageRepoMismatch {
                 repo,
                 address,
@@ -363,11 +428,16 @@ impl ApiError {
             | ApiError::ChatModelNotConfigured { .. }
             | ApiError::PushSubscriptionInvalid(_)
             | ApiError::McpServerUrlInvalid
+            | ApiError::CredentialEnvNotAllowed { .. }
             | ApiError::McpServerNameRequired
             | ApiError::McpServerUnavailable { .. }
             | ApiError::McpServerNotOAuth { .. }
             | ApiError::SecretNameInvalid { .. }
+            | ApiError::NodeNameInvalid { .. }
             | ApiError::SecretValueInvalid
+            | ApiError::ProviderUnknown { .. }
+            | ApiError::ProviderKeyInvalid
+            | ApiError::ProviderKeyMissing { .. }
             | ApiError::MessageEmpty
             | ApiError::PathInvalid { .. }
             | ApiError::TitleEmpty
@@ -377,7 +447,13 @@ impl ApiError {
             ApiError::NodeRejected { .. }
             | ApiError::NodeUnreachable { .. }
             | ApiError::PushFailed { .. }
-            | ApiError::GithubFailed { .. } => StatusCode::BAD_GATEWAY,
+            | ApiError::GithubFailed { .. }
+            | ApiError::SignInFailed { .. } => StatusCode::BAD_GATEWAY,
+            ApiError::Unauthenticated => StatusCode::UNAUTHORIZED,
+            ApiError::InvitationRequired
+            | ApiError::InvitationInvalid
+            | ApiError::EnrolmentTokenInvalid
+            | ApiError::Forbidden => StatusCode::FORBIDDEN,
             // The session is real and the request is well formed; its state is
             // what refuses the request. With no node up, the state of the
             // machines refuses it; a 5xx would report a control plane failure.
@@ -395,12 +471,17 @@ impl ApiError {
             | ApiError::NoOrigin { .. }
             | ApiError::NotOnGithub { .. }
             | ApiError::RepoAlreadyExists { .. }
-            | ApiError::McpServerAlreadyExists { .. } => StatusCode::CONFLICT,
+            | ApiError::McpServerAlreadyExists { .. }
+            | ApiError::NodeNameTaken { .. } => StatusCode::CONFLICT,
             ApiError::SessionNotFound { .. }
             | ApiError::DecisionNotFound { .. }
             | ApiError::RepoNotFound { .. }
             | ApiError::McpServerNotFound { .. }
             | ApiError::SecretNotFound { .. }
+            | ApiError::ProviderKeyNotFound { .. }
+            | ApiError::ProviderNotFound { .. }
+            | ApiError::TeamNotFound { .. }
+            | ApiError::NodeNotFound { .. }
             | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             ApiError::McpOAuth(McpOAuthError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -430,7 +511,7 @@ impl ApiError {
 
     /// The variant's name in snake case, which a client branches on. Every
     /// internal failure is `internal`.
-    fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             ApiError::NodeNotUp { .. } => "node_not_up",
             ApiError::NoNodeAvailable => "no_node_available",
@@ -468,6 +549,7 @@ impl ApiError {
             ApiError::McpOAuth(McpOAuthError::Internal(_)) => "internal",
             ApiError::McpOAuth(_) => "mcp_oauth",
             ApiError::McpServerUrlInvalid => "mcp_server_url_invalid",
+            ApiError::CredentialEnvNotAllowed { .. } => "credential_env_not_allowed",
             ApiError::SecretNameInvalid { .. } => "secret_name_invalid",
             ApiError::SecretValueInvalid => "secret_value_invalid",
             ApiError::SecretNotFound { .. } => "secret_not_found",
@@ -488,6 +570,21 @@ impl ApiError {
             ApiError::InvalidPath(_) => "invalid_path",
             ApiError::InvalidQuery(_) => "invalid_query",
             ApiError::TunnelUpgradeRequired { .. } => "tunnel_upgrade_required",
+            ApiError::Unauthenticated => "unauthenticated",
+            ApiError::EnrolmentTokenInvalid => "enrolment_token_invalid",
+            ApiError::NodeNameInvalid { .. } => "node_name_invalid",
+            ApiError::NodeNameTaken { .. } => "node_name_taken",
+            ApiError::NodeNotFound { .. } => "node_not_found",
+            ApiError::Forbidden => "forbidden",
+            ApiError::ProviderUnknown { .. } => "provider_unknown",
+            ApiError::ProviderKeyInvalid => "provider_key_invalid",
+            ApiError::ProviderKeyNotFound { .. } => "provider_key_not_found",
+            ApiError::ProviderKeyMissing { .. } => "provider_key_missing",
+            ApiError::TeamNotFound { .. } => "team_not_found",
+            ApiError::InvitationRequired => "invitation_required",
+            ApiError::InvitationInvalid => "invitation_invalid",
+            ApiError::ProviderNotFound { .. } => "provider_not_found",
+            ApiError::SignInFailed { .. } => "sign_in_failed",
             ApiError::NotFound { .. } => "not_found",
             ApiError::MethodNotAllowed { .. } => "method_not_allowed",
             ApiError::Internal(_) => "internal",
@@ -507,18 +604,12 @@ impl ApiError {
             _ => self.to_string(),
         }
     }
-}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+    /// Logs the error where a route handles it: a server error as an error,
+    /// a refusal as a warning, and an unknown path or method quietly.
+    pub(crate) fn log(&self) {
         let status = self.status();
         let code = self.code();
-        let body = ErrorBody {
-            error: ErrorDetail {
-                code: code.to_string(),
-                message: self.message(),
-            },
-        };
         let quiet = matches!(
             self,
             ApiError::NotFound { .. } | ApiError::MethodNotAllowed { .. }
@@ -532,7 +623,19 @@ impl IntoResponse for ApiError {
         } else {
             tracing::warn!(code, status = status_code, %error, "request refused");
         }
-        (status, Json(body)).into_response()
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.log();
+        let body = ErrorBody {
+            error: ErrorDetail {
+                code: self.code().to_string(),
+                message: self.message(),
+            },
+        };
+        (self.status(), Json(body)).into_response()
     }
 }
 
@@ -540,14 +643,20 @@ pub struct AppState {
     pub registry: Arc<NodeRegistry>,
     pub commands: Arc<CommandQueue>,
     pub tunnels: Arc<TunnelRegistry>,
-    pub store: Store,
+    /// The service tables: users, teams and what signs them in, and the
+    /// push signing key. A handler reaches a team's rows only through
+    /// `Caller`.
+    pub directory: Directory,
+    /// The key each team's key is derived from, for the team's sealed
+    /// values.
+    pub master_key: MasterKey,
 
     /// The GitHub client the skill-repo routes fetch through. Built at boot
     /// from the resolved `github_token` and injected in tests to point at a
     /// stub.
     pub github: GitHubClient,
+    /// The session loops, and the model catalogue they call through.
     pub loops: Arc<AgentRegistry>,
-    pub providers: HashMap<String, Arc<dyn Provider>>,
     /// Configured personas, keyed by persona name.
     pub personas: HashMap<String, PersonaConfig>,
     /// The persona sessions use when a request names none.
@@ -558,22 +667,44 @@ pub struct AppState {
     pub cors_origins: Vec<String>,
     /// How many days a quiet tree stays to review before it is parked.
     pub parked_after_days: u64,
+    /// The identity providers in service.
+    pub identity_providers: IdentityProviders,
+    /// The sign-ins in progress through those providers.
+    pub sign_in: SignIn,
     /// The OAuth flow context the authorize and callback routes use.
     pub mcp_oauth: McpOAuthContext,
-    /// The shared MCP connections: the loops borrow them and the retry route
-    /// asks them for an immediate attempt.
-    pub mcp: Arc<McpManager>,
+    /// The shared MCP connections of every team: the loops borrow them and
+    /// the retry route asks them for an immediate attempt.
+    pub mcp: Arc<McpManagers>,
 }
 
 impl AppState {
+    /// The providers of the configured models, each once.
+    fn model_providers(&self) -> BTreeSet<&str> {
+        self.loops.models.providers()
+    }
+
+    /// Fails with `ProviderKeyMissing` when the team of `store` has no key
+    /// for the provider of `model`, so a session that could never call its
+    /// model is not started.
+    async fn check_model_key(&self, store: &TeamStore, model: &str) -> Result<(), ApiError> {
+        match self.loops.models.check_key(store, model).await {
+            Ok(()) => Ok(()),
+            Err(ConnectError::NoKey { provider }) => Err(ApiError::ProviderKeyMissing { provider }),
+            Err(error) => Err(ApiError::Internal(
+                anyhow::Error::from(error).context("failed to check the team's model key"),
+            )),
+        }
+    }
+
     /// Resolves the persona a session request names, falling back to the
-    /// configured default, and the provider of its model. Resolution is live
-    /// by name, so an unknown persona is a clear error at session start.
-    /// Returns the persona's name, its config, and the model's provider.
+    /// configured default, and checks its model is configured. Resolution
+    /// is live by name, so an unknown persona is a clear error at session
+    /// start. Returns the persona's name and its config.
     fn resolve_persona(
         &self,
         requested: &Option<String>,
-    ) -> Result<(String, &PersonaConfig, Arc<dyn Provider>), ApiError> {
+    ) -> Result<(String, &PersonaConfig), ApiError> {
         let name = match requested {
             Some(name) => name.clone(),
             None => self.default_persona.clone().ok_or(ApiError::NoPersona)?,
@@ -584,13 +715,13 @@ impl AppState {
             .ok_or_else(|| ApiError::PersonaNotFound {
                 persona: name.clone(),
             })?;
-        let provider = self.providers.get(&persona.model).cloned().ok_or_else(|| {
-            ApiError::PersonaModelNotFound {
+        if !self.loops.models.contains(&persona.model) {
+            return Err(ApiError::PersonaModelNotFound {
                 persona: name.clone(),
                 model: persona.model.clone(),
-            }
-        })?;
-        Ok((name, persona, provider))
+            });
+        }
+        Ok((name, persona))
     }
 }
 
@@ -610,7 +741,7 @@ impl AppState {
 /// started yet.
 /// The node a session's work runs on, for a waiter that has to know whether the
 /// node is reachable again before it resumes the session.
-async fn session_node(store: &Store, session_id: &str) -> Option<String> {
+async fn session_node(store: &TeamStore, session_id: &str) -> Option<String> {
     match store.get_session(session_id).await {
         Ok(Some(session)) => Some(session.node),
         Ok(None) => {
@@ -636,8 +767,25 @@ async fn session_node(store: &Store, session_id: &str) -> Option<String> {
 /// plane listening; the bound covers one that is slow, and one that is gone.
 const RESUME_TUNNEL_WAIT: Duration = Duration::from_secs(30);
 
+/// Runs the boot recovery for every team, one team after another.
 pub async fn recover(state: &Arc<AppState>) {
-    let sessions = match state.store.list_sessions().await {
+    let stores = match team_stores(&state.directory, &state.master_key).await {
+        Ok(stores) => stores,
+        Err(error) => {
+            tracing::error!(
+                error = %error.display_chain(),
+                "failed to list teams on recovery"
+            );
+            return;
+        }
+    };
+    for store in &stores {
+        recover_team(state, store).await;
+    }
+}
+
+async fn recover_team(state: &Arc<AppState>, store: &TeamStore) {
+    let sessions = match store.list_sessions().await {
         Ok(sessions) => sessions,
         Err(error) => {
             tracing::error!(
@@ -661,7 +809,7 @@ pub async fn recover(state: &Arc<AppState>) {
     let mut restarted_children = Vec::new();
     let mut crashed_children = Vec::new();
     for session in &sessions {
-        let runnable = state.providers.contains_key(&session.model);
+        let runnable = state.loops.models.contains(&session.model);
         match session.state {
             SessionState::Running if runnable && session.parent_id.is_none() => {
                 info!(
@@ -671,8 +819,7 @@ pub async fn recover(state: &Arc<AppState>) {
                 resuming.push(session.id.clone());
             }
             SessionState::Running if runnable => {
-                if let Err(error) = state
-                    .store
+                if let Err(error) = store
                     .set_state(&session.id, SessionState::WaitingForInput)
                     .await
                 {
@@ -690,8 +837,7 @@ pub async fn recover(state: &Arc<AppState>) {
                 restarted_children.push(session.id.clone());
             }
             SessionState::Running | SessionState::Creating => {
-                if let Err(error) = state
-                    .store
+                if let Err(error) = store
                     .mark_interrupted(&session.id, InterruptCause::Crash)
                     .await
                 {
@@ -715,11 +861,10 @@ pub async fn recover(state: &Arc<AppState>) {
         }
     }
     for session in &sessions {
-        if state.providers.contains_key(&session.model) {
+        if state.loops.models.contains(&session.model) {
             state.loops.start(
                 &session.id,
-                state.store.clone(),
-                state.providers[&session.model].clone(),
+                store.clone(),
                 state.tunnels.clone(),
                 &session.model,
             );
@@ -743,15 +888,16 @@ pub async fn recover(state: &Arc<AppState>) {
     // message, rather than spending the wake on a call that cannot reach it.
     for session_id in &resuming {
         let state = state.clone();
+        let store = store.clone();
         let session_id = session_id.clone();
         tokio::spawn(async move {
-            let Some(node) = session_node(&state.store, &session_id).await else {
+            let Some(node) = session_node(&store, &session_id).await else {
                 return;
             };
             // The tunnel registry holds a node's tunnel only while it is
             // connected, so this is the same reachability the tool path needs.
             let deadline = tokio::time::Instant::now() + RESUME_TUNNEL_WAIT;
-            while !state.tunnels.has_tunnel(&node) {
+            while !state.tunnels.has_tunnel(store.team_id(), &node) {
                 if tokio::time::Instant::now() >= deadline {
                     warn!(
                         session_id = %session_id,
@@ -763,13 +909,13 @@ pub async fn recover(state: &Arc<AppState>) {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            state.loops.resume(&session_id);
+            state.loops.resume(store.team_id(), &session_id);
         });
     }
     for child_id in &restarted_children {
         let _ = author_child_event(
-            &state.store,
-            Some(&*state.loops as &dyn LoopMailbox),
+            store,
+            Some(&*state.loops.mailbox(store.team_id())),
             child_id,
             ChildEventKind::Report,
             RESTART_REPORT_TEXT.to_string(),
@@ -782,8 +928,8 @@ pub async fn recover(state: &Arc<AppState>) {
         // `author_child_event`, which returns Ok for both, so nothing is left
         // to handle here.
         let _ = author_child_event(
-            &state.store,
-            Some(&*state.loops as &dyn LoopMailbox),
+            store,
+            Some(&*state.loops.mailbox(store.team_id())),
             child_id,
             ChildEventKind::Failure,
             CRASH_FAILURE_TEXT.to_string(),
@@ -846,69 +992,13 @@ pub fn oauth_callback_path(redirect_uri: &str) -> Result<String, OauthRedirectUr
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let mut api = Router::new()
-        .route("/push/key", get(push_key))
-        .route(
-            "/push/subscriptions",
-            post(add_push_subscription).delete(remove_push_subscription),
-        )
-        .route("/nodes", get(nodes))
-        .route("/nodes/{name}/dirs", get(dirs))
-        .route("/nodes/{name}/update", post(node_update))
-        .route("/personas", get(personas))
-        .route("/sessions", get(sessions).post(create_session))
-        .route(
-            "/sessions/{id}",
-            get(session_detail)
-                .patch(update_session)
-                .delete(stop_session),
-        )
-        .route("/sessions/{id}/messages", post(add_message))
-        .route("/sessions/{id}/reject", post(reject_ask))
-        .route("/sessions/{id}/fork", post(fork))
-        .route("/sessions/{id}/clear", post(clear))
-        .route("/sessions/{id}/interrupt", post(interrupt))
-        .route("/sessions/{id}/model-calls", get(session_model_calls))
-        .route("/sessions/{id}/events", get(events))
-        .route("/sessions/{id}/events/history", get(history))
-        .route("/sessions/{id}/crew", get(crate::crew::crew))
-        .route("/sessions/{id}/crew/stream", get(crate::crew::crew_stream))
-        .route("/trees", get(trees))
-        .route("/reader", put(set_reader))
-        .route("/reader/since", get(reader_since))
-        .route("/sessions/{id}/decisions", get(session_decisions))
-        .route("/decisions/{id}", patch(update_decision))
-        .route("/decisions/{id}/change", post(change_decision))
-        .route("/decisions/{id}/messages", post(decision_message))
-        .route("/sessions/{id}/changes", get(crate::edits::changes))
-        .route("/sessions/{id}/changes/diff", get(crate::edits::diff))
-        .route(
-            "/sessions/{id}/changes/messages",
-            post(crate::edits::edit_message_route),
-        )
-        .route(
-            "/sessions/{id}/pull-request",
-            get(crate::edits::pull_request).post(crate::edits::open_pull_request),
-        )
-        .route("/sessions/{id}/push", post(crate::edits::push))
-        .route("/skills/repos", get(skill_repos).post(add_skill_repo))
-        .route(
-            "/skills/repos/{repo}",
-            patch(patch_skill_repo).delete(remove_skill_repo),
-        )
-        .route("/skills/repos/{repo}/update", post(update_skill_repo))
-        .route("/mcp/servers", get(mcp_servers).post(add_mcp_server))
-        .route(
-            "/mcp/servers/{name}",
-            patch(update_mcp_server).delete(remove_mcp_server),
-        )
-        .route("/mcp/servers/{name}/authorize", post(authorize_mcp_server))
-        .route("/mcp/servers/{name}/retry", post(retry_mcp_server))
-        .route("/secrets", get(secrets))
-        .route("/secrets/{name}", put(set_secret).delete(remove_secret))
-        .route("/schema.json", get(schema))
+    // A new client route goes in `api_routes` or `team_routes`, not here, so
+    // the isolation tests in `tests/isolation.rs` see it.
+    let mut api = routes_from(api_routes())
+        .nest(TEAM_PREFIX, team_router(state.clone()))
         .fallback(not_found)
-        .method_not_allowed_fallback(method_not_allowed);
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(from_fn(crate::sign_in::refresh_session_cookie));
     // `nest` hands `/api/v1/` to no route of `api`, so it gets its own here.
     let mut api_root = Router::new().route("/api/v1/", any(not_found));
     // Only the client API takes the layer: nodes are not browsers, and the
@@ -924,6 +1014,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         }
     }
     let node = Router::new()
+        .route("/enrol", post(enrol))
         .route("/poll", post(poll))
         .route("/tunnel/{node}", get(tunnel))
         .method_not_allowed_fallback(method_not_allowed);
@@ -947,6 +1038,183 @@ pub fn router(state: Arc<AppState>) -> Router {
         .fallback(not_found_or_front_end)
         .layer(from_fn(add_version_header));
     app.with_state(state)
+}
+
+/// The routes that read or change one team's data, below
+/// `/api/v1/teams/{team}`. Each handler takes `Caller`.
+fn team_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    members_only(routes_from(team_routes()), state)
+}
+
+/// `routes` with a check that the signed-in user is a member of the path's
+/// team before any of them runs.
+fn members_only(routes: Router<Arc<AppState>>, state: Arc<AppState>) -> Router<Arc<AppState>> {
+    routes
+        .route_layer(from_fn_with_state(state, crate::extract::require_member))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+}
+
+/// One client route: its method, its path, and its handler. `router` serves
+/// the routes of `api_routes` and `team_routes` and no other client route, so
+/// `client_routes` lists exactly what it serves.
+struct ClientRoute {
+    method: Method,
+    path: &'static str,
+    endpoint: MethodRouter<Arc<AppState>>,
+}
+
+fn route<H, T>(method: Method, path: &'static str, handler: H) -> ClientRoute
+where
+    H: Handler<T, Arc<AppState>>,
+    T: 'static,
+{
+    let filter = MethodFilter::try_from(method.clone())
+        .unwrap_or_else(|_| panic!("no route can take {method}"));
+    ClientRoute {
+        method,
+        path,
+        endpoint: on(filter, handler),
+    }
+}
+
+fn routes_from(routes: Vec<ClientRoute>) -> Router<Arc<AppState>> {
+    routes.into_iter().fold(Router::new(), |router, route| {
+        router.route(route.path, route.endpoint)
+    })
+}
+
+/// Where the team routes sit below `/api/v1`.
+const TEAM_PREFIX: &str = "/teams/{team}";
+
+/// Every client route `router` serves, as its method and its path template
+/// below `/api/v1`, such as `GET /teams/{team}/sessions/{id}`. The isolation
+/// tests check each one against a caller from another team.
+pub fn client_routes() -> Vec<(Method, String)> {
+    let api = api_routes()
+        .into_iter()
+        .map(|route| (route.method, route.path.to_string()));
+    let team = team_routes()
+        .into_iter()
+        .map(|route| (route.method, format!("{TEAM_PREFIX}{}", route.path)));
+    api.chain(team).collect()
+}
+
+/// The client routes outside a team, below `/api/v1`.
+fn api_routes() -> Vec<ClientRoute> {
+    vec![
+        route(Method::GET, "/push/key", push_key),
+        route(Method::GET, "/personas", personas),
+        route(Method::GET, "/auth/providers", auth_providers),
+        route(Method::GET, "/auth/start/{provider}", crate::sign_in::start),
+        route(
+            Method::GET,
+            "/auth/callback/{provider}",
+            crate::sign_in::callback,
+        ),
+        route(Method::POST, "/auth/signout", crate::sign_in::sign_out),
+        route(Method::GET, "/me", crate::sign_in::me),
+        route(
+            Method::GET,
+            "/invitations/{code}",
+            crate::sign_in::invitation,
+        ),
+        route(Method::GET, "/schema.json", schema),
+    ]
+}
+
+/// The routes below `/api/v1/teams/{team}`.
+fn team_routes() -> Vec<ClientRoute> {
+    vec![
+        route(Method::POST, "/push/subscriptions", add_push_subscription),
+        route(
+            Method::DELETE,
+            "/push/subscriptions",
+            remove_push_subscription,
+        ),
+        route(Method::GET, "/nodes", nodes),
+        route(Method::POST, "/nodes/enrolment", create_enrolment),
+        route(Method::DELETE, "/nodes/{name}", remove_node),
+        route(Method::GET, "/nodes/{name}/dirs", dirs),
+        route(Method::POST, "/nodes/{name}/update", node_update),
+        route(Method::GET, "/sessions", sessions),
+        route(Method::POST, "/sessions", create_session),
+        route(Method::GET, "/sessions/{id}", session_detail),
+        route(Method::PATCH, "/sessions/{id}", update_session),
+        route(Method::DELETE, "/sessions/{id}", stop_session),
+        route(Method::POST, "/sessions/{id}/messages", add_message),
+        route(Method::POST, "/sessions/{id}/reject", reject_ask),
+        route(Method::POST, "/sessions/{id}/fork", fork),
+        route(Method::POST, "/sessions/{id}/clear", clear),
+        route(Method::POST, "/sessions/{id}/interrupt", interrupt),
+        route(
+            Method::GET,
+            "/sessions/{id}/model-calls",
+            session_model_calls,
+        ),
+        route(Method::GET, "/sessions/{id}/events", events),
+        route(Method::GET, "/sessions/{id}/events/history", history),
+        route(Method::GET, "/sessions/{id}/crew", crate::crew::crew),
+        route(
+            Method::GET,
+            "/sessions/{id}/crew/stream",
+            crate::crew::crew_stream,
+        ),
+        route(Method::GET, "/trees", trees),
+        route(Method::PUT, "/reader", set_reader),
+        route(Method::GET, "/reader/since", reader_since),
+        route(Method::GET, "/sessions/{id}/decisions", session_decisions),
+        route(Method::PATCH, "/decisions/{id}", update_decision),
+        route(Method::POST, "/decisions/{id}/change", change_decision),
+        route(Method::POST, "/decisions/{id}/messages", decision_message),
+        route(Method::GET, "/sessions/{id}/changes", crate::edits::changes),
+        route(
+            Method::GET,
+            "/sessions/{id}/changes/diff",
+            crate::edits::diff,
+        ),
+        route(
+            Method::POST,
+            "/sessions/{id}/changes/messages",
+            crate::edits::edit_message_route,
+        ),
+        route(
+            Method::GET,
+            "/sessions/{id}/pull-request",
+            crate::edits::pull_request,
+        ),
+        route(
+            Method::POST,
+            "/sessions/{id}/pull-request",
+            crate::edits::open_pull_request,
+        ),
+        route(Method::POST, "/sessions/{id}/push", crate::edits::push),
+        route(Method::GET, "/skills/repos", skill_repos),
+        route(Method::POST, "/skills/repos", add_skill_repo),
+        route(Method::PATCH, "/skills/repos/{repo}", patch_skill_repo),
+        route(Method::DELETE, "/skills/repos/{repo}", remove_skill_repo),
+        route(
+            Method::POST,
+            "/skills/repos/{repo}/update",
+            update_skill_repo,
+        ),
+        route(Method::GET, "/mcp/servers", mcp_servers),
+        route(Method::POST, "/mcp/servers", add_mcp_server),
+        route(Method::PATCH, "/mcp/servers/{name}", update_mcp_server),
+        route(Method::DELETE, "/mcp/servers/{name}", remove_mcp_server),
+        route(
+            Method::POST,
+            "/mcp/servers/{name}/authorize",
+            authorize_mcp_server,
+        ),
+        route(Method::POST, "/mcp/servers/{name}/retry", retry_mcp_server),
+        route(Method::GET, "/secrets", secrets),
+        route(Method::PUT, "/secrets/{name}", set_secret),
+        route(Method::DELETE, "/secrets/{name}", remove_secret),
+        route(Method::GET, "/keys", provider_keys),
+        route(Method::PUT, "/keys/{provider}", set_provider_key),
+        route(Method::DELETE, "/keys/{provider}", remove_provider_key),
+    ]
 }
 
 /// Puts the control plane's version on every response, so a client learns it
@@ -1001,6 +1269,25 @@ async fn method_not_allowed(method: Method, OriginalUri(uri): OriginalUri) -> Ap
     }
 }
 
+/// The `{id}` segment of a team route's path. The `{team}` segment is
+/// `Caller`'s.
+#[derive(Deserialize)]
+pub(crate) struct IdPath<T> {
+    pub(crate) id: T,
+}
+
+/// The `{name}` segment of a team route's path.
+#[derive(Deserialize)]
+pub(crate) struct NamePath {
+    name: String,
+}
+
+/// The `{repo}` segment of a team route's path.
+#[derive(Deserialize)]
+pub(crate) struct RepoPath {
+    repo: String,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub(crate) struct PushPublicKey {
     public_key: String,
@@ -1012,9 +1299,12 @@ async fn schema() -> Json<serde_json::Value> {
 }
 
 /// The public key a browser subscribes to push notifications with.
-#[instrument(skip(state))]
-async fn push_key(State(state): State<Arc<AppState>>) -> Result<Json<PushPublicKey>, ApiError> {
-    let key = crate::push::PushKey::load(&state.store).await?;
+#[instrument(skip_all, fields(user_id = %signed_in.user_id))]
+async fn push_key(
+    State(state): State<Arc<AppState>>,
+    signed_in: SignedIn,
+) -> Result<Json<PushPublicKey>, ApiError> {
+    let key = crate::push::PushKey::load(&state.directory).await?;
     Ok(Json(PushPublicKey {
         public_key: key.public_key(),
     }))
@@ -1023,9 +1313,9 @@ async fn push_key(State(state): State<Arc<AppState>>) -> Result<Json<PushPublicK
 /// Keeps a browser's push subscription, so it gets the trees' notifications.
 /// The front end's origin becomes the contact the control plane signs each
 /// message with.
-#[instrument(skip_all)]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn add_push_subscription(
-    State(state): State<Arc<AppState>>,
+    caller: Caller,
     headers: HeaderMap,
     ApiJson(body): ApiJson<crate::push::SubscriptionBody>,
 ) -> Result<StatusCode, ApiError> {
@@ -1034,7 +1324,10 @@ async fn add_push_subscription(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     let subscription = crate::push::subscription(body, origin)?;
-    state.store.add_push_subscription(&subscription).await?;
+    caller
+        .store
+        .add_push_subscription(&caller.user_id, &subscription)
+        .await?;
     tracing::info!(origin = %subscription.origin, "push subscription added");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1044,75 +1337,234 @@ pub(crate) struct PushEndpoint {
     endpoint: String,
 }
 
-/// Forgets a browser's push subscription. Forgetting one that is not kept
-/// succeeds too: the browser has no subscription here either way.
-#[instrument(skip_all)]
+/// Forgets the caller's push subscription for a browser. Forgetting one that
+/// is not kept, or that another member added, succeeds too and removes
+/// nothing.
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn remove_push_subscription(
-    State(state): State<Arc<AppState>>,
+    caller: Caller,
     ApiJson(body): ApiJson<PushEndpoint>,
 ) -> Result<StatusCode, ApiError> {
-    state.store.remove_push_subscription(&body.endpoint).await?;
+    caller
+        .store
+        .remove_push_subscription(&caller.user_id, &body.endpoint)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The answer to `POST /api/v1/teams/{team}/nodes/enrolment`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub(crate) struct NodeEnrolment {
+    /// The enrolment token. It is shown once: the store keeps only its hash.
+    token: String,
+    expires_at_secs: i64,
+    /// The command that enrols a machine with the token.
+    command: String,
+}
+
+/// Makes a single-use enrolment token for the team, valid for one hour.
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id))]
+async fn create_enrolment(
+    State(state): State<Arc<AppState>>,
+    Admin(admin): Admin,
+) -> Result<Json<NodeEnrolment>, ApiError> {
+    let expires_at_secs = now_secs() + ENROLMENT_TOKEN_SECS;
+    let token = state
+        .directory
+        .create_enrolment_token(&admin.team_id, &admin.user_id, expires_at_secs)
+        .await?;
+    info!(team_id = %admin.team_id.as_str(), "enrolment token made");
+    Ok(Json(NodeEnrolment {
+        command: format!("bosun node --config node.toml --join {}", token.as_str()),
+        token: token.as_str().to_string(),
+        expires_at_secs,
+    }))
+}
+
+/// Enrols a node with an enrolment token and answers its node token.
+#[instrument(skip_all)]
+async fn enrol(
+    State(state): State<Arc<AppState>>,
+    ApiJson(req): ApiJson<EnrolRequest>,
+) -> Result<Json<EnrolResponse>, ApiError> {
+    if !node_name_is_valid(&req.node_name) {
+        return Err(ApiError::NodeNameInvalid {
+            node: req.node_name,
+        });
+    }
+    match state
+        .directory
+        .enrol(&req.token, &req.node_name, now_secs())
+        .await?
+    {
+        Enrolment::Enrolled {
+            team_id,
+            node_token,
+        } => {
+            info!(team_id = %team_id.as_str(), node = %req.node_name, "node enrolled");
+            Ok(Json(EnrolResponse {
+                node_token: node_token.as_str().to_string(),
+                team_id: team_id.as_str().to_string(),
+            }))
+        }
+        Enrolment::TokenInvalid => Err(ApiError::EnrolmentTokenInvalid),
+        Enrolment::NameTaken => Err(ApiError::NodeNameTaken {
+            node: req.node_name,
+        }),
+    }
+}
+
+/// Whether `name` can name a node: 1 to `MAX_NODE_NAME_BYTES` of A to Z,
+/// a to z, 0 to 9, `.`, `_` and `-`.
+fn node_name_is_valid(name: &str) -> bool {
+    (1..=MAX_NODE_NAME_BYTES).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Removes one of the team's nodes: its token stops working, and its
+/// registry entry and tunnel go.
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, node = %name))]
+async fn remove_node(
+    State(state): State<Arc<AppState>>,
+    Admin(admin): Admin,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
+) -> Result<StatusCode, ApiError> {
+    if !state.directory.delete_node(&admin.team_id, &name).await? {
+        return Err(ApiError::NodeNotFound { node: name });
+    }
+    state.registry.remove(&admin.team_id, &name);
+    state.tunnels.close(&admin.team_id, &name);
+    info!(team_id = %admin.team_id.as_str(), node = %name, "node removed");
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// The node's one outbound control request: it reports its heartbeat payload,
-/// delivers the previous command's result, and takes the next command.
-#[instrument(skip(state))]
+/// delivers the previous command's result, and takes the next command. The
+/// node's token names the node; a poll that names another node is refused.
+#[instrument(skip_all, fields(team_id = %node.team_id.as_str(), node = %node.name))]
 async fn poll(
     State(state): State<Arc<AppState>>,
+    AuthenticatedNode(node): AuthenticatedNode,
     ApiJson(poll): ApiJson<PollRequest>,
-) -> Json<PollResponse> {
+) -> Result<Json<PollResponse>, ApiError> {
+    if poll.node_name != node.name {
+        return Err(ApiError::Unauthenticated);
+    }
     state.registry.upsert(
+        &node.team_id,
         &poll.node_name,
         &poll.version,
         poll.update_status,
         SystemTime::now(),
     );
+    ensure_still_enrolled(&state, &node).await?;
     if let Some(result) = poll.result {
-        state.commands.report(&poll.node_name, result);
+        state
+            .commands
+            .report(&node.team_id, &poll.node_name, result);
     }
-    let command = state.commands.next(&poll.node_name).await;
-    Json(PollResponse {
+    let command = state.commands.next(&node.team_id, &poll.node_name).await;
+    // The node can be removed while the poll is held. A command taken for it
+    // is dropped, and the handler that queued it times out.
+    ensure_still_enrolled(&state, &node).await?;
+    Ok(Json(PollResponse {
         command,
         version: bosun_common::version::VERSION.to_string(),
-    })
+    }))
 }
 
-#[instrument(skip(state))]
-async fn nodes(State(state): State<Arc<AppState>>) -> Result<Json<Vec<NodeHealth>>, ApiError> {
-    Ok(Json(nodes_with_sessions(&state).await?))
-}
-
-/// The registry's nodes, each with the count of its sessions that have not
-/// stopped.
-async fn nodes_with_sessions(state: &AppState) -> Result<Vec<NodeHealth>, ApiError> {
-    let sessions = state.store.list_work_sessions().await?;
-    let mut nodes = state.registry.list(SystemTime::now());
-    for node in &mut nodes {
-        let live = sessions
-            .iter()
-            .filter(|session| session.node == node.name && session.state != SessionState::Stopped)
-            .count();
-        node.sessions = u32::try_from(live).unwrap_or(u32::MAX);
+/// Answers `unauthenticated` when the node was removed after its token was
+/// checked, and forgets its registry entry. A removal deletes the row before
+/// it forgets the entry, so a check after an upsert finds every removal that
+/// the upsert could have undone.
+async fn ensure_still_enrolled(state: &AppState, node: &EnrolledNode) -> Result<(), ApiError> {
+    if state.directory.has_node(&node.team_id, &node.name).await? {
+        return Ok(());
     }
+    state.registry.remove(&node.team_id, &node.name);
+    Err(ApiError::Unauthenticated)
+}
+
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn nodes(
+    State(state): State<Arc<AppState>>,
+    caller: Caller,
+) -> Result<Json<Vec<NodeHealth>>, ApiError> {
+    Ok(Json(nodes_with_sessions(&state, &caller.store).await?))
+}
+
+/// The store's team's enrolled nodes, each with its liveness, version and
+/// update status from the registry and the count of the team's sessions on
+/// it that have not stopped. An enrolled node that is down still shows, so
+/// an administrator can remove it.
+async fn nodes_with_sessions(
+    state: &AppState,
+    store: &TeamStore,
+) -> Result<Vec<NodeHealth>, ApiError> {
+    let team_id = store.team_id();
+    let enrolled = state.directory.team_nodes(team_id).await?;
+    let sessions = store.list_work_sessions().await?;
+    let mut polled: HashMap<String, NodeHealth> = state
+        .registry
+        .list(team_id, SystemTime::now())
+        .into_iter()
+        .map(|node| (node.name.clone(), node))
+        .collect();
+    let nodes = enrolled
+        .into_iter()
+        .map(|enrolled| {
+            let mut node = polled
+                .remove(&enrolled.name)
+                .unwrap_or_else(|| NodeHealth::not_polled(enrolled.name));
+            let live = sessions
+                .iter()
+                .filter(|session| {
+                    session.node == node.name && session.state != SessionState::Stopped
+                })
+                .count();
+            node.sessions = u32::try_from(live).unwrap_or(u32::MAX);
+            node
+        })
+        .collect();
     Ok(nodes)
 }
 
 /// The node a new session runs on: the one the request names, which must be
-/// up, or else the least busy up node.
-async fn node_for(state: &AppState, req: &CreateSessionRequest) -> Result<String, ApiError> {
+/// one of the store's team's nodes and up, or else the team's least busy up
+/// node. Another team's node is refused as a name that does not exist.
+async fn node_for(
+    state: &AppState,
+    store: &TeamStore,
+    req: &CreateSessionRequest,
+) -> Result<String, ApiError> {
     match &req.node {
         Some(node) => {
-            if state.registry.node(node, SystemTime::now()).is_none() {
+            if !state.directory.has_node(store.team_id(), node).await? {
+                return Err(ApiError::NodeNotFound { node: node.clone() });
+            }
+            if state
+                .registry
+                .node(store.team_id(), node, SystemTime::now())
+                .is_none()
+            {
                 return Err(ApiError::NodeNotUp { node: node.clone() });
             }
             Ok(node.clone())
         }
         None if matches!(req.source, SessionSource::Dir { .. }) => Err(ApiError::FolderNeedsNode),
-        None => least_busy(&nodes_with_sessions(state).await?)
+        None => least_busy(&nodes_with_sessions(state, store).await?)
             .map(|node| node.name.clone())
             .ok_or(ApiError::NoNodeAvailable),
     }
+}
+
+/// The identity providers in service, for the sign-in page. It needs no
+/// sign-in.
+#[instrument(skip_all)]
+async fn auth_providers(State(state): State<Arc<AppState>>) -> Json<Vec<IdentityProviderSummary>> {
+    Json(state.identity_providers.summaries())
 }
 
 /// One configured persona as the clients need it: the name for the dropdown
@@ -1129,8 +1581,11 @@ pub struct PersonaSummary {
 
 /// The configured personas for the persona dropdowns, by name, with the
 /// default persona marked.
-#[instrument(skip(state))]
-async fn personas(State(state): State<Arc<AppState>>) -> Json<Vec<PersonaSummary>> {
+#[instrument(skip_all, fields(user_id = %signed_in.user_id))]
+async fn personas(
+    State(state): State<Arc<AppState>>,
+    signed_in: SignedIn,
+) -> Json<Vec<PersonaSummary>> {
     let default = state.default_persona.as_deref();
     let mut names: Vec<&String> = state.personas.keys().collect();
     names.sort();
@@ -1151,22 +1606,23 @@ async fn personas(State(state): State<Arc<AppState>>) -> Json<Vec<PersonaSummary
     )
 }
 
-async fn session_views(state: &AppState) -> Result<Vec<SessionView>, ApiError> {
-    let sessions = state.store.list_work_sessions().await?;
+async fn session_views(store: &TeamStore) -> Result<Vec<SessionView>, ApiError> {
+    let sessions = store.list_work_sessions().await?;
     let mut views = Vec::with_capacity(sessions.len());
     for session in sessions {
-        views.push(session_view(state, session).await?);
+        views.push(session_view(store, session).await?);
     }
     Ok(views)
 }
 
 /// Every session with its overview and its status, ready to draw.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn sessions(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
 ) -> Result<Json<Vec<SessionWithStatus>>, ApiError> {
-    let views = session_views(&state).await?;
-    let questions = root_questions(&state, &views).await?;
+    let views = session_views(&caller.store).await?;
+    let questions = root_questions(&caller.store, &views).await?;
     Ok(Json(sessions_with_status(
         views,
         state.default_persona.as_deref(),
@@ -1174,7 +1630,7 @@ async fn sessions(
     )))
 }
 
-/// The query of `GET /api/v1/trees`.
+/// The query of `GET /api/v1/teams/{team}/trees`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct TreesQuery {
     /// Text the summary or prompt of any session of a tree contains,
@@ -1184,12 +1640,13 @@ pub(crate) struct TreesQuery {
 }
 
 /// One card per session tree, newest first, as Work draws them.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn trees(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
     ApiQuery(query): ApiQuery<TreesQuery>,
 ) -> Result<Json<Vec<TreeCard>>, ApiError> {
-    let (views, cards) = cards_now(&state).await?;
+    let (views, cards) = cards_now(&state, &caller.store).await?;
     let query = query.q.unwrap_or_default();
     let matching_trees: HashSet<&str> = views
         .iter()
@@ -1205,14 +1662,17 @@ async fn trees(
 }
 
 /// Every session with its overview, and one card per tree as of now.
-async fn cards_now(state: &AppState) -> Result<(Vec<SessionView>, Vec<TreeCard>), ApiError> {
-    let views = session_views(state).await?;
-    let questions = root_questions(state, &views).await?;
-    let open_decisions = open_decisions_by_root(state.store.all_decisions().await?);
+async fn cards_now(
+    state: &AppState,
+    store: &TeamStore,
+) -> Result<(Vec<SessionView>, Vec<TreeCard>), ApiError> {
+    let views = session_views(store).await?;
+    let questions = root_questions(store, &views).await?;
+    let open_decisions = open_decisions_by_root(store.all_decisions().await?);
     let now = SystemTime::now();
     let nodes_up: HashSet<String> = state
         .registry
-        .list(now)
+        .list(store.team_id(), now)
         .into_iter()
         .filter(|node| node.up)
         .map(|node| node.name)
@@ -1247,7 +1707,7 @@ fn open_decisions_by_root(decisions: Vec<Decision>) -> HashMap<String, usize> {
         .collect()
 }
 
-/// What `PUT /api/v1/reader` answers.
+/// What `PUT /api/v1/teams/{team}/reader` answers.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub(crate) struct Reader {
     /// When the reader last left the Work list, in unix milliseconds.
@@ -1256,21 +1716,27 @@ pub(crate) struct Reader {
 
 /// Records that the reader leaves the Work list now. The control plane's
 /// clock sets the time, so every count `since` makes uses one clock.
-#[instrument(skip(state))]
-async fn set_reader(State(state): State<Arc<AppState>>) -> Result<Json<Reader>, ApiError> {
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn set_reader(caller: Caller) -> Result<Json<Reader>, ApiError> {
     let seen_at_ms = bosun_common::time::unix_ms(SystemTime::now());
-    state.store.set_reader_seen_at_ms(seen_at_ms).await?;
+    caller
+        .store
+        .set_reader_seen_at_ms(&caller.user_id, seen_at_ms)
+        .await?;
     Ok(Json(Reader { seen_at_ms }))
 }
 
 /// What changed since the reader last left the Work list.
-#[instrument(skip(state))]
-async fn reader_since(State(state): State<Arc<AppState>>) -> Result<Json<SinceYouLeft>, ApiError> {
-    let seen_at_ms = state.store.reader_seen_at_ms().await?;
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn reader_since(
+    State(state): State<Arc<AppState>>,
+    caller: Caller,
+) -> Result<Json<SinceYouLeft>, ApiError> {
+    let seen_at_ms = caller.store.reader_seen_at_ms(&caller.user_id).await?;
     let since = seen_at_ms.unwrap_or(0);
-    let cost = state.store.cost_since_ms(since).await?;
-    let decisions_alone = state.store.decisions_alone_since_ms(since).await?;
-    let (_, cards) = cards_now(&state).await?;
+    let cost = caller.store.cost_since_ms(since).await?;
+    let decisions_alone = caller.store.decisions_alone_since_ms(since).await?;
+    let (_, cards) = cards_now(&state, &caller.store).await?;
     Ok(Json(since_you_left(
         &cards,
         seen_at_ms,
@@ -1282,37 +1748,37 @@ async fn reader_since(State(state): State<Arc<AppState>>) -> Result<Json<SinceYo
 
 /// The decisions of the tree session `id` belongs to, newest first, with
 /// their counts.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn session_decisions(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<TreeDecisions>, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
+    let Some(session) = caller.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
     };
     Ok(Json(tree_decisions(
-        state.store.tree_decisions(&session.owner_id).await?,
+        caller.store.tree_decisions(&session.owner_id).await?,
     )))
 }
 
-/// The body of `PATCH /api/v1/decisions/{id}`.
+/// The body of `PATCH /api/v1/teams/{team}/decisions/{id}`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct UpdateDecisionRequest {
     /// The state the reader moves the decision to. Only `kept` is taken
-    /// here: a change goes through `POST /api/v1/decisions/{id}/change`,
+    /// here: a change goes through `POST /api/v1/teams/{team}/decisions/{id}/change`,
     /// which also tells the root what to change.
     state: DecisionState,
 }
 
 /// The reader keeps a decision.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, decision_id = id))]
 async fn update_decision(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<i64>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<i64>>,
     ApiJson(req): ApiJson<UpdateDecisionRequest>,
 ) -> Result<Json<Decision>, ApiError> {
     if req.state != DecisionState::Kept {
-        let Some(decision) = state.store.get_decision(id).await? else {
+        let Some(decision) = caller.store.get_decision(id).await? else {
             return Err(ApiError::DecisionNotFound { id });
         };
         return Err(ApiError::DecisionStateInvalid {
@@ -1321,23 +1787,33 @@ async fn update_decision(
             to: req.state,
         });
     }
-    Ok(Json(keep_decision(&state, id).await?))
+    Ok(Json(keep_decision(&caller.store, id).await?))
 }
 
-/// The body of `POST /api/v1/decisions/{id}/change`.
-#[derive(Debug, Deserialize, JsonSchema)]
+/// The body of `POST /api/v1/teams/{team}/decisions/{id}/change`.
+#[derive(Deserialize, JsonSchema)]
 pub(crate) struct ChangeDecisionRequest {
     /// What the root should do instead.
     instruction: String,
 }
 
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for ChangeDecisionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangeDecisionRequest")
+            .field("instruction_len", &self.instruction.len())
+            .finish()
+    }
+}
+
 /// The reader changes a decision: it becomes `changed`, and the tree's root
 /// receives the instruction with the decision named and the decision's chat,
 /// which ends.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, decision_id = id))]
 async fn change_decision(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<i64>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<i64>>,
     ApiJson(req): ApiJson<ChangeDecisionRequest>,
 ) -> Result<Json<Decision>, ApiError> {
     let instruction = req.instruction.trim();
@@ -1346,16 +1822,18 @@ async fn change_decision(
     }
     // The chat's loop stops only once the change is written: stopping it
     // first would leave an open chat with no loop when the change is refused.
-    match state.store.change_decision(id, instruction).await? {
+    match caller.store.change_decision(id, instruction).await? {
         DecisionStateChange::Changed(decision) => {
             info!(decision_id = id, "the reader changed a decision");
-            state.loops.send(&decision.root_id, LoopEvent::UserMessage);
+            state
+                .loops
+                .send(&caller.team_id, &decision.root_id, LoopEvent::UserMessage);
             if let Some(chat_id) = &decision.chat_session_id {
-                state.loops.stop(chat_id);
+                state.loops.stop(&caller.team_id, chat_id);
                 // The change is written, so a failure here leaves the node's
                 // executor running, not the change undone.
-                match state.store.get_session(chat_id).await {
-                    Ok(Some(chat)) => enqueue_stop(&state, &chat.node, chat_id),
+                match caller.store.get_session(chat_id).await {
+                    Ok(Some(chat)) => enqueue_stop(&state, &caller.team_id, &chat.node, chat_id),
                     Ok(None) => {}
                     Err(error) => warn!(
                         session_id = %chat_id,
@@ -1375,25 +1853,35 @@ async fn change_decision(
     }
 }
 
-/// The body of `POST /api/v1/decisions/{id}/messages`.
-#[derive(Debug, Deserialize, JsonSchema)]
+/// The body of `POST /api/v1/teams/{team}/decisions/{id}/messages`.
+#[derive(Deserialize, JsonSchema)]
 pub(crate) struct DecisionMessageRequest {
     content: String,
 }
 
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for DecisionMessageRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecisionMessageRequest")
+            .field("content_len", &self.content.len())
+            .finish()
+    }
+}
+
 /// The reader writes in the chat about a decision. The first message opens
 /// the chat; every message wakes it. The decision's state stays.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, decision_id = id))]
 async fn decision_message(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<i64>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<i64>>,
     ApiJson(req): ApiJson<DecisionMessageRequest>,
 ) -> Result<Json<Decision>, ApiError> {
     let content = req.content.trim();
     if content.is_empty() {
         return Err(ApiError::MessageEmpty);
     }
-    let Some(decision) = state.store.get_decision(id).await? else {
+    let Some(decision) = caller.store.get_decision(id).await? else {
         return Err(ApiError::DecisionNotFound { id });
     };
     if decision.state == DecisionState::Changed {
@@ -1401,10 +1889,12 @@ async fn decision_message(
     }
     match &decision.chat_session_id {
         Some(chat_id) => {
-            message_root(&state, chat_id, content.to_string()).await?;
+            message_root(&state, &caller.store, chat_id, content.to_string()).await?;
             Ok(Json(decision))
         }
-        None => Ok(Json(open_decision_chat(&state, id, content).await?)),
+        None => Ok(Json(
+            open_decision_chat(&state, &caller.store, &caller.user_id, id, content).await?,
+        )),
     }
 }
 
@@ -1412,25 +1902,29 @@ async fn decision_message(
 /// read-only session of its own, on the node and in the working copy of the
 /// session that made the decision, with that session's thread up to the
 /// decision. It is no tree's member and no tree of its own in Work: it
-/// belongs to the decision, which names it.
+/// belongs to the decision, which names it. `created_by` is the user who
+/// opens it.
 async fn open_decision_chat(
     state: &Arc<AppState>,
+    store: &TeamStore,
+    created_by: &str,
     id: i64,
     content: &str,
 ) -> Result<Decision, ApiError> {
-    let Some(source) = state.store.decision_chat_source(id).await? else {
+    let Some(source) = store.decision_chat_source(id).await? else {
         return Err(ApiError::DecisionNotFound { id });
     };
     let maker = source.maker;
-    let provider = state.providers.get(&maker.model).cloned().ok_or_else(|| {
-        ApiError::ChatModelNotConfigured {
+    if !state.loops.models.contains(&maker.model) {
+        return Err(ApiError::ChatModelNotConfigured {
             id,
             model: maker.model.clone(),
-        }
-    })?;
+        });
+    }
+    state.check_model_key(store, &maker.model).await?;
     if state
         .registry
-        .node(&maker.node, SystemTime::now())
+        .node(store.team_id(), &maker.node, SystemTime::now())
         .is_none()
     {
         return Err(ApiError::NodeNotUp {
@@ -1447,7 +1941,7 @@ async fn open_decision_chat(
         dir: Some(PathBuf::from(&maker.dir)),
         permission: Permission::ReadOnly,
     };
-    let started = enqueue_and_await(state, &maker.node, command)
+    let started = enqueue_and_await(state, store.team_id(), &maker.node, command)
         .await
         .and_then(|result| match result {
             CommandResult::Session { session, .. } => Ok(session),
@@ -1474,7 +1968,7 @@ async fn open_decision_chat(
         Err(error) => {
             // A node that timed out or answered badly may still run the
             // executor.
-            enqueue_stop(state, &maker.node, &chat_id);
+            enqueue_stop(state, store.team_id(), &maker.node, &chat_id);
             return Err(error);
         }
     };
@@ -1497,19 +1991,14 @@ async fn open_decision_chat(
         prompt: None,
         summary: None,
     };
-    let opened = state
-        .store
-        .open_decision_chat(id, &chat, &source.window, content)
+    let opened = store
+        .open_decision_chat(id, &chat, created_by, &source.window, content)
         .await;
     if let Ok(DecisionChatOpen::Opened(decision)) = opened {
-        state.loops.start(
-            &chat.id,
-            state.store.clone(),
-            provider,
-            state.tunnels.clone(),
-            &chat.model,
-        );
-        state.loops.wake(&chat.id);
+        state
+            .loops
+            .start(&chat.id, store.clone(), state.tunnels.clone(), &chat.model);
+        state.loops.wake(store.team_id(), &chat.id);
         info!(
             decision_id = id,
             session_id = %chat.id,
@@ -1520,15 +2009,14 @@ async fn open_decision_chat(
         return Ok(decision);
     }
     // The executor is up on the node for a chat that does not exist.
-    enqueue_stop(state, &chat.node, &chat.id);
+    enqueue_stop(state, store.team_id(), &chat.node, &chat.id);
     match opened? {
         DecisionChatOpen::Opened(_) => unreachable!("handled above"),
         // Another first message opened the chat while this one waited for the
         // node.
         DecisionChatOpen::Exists { chat_id } => {
-            message_root(state, &chat_id, content.to_string()).await?;
-            state
-                .store
+            message_root(state, store, &chat_id, content.to_string()).await?;
+            store
                 .get_decision(id)
                 .await?
                 .ok_or(ApiError::DecisionNotFound { id })
@@ -1540,8 +2028,9 @@ async fn open_decision_chat(
 
 /// Asks `node` to stop the executor of session `id`, without waiting for the
 /// answer.
-fn enqueue_stop(state: &AppState, node: &str, id: &str) {
+fn enqueue_stop(state: &AppState, team_id: &TeamId, node: &str, id: &str) {
     state.commands.enqueue(
+        team_id,
         node,
         NodeCommand::Stop {
             id: state.commands.next_id(),
@@ -1551,9 +2040,9 @@ fn enqueue_stop(state: &AppState, node: &str, id: &str) {
     );
 }
 
-async fn keep_decision(state: &AppState, id: i64) -> Result<Decision, ApiError> {
+async fn keep_decision(store: &TeamStore, id: i64) -> Result<Decision, ApiError> {
     let to = DecisionState::Kept;
-    match state.store.set_decision_state(id, to).await? {
+    match store.set_decision_state(id, to).await? {
         DecisionStateChange::Changed(decision) => {
             info!(decision_id = id, "the reader kept a decision");
             Ok(decision)
@@ -1569,23 +2058,25 @@ async fn keep_decision(state: &AppState, id: i64) -> Result<Decision, ApiError> 
 /// as a message the reader sends the root.
 pub(crate) async fn message_root(
     state: &AppState,
+    store: &TeamStore,
     root_id: &str,
     text: String,
 ) -> Result<(), ApiError> {
-    state
-        .store
+    store
         .append_message(root_id, Role::User, &Block::Text { text })
         .await?;
     // A user message resumes an interrupted owner: it is the user acting, so
     // the wake must reach the loop even while the owner's own interrupt holds.
-    state.loops.send(root_id, LoopEvent::UserMessage);
+    state
+        .loops
+        .send(store.team_id(), root_id, LoopEvent::UserMessage);
     Ok(())
 }
 
 /// The open question of each root in `views` that asks the reader, by root
 /// id.
 async fn root_questions(
-    state: &AppState,
+    store: &TeamStore,
     views: &[SessionView],
 ) -> Result<HashMap<String, RootQuestion>, ApiError> {
     let mut questions = HashMap::new();
@@ -1594,7 +2085,7 @@ async fn root_questions(
         if view.session.parent_id.is_some() || !view.overview.asking {
             continue;
         }
-        if let Some(question) = crate::push::question(&state.store, root).await? {
+        if let Some(question) = crate::push::question(store, root).await? {
             questions.insert(root.clone(), question);
         }
     }
@@ -1604,10 +2095,10 @@ async fn root_questions(
 /// A session with its overview. A session removed between the list and its
 /// overview is served with an empty one rather than failing the whole list.
 pub(crate) async fn session_view(
-    state: &AppState,
+    store: &TeamStore,
     session: Session,
 ) -> Result<SessionView, ApiError> {
-    let overview = match state.store.session_overview(&session.id).await {
+    let overview = match store.session_overview(&session.id).await {
         Ok(overview) => overview,
         Err(StoreError::SessionNotFound { .. }) => SessionOverview::default(),
         Err(error) => return Err(error.into()),
@@ -1615,17 +2106,17 @@ pub(crate) async fn session_view(
     Ok(SessionView { session, overview })
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn session_detail(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<SessionView>, ApiError> {
-    let session = state
+    let session = caller
         .store
         .get_session(&id)
         .await?
         .ok_or_else(|| ApiError::SessionNotFound { id: id.clone() })?;
-    Ok(Json(session_view(&state, session).await?))
+    Ok(Json(session_view(&caller.store, session).await?))
 }
 
 /// One session's recorded model calls, oldest first, with their aggregates.
@@ -1643,15 +2134,15 @@ pub struct ModelCallSummary {
     pub compaction_calls: u64,
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn session_model_calls(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<ModelCallSummary>, ApiError> {
-    if state.store.get_session(&id).await?.is_none() {
+    if caller.store.get_session(&id).await?.is_none() {
         return Err(ApiError::SessionNotFound { id });
     }
-    let calls = state.store.model_calls(&id).await?;
+    let calls = caller.store.model_calls(&id).await?;
     Ok(Json(ModelCallSummary {
         total_input_tokens: calls
             .iter()
@@ -1680,18 +2171,20 @@ async fn session_model_calls(
 
 /// Creates a root session: the node clones the repository or opens the
 /// directory the source names, and the session's loop starts there.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn create_session(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
     ApiJson(req): ApiJson<CreateSessionRequest>,
 ) -> Result<Json<Session>, ApiError> {
-    let node = node_for(&state, &req).await?;
+    let node = node_for(&state, &caller.store, &req).await?;
     // Resolve the persona before the node does any work, so an unconfigured
     // persona rejects without leaving a cloned dir, executor, or tunnel
     // behind. The MCP selection resolves before the node sees a command too,
     // so a bad server name also fails cleanly.
-    let (persona, config, provider) = state.resolve_persona(&req.persona)?;
-    let mcp_servers = resolve_mcp_servers(&state, &req.mcp_servers).await?;
+    let (persona, config) = state.resolve_persona(&req.persona)?;
+    state.check_model_key(&caller.store, &config.model).await?;
+    let mcp_servers = resolve_mcp_servers(&caller.store, &req.mcp_servers).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
     let command = match &req.source {
@@ -1709,7 +2202,7 @@ async fn create_session(
             permission: config.permission,
         },
     };
-    let node_session = enqueue_and_await(&state, &node, command)
+    let node_session = enqueue_and_await(&state, &caller.team_id, &node, command)
         .await
         .and_then(|result| match result {
             CommandResult::Session { session, .. } => Ok(session),
@@ -1749,9 +2242,9 @@ async fn create_session(
         prompt: req.prompt.clone(),
         summary: None,
     };
-    start_session(&state, &session, provider).await?;
+    start_session(&state, &caller.store, &caller.user_id, &session).await?;
 
-    let session = state
+    let session = caller
         .store
         .get_session(&session.id)
         .await?
@@ -1766,15 +2259,16 @@ async fn create_session(
 /// thread up to now as the fork's own. The original is not written to and keeps
 /// no note of it; the fork waits for the user, like any session created without
 /// a prompt.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn fork(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<Session>, ApiError> {
     // The row and the window come from one read, and the fork copies exactly
     // those rows: the clone below can take seconds, and the original can run a
     // turn in them.
-    let source = state
+    let source = caller
         .store
         .fork_source(&id)
         .await?
@@ -1792,17 +2286,18 @@ async fn fork(
     let Some(repo_url) = original.repo_url.clone() else {
         return Err(ApiError::NoRepositoryToFork { id });
     };
-    let provider = state
-        .providers
-        .get(&original.model)
-        .cloned()
-        .ok_or_else(|| ApiError::ForkModelNotConfigured {
+    if !state.loops.models.contains(&original.model) {
+        return Err(ApiError::ForkModelNotConfigured {
             id: id.clone(),
             model: original.model.clone(),
-        })?;
+        });
+    }
+    state
+        .check_model_key(&caller.store, &original.model)
+        .await?;
     if state
         .registry
-        .node(&original.node, SystemTime::now())
+        .node(&caller.team_id, &original.node, SystemTime::now())
         .is_none()
     {
         return Err(ApiError::NodeNotUp {
@@ -1821,7 +2316,7 @@ async fn fork(
         git_ref: original.git_ref.clone(),
         permission: original.permission,
     };
-    let node_session = enqueue_and_await(&state, &original.node, command)
+    let node_session = enqueue_and_await(&state, &caller.team_id, &original.node, command)
         .await
         .and_then(|result| match result {
             CommandResult::Session { session, .. } => Ok(session),
@@ -1861,13 +2356,18 @@ async fn fork(
         prompt: None,
         summary: None,
     };
-    let copied = match state.store.fork_session(&fork, &id, &source.window).await {
+    let copied = match caller
+        .store
+        .fork_session(&fork, &caller.user_id, &id, &source.window)
+        .await
+    {
         Ok(copied) => copied,
         Err(error) => {
             // The clone is already on the node. Leaving it keeps a working copy,
             // a persisted session and a boot restore for a fork that does not
             // exist, and every retry that loses the same race leaks another.
             state.commands.enqueue(
+                &caller.team_id,
                 &original.node,
                 NodeCommand::Stop {
                     id: state.commands.next_id(),
@@ -1881,19 +2381,18 @@ async fn fork(
 
     state.loops.start(
         &fork.id,
-        state.store.clone(),
-        provider,
+        caller.store.clone(),
         state.tunnels.clone(),
         &fork.model,
     );
     // A fork carries no prompt: it waits for the user to take it somewhere,
     // exactly as a session created without one does.
-    state
+    caller
         .store
         .set_state(&fork.id, SessionState::WaitingForInput)
         .await?;
 
-    let stored = state
+    let stored = caller
         .store
         .get_session(&fork.id)
         .await?
@@ -1918,12 +2417,12 @@ const READER_CLEAR_REASON: &str = "the reader started fresh";
 /// next message and starts the new thread from it. Nothing is appended and no
 /// wake is sent — the session keeps its state, and its next turn reads the
 /// fresh window. Any session may be cleared: a child's context is its own.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn clear(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
+    let Some(session) = caller.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
     };
     match session.state {
@@ -1942,10 +2441,10 @@ async fn clear(
     // A question the session raised lives in the rows the cut archives, while
     // the `pending_asks` binding survives: the question would leave the model's
     // window and the next `ask` would still be refused.
-    if state.store.get_pending_ask(&id).await?.is_some() {
+    if caller.store.get_pending_ask(&id).await?.is_some() {
         return Err(ApiError::QuestionPending { id });
     }
-    state
+    caller
         .store
         .clear_context_by_reader(&id, READER_CLEAR_REASON)
         .await?;
@@ -1958,13 +2457,18 @@ pub(crate) struct DirsQuery {
     path: Option<PathBuf>,
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, node = %node))]
 async fn dirs(
     State(state): State<Arc<AppState>>,
-    ApiPath(node): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name: node }): ApiPath<NamePath>,
     ApiQuery(query): ApiQuery<DirsQuery>,
 ) -> Result<Json<DirListing>, ApiError> {
-    if state.registry.node(&node, SystemTime::now()).is_none() {
+    if state
+        .registry
+        .node(&caller.team_id, &node, SystemTime::now())
+        .is_none()
+    {
         return Err(ApiError::NodeNotUp { node });
     }
 
@@ -1972,19 +2476,18 @@ async fn dirs(
         id: state.commands.next_id(),
         path: query.path,
     };
-    let listing =
-        enqueue_and_await(&state, &node, command)
-            .await
-            .and_then(|result| match result {
-                CommandResult::Dirs { listing, .. } => Ok(listing),
-                CommandResult::Error { message, .. } => Err(ApiError::NodeRejected {
-                    node,
-                    detail: message,
-                }),
-                _ => Err(ApiError::Internal(anyhow::anyhow!(
-                    "node answered dirs with a non-listing result"
-                ))),
-            })?;
+    let listing = enqueue_and_await(&state, &caller.team_id, &node, command)
+        .await
+        .and_then(|result| match result {
+            CommandResult::Dirs { listing, .. } => Ok(listing),
+            CommandResult::Error { message, .. } => Err(ApiError::NodeRejected {
+                node,
+                detail: message,
+            }),
+            _ => Err(ApiError::Internal(anyhow::anyhow!(
+                "node answered dirs with a non-listing result"
+            ))),
+        })?;
     Ok(Json(listing))
 }
 
@@ -1999,19 +2502,24 @@ async fn dirs(
 /// parse an `Update` command at all: enqueuing one would wedge it, because
 /// every poll returns the same command and every parse fails. Those nodes
 /// must be upgraded out of band.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, node = %name))]
 async fn node_update(
     State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
     ApiJson(req): ApiJson<NodeUpdateRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(node) = state.registry.node(&name, SystemTime::now()) else {
+    let Some(node) = state
+        .registry
+        .node(&caller.team_id, &name, SystemTime::now())
+    else {
         return Err(ApiError::NodeNotUp { node: name.clone() });
     };
     if !parses_as_semver(&node.version) {
         return Err(ApiError::NodePredatesAutoUpdate { node: name.clone() });
     }
     state.commands.enqueue(
+        &caller.team_id,
         &name,
         NodeCommand::Update {
             id: state.commands.next_id(),
@@ -2046,11 +2554,10 @@ fn ensure_root(session: &Session) -> Result<(), ApiError> {
 /// The sessions `top` covers — itself first, then every session below it —
 /// in breadth-first order. `top` need not be a tree root: `stop` calls it
 /// with a child id to cascade that child's subtree.
-async fn subtree_sessions(state: &AppState, top: &str) -> Result<Vec<Session>, ApiError> {
+async fn subtree_sessions(store: &TeamStore, top: &str) -> Result<Vec<Session>, ApiError> {
     let mut subtree =
         vec![
-            state
-                .store
+            store
                 .get_session(top)
                 .await?
                 .ok_or_else(|| ApiError::SessionNotFound {
@@ -2059,7 +2566,7 @@ async fn subtree_sessions(state: &AppState, top: &str) -> Result<Vec<Session>, A
         ];
     let mut index = 0;
     while index < subtree.len() {
-        let mut children = state.store.child_sessions(&subtree[index].id).await?;
+        let mut children = store.child_sessions(&subtree[index].id).await?;
         subtree.append(&mut children);
         index += 1;
     }
@@ -2074,12 +2581,13 @@ async fn subtree_sessions(state: &AppState, top: &str) -> Result<Vec<Session>, A
 /// tunnel stays: it carries the node's other sessions, and only the node
 /// tears it down. Teardown runs leaves-first so the topmost row disappears
 /// last.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn stop_session(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<StatusCode, ApiError> {
-    let subtree = match subtree_sessions(&state, &id).await {
+    let subtree = match subtree_sessions(&caller.store, &id).await {
         Ok(subtree) => subtree,
         Err(ApiError::SessionNotFound { .. }) => return Ok(StatusCode::NO_CONTENT),
         Err(error) => return Err(error),
@@ -2088,14 +2596,14 @@ async fn stop_session(
     for session in subtree.iter().rev() {
         if state
             .registry
-            .node(&session.node, SystemTime::now())
+            .node(&caller.team_id, &session.node, SystemTime::now())
             .is_some()
         {
             let command = NodeCommand::Stop {
                 id: state.commands.next_id(),
                 session_id: session.id.clone(),
             };
-            enqueue_and_await(&state, &session.node, command)
+            enqueue_and_await(&state, &caller.team_id, &session.node, command)
                 .await
                 .and_then(|result| match result {
                     CommandResult::Stop { .. } => Ok(()),
@@ -2114,6 +2622,7 @@ async fn stop_session(
             // session, and nothing would ever stop it.
             let (reply, _reply_rx) = oneshot::channel();
             state.commands.enqueue(
+                &caller.team_id,
                 &session.node,
                 NodeCommand::Stop {
                     id: state.commands.next_id(),
@@ -2125,15 +2634,15 @@ async fn stop_session(
     }
 
     for session in subtree.iter().rev() {
-        state.loops.stop(&session.id);
+        state.loops.stop(&caller.team_id, &session.id);
         // The chats about the session's decisions go with the decisions,
         // including a chat the reader opened during the stops above.
-        for chat_id in state.store.remove_session(&session.id).await? {
-            state.loops.stop(&chat_id);
-            if let Some(chat) = state.store.get_session(&chat_id).await? {
-                enqueue_stop(&state, &chat.node, &chat_id);
+        for chat_id in caller.store.remove_session(&session.id).await? {
+            state.loops.stop(&caller.team_id, &chat_id);
+            if let Some(chat) = caller.store.get_session(&chat_id).await? {
+                enqueue_stop(&state, &caller.team_id, &chat.node, &chat_id);
             }
-            state.store.remove_session(&chat_id).await?;
+            caller.store.remove_session(&chat_id).await?;
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -2145,9 +2654,9 @@ async fn stop_session(
 // and is recorded on the repo row by fetch_and_index, so the pane can show it.
 // The repo path param carries `owner/name` percent-encoded (`%2F`) and is
 // decoded by the Path extractor.
-#[instrument(skip(state))]
-async fn skill_repos(State(state): State<Arc<AppState>>) -> Result<Json<Vec<SkillRepo>>, ApiError> {
-    Ok(Json(state.store.list_skill_repos().await?))
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn skill_repos(caller: Caller) -> Result<Json<Vec<SkillRepo>>, ApiError> {
+    Ok(Json(caller.store.list_skill_repos().await?))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2160,30 +2669,38 @@ pub(crate) struct AddSkillRepoRequest {
     r#ref: Option<String>,
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn add_skill_repo(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
     ApiJson(req): ApiJson<AddSkillRepoRequest>,
 ) -> Result<Json<SkillRepo>, ApiError> {
-    state
+    caller
         .store
         .insert_skill_repo(&req.repo, "github.com", req.r#ref.as_deref())
         .await?;
-    let _ = fetch_and_index(&state.github, &state.store, &req.repo, req.r#ref.as_deref()).await?;
-    Ok(Json(skill_repo_row(&state, &req.repo).await?))
+    let _ = fetch_and_index(
+        &state.github,
+        &caller.store,
+        &req.repo,
+        req.r#ref.as_deref(),
+    )
+    .await?;
+    Ok(Json(skill_repo_row(&caller.store, &req.repo).await?))
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, repo = %repo))]
 async fn update_skill_repo(
     State(state): State<Arc<AppState>>,
-    ApiPath(repo): ApiPath<String>,
+    caller: Caller,
+    ApiPath(RepoPath { repo }): ApiPath<RepoPath>,
 ) -> Result<Json<SkillRepo>, ApiError> {
-    let row = skill_repo_row(&state, &repo).await?;
-    let _ = fetch_and_index(&state.github, &state.store, &repo, row.r#ref.as_deref()).await?;
-    Ok(Json(skill_repo_row(&state, &repo).await?))
+    let row = skill_repo_row(&caller.store, &repo).await?;
+    let _ = fetch_and_index(&state.github, &caller.store, &repo, row.r#ref.as_deref()).await?;
+    Ok(Json(skill_repo_row(&caller.store, &repo).await?))
 }
 
-/// The fields `PATCH /api/v1/skills/repos/{repo}` changes. A field left out
+/// The fields `PATCH /api/v1/teams/{team}/skills/repos/{repo}` changes. A field left out
 /// keeps its stored value.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct PatchSkillRepoRequest {
@@ -2191,34 +2708,33 @@ pub(crate) struct PatchSkillRepoRequest {
     enabled: Option<bool>,
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, repo = %repo))]
 async fn patch_skill_repo(
-    State(state): State<Arc<AppState>>,
-    ApiPath(repo): ApiPath<String>,
+    caller: Caller,
+    ApiPath(RepoPath { repo }): ApiPath<RepoPath>,
     ApiJson(req): ApiJson<PatchSkillRepoRequest>,
 ) -> Result<StatusCode, ApiError> {
-    skill_repo_row(&state, &repo).await?;
+    skill_repo_row(&caller.store, &repo).await?;
     if let Some(enabled) = req.enabled {
-        state.store.set_skill_repo_enabled(&repo, enabled).await?;
+        caller.store.set_skill_repo_enabled(&repo, enabled).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, repo = %repo))]
 async fn remove_skill_repo(
-    State(state): State<Arc<AppState>>,
-    ApiPath(repo): ApiPath<String>,
+    caller: Caller,
+    ApiPath(RepoPath { repo }): ApiPath<RepoPath>,
 ) -> Result<StatusCode, ApiError> {
-    state.store.remove_skill_repo(&repo).await?;
+    caller.store.remove_skill_repo(&repo).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// One stored skill repo row, or a 404 when the repo is not tracked. The
 /// update route reads the stored ref through this, so an unknown repo never
 /// reaches the GitHub client.
-async fn skill_repo_row(state: &AppState, repo: &str) -> Result<SkillRepo, ApiError> {
-    let row = state
-        .store
+async fn skill_repo_row(store: &TeamStore, repo: &str) -> Result<SkillRepo, ApiError> {
+    let row = store
         .get_skill_repo(repo)
         .await?
         .ok_or_else(|| ApiError::RepoNotFound {
@@ -2235,22 +2751,22 @@ async fn skill_repo_row(state: &AppState, repo: &str) -> Result<SkillRepo, ApiEr
 // `last_error` and the connections themselves.
 // The name path param is a plain server name percent-encoded by the client,
 // decoded by the Path extractor exactly like the skill repo routes.
-#[instrument(skip(state))]
-async fn secrets(State(state): State<Arc<AppState>>) -> Result<Json<Vec<SecretInfo>>, ApiError> {
-    Ok(Json(state.store.list_secrets().await?))
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn secrets(caller: Caller) -> Result<Json<Vec<SecretInfo>>, ApiError> {
+    Ok(Json(caller.store.list_secrets().await?))
 }
 
-/// The body of `PUT /api/v1/secrets/{name}`.
+/// The body of `PUT /api/v1/teams/{team}/secrets/{name}`.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct SetSecretRequest {
     value: String,
 }
 
 // The value is never logged: the span records the name only.
-#[instrument(skip(state, req))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, secret = %name))]
 async fn set_secret(
-    State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
     ApiJson(req): ApiJson<SetSecretRequest>,
 ) -> Result<Json<SecretInfo>, ApiError> {
     if !secret_name_is_valid(&name) {
@@ -2260,8 +2776,8 @@ async fn set_secret(
         return Err(ApiError::SecretValueInvalid);
     }
     let now = bosun_common::time::unix_secs(SystemTime::now());
-    state.store.set_secret(&name, &req.value, now).await?;
-    let secret = state
+    caller.store.set_secret(&name, &req.value, now).await?;
+    let secret = caller
         .store
         .list_secrets()
         .await?
@@ -2271,33 +2787,120 @@ async fn set_secret(
     Ok(Json(secret))
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, secret = %name))]
 async fn remove_secret(
-    State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
 ) -> Result<StatusCode, ApiError> {
-    state.store.delete_secret(&name).await?;
+    caller.store.delete_secret(&name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn mcp_servers(State(state): State<Arc<AppState>>) -> Result<Json<Vec<McpServer>>, ApiError> {
-    let listed = state.store.list_mcp_servers().await?;
+/// The longest provider key value, in bytes. Real keys are far shorter.
+pub(crate) const MAX_PROVIDER_KEY_BYTES: usize = 4096;
+/// The longest provider key label, in characters.
+pub(crate) const MAX_PROVIDER_KEY_LABEL_CHARS: usize = 200;
+
+/// The `{provider}` segment of a team route's path.
+#[derive(Deserialize)]
+pub(crate) struct ProviderPath {
+    provider: String,
+}
+
+/// The answer of `GET /api/v1/teams/{team}/keys`.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ProviderKeys {
+    /// The providers of the configured models, in order: the providers a
+    /// team needs a key for.
+    providers: Vec<String>,
+    /// The team's stored keys, by provider.
+    keys: Vec<ProviderKeyInfo>,
+}
+
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn provider_keys(
+    State(state): State<Arc<AppState>>,
+    caller: Caller,
+) -> Result<Json<ProviderKeys>, ApiError> {
+    Ok(Json(ProviderKeys {
+        providers: state
+            .model_providers()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        keys: caller.store.list_provider_keys().await?,
+    }))
+}
+
+/// The body of `PUT /api/v1/teams/{team}/keys/{provider}`.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct SetProviderKeyRequest {
+    label: String,
+    value: String,
+}
+
+// The value is never logged: the span records the provider only.
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, provider = %provider))]
+async fn set_provider_key(
+    State(state): State<Arc<AppState>>,
+    Admin(admin): Admin,
+    ApiPath(ProviderPath { provider }): ApiPath<ProviderPath>,
+    ApiJson(req): ApiJson<SetProviderKeyRequest>,
+) -> Result<Json<ProviderKeyInfo>, ApiError> {
+    if !state.model_providers().contains(provider.as_str()) {
+        return Err(ApiError::ProviderUnknown { provider });
+    }
+    if req.value.trim().is_empty()
+        || req.value.len() > MAX_PROVIDER_KEY_BYTES
+        || req.label.chars().count() > MAX_PROVIDER_KEY_LABEL_CHARS
+    {
+        return Err(ApiError::ProviderKeyInvalid);
+    }
+    let now = bosun_common::time::unix_secs(SystemTime::now());
+    let key = admin
+        .store
+        .set_provider_key(&provider, &req.label, &req.value, &admin.user_id, now)
+        .await?;
+    Ok(Json(key))
+}
+
+// A key whose provider no configured model uses any more can still be
+// removed, so this does not check the provider.
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, provider = %provider))]
+async fn remove_provider_key(
+    Admin(admin): Admin,
+    ApiPath(ProviderPath { provider }): ApiPath<ProviderPath>,
+) -> Result<StatusCode, ApiError> {
+    admin.store.delete_provider_key(&provider).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mcp_servers(
+    State(state): State<Arc<AppState>>,
+    caller: Caller,
+) -> Result<Json<Vec<McpServer>>, ApiError> {
+    let listed = caller.store.list_mcp_servers().await?;
     // A step-up URL lives in the manager, not the store. Asking for it can
     // also drop a step-up whose flow is gone, which clears the error its row
     // records, so the rows are read again once the manager has answered.
     let mut reauthorize_urls = HashMap::new();
     for server in &listed {
-        let url = state.mcp.reauthorize_url(&server.name).await;
+        let url = state
+            .mcp
+            .for_team(&caller.store)
+            .reauthorize_url(&server.name)
+            .await;
         reauthorize_urls.insert(server.name.clone(), url);
     }
-    let mut servers = state.store.list_mcp_servers().await?;
+    let mut servers = caller.store.list_mcp_servers().await?;
     for server in &mut servers {
         server.reauthorize_url = reauthorize_urls.remove(&server.name).unwrap_or_default();
     }
     Ok(Json(servers))
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+// No `Debug`, so its token and client secret cannot reach a log line.
+#[derive(Deserialize, JsonSchema)]
 pub(crate) struct AddMcpServerRequest {
     name: String,
     url: String,
@@ -2310,21 +2913,27 @@ pub(crate) struct AddMcpServerRequest {
     oauth_client_secret: Option<String>,
 }
 
-#[instrument(skip_all)]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn add_mcp_server(
     State(state): State<Arc<AppState>>,
+    caller: Caller,
     ApiJson(req): ApiJson<AddMcpServerRequest>,
 ) -> Result<Json<McpServer>, ApiError> {
     let name = req.name.trim();
     if name.is_empty() {
         return Err(ApiError::McpServerNameRequired);
     }
-    if state.store.get_mcp_server(name).await?.is_some() {
+    if caller.store.get_mcp_server(name).await?.is_some() {
         return Err(ApiError::McpServerAlreadyExists {
             name: name.to_string(),
         });
     }
     validate_mcp_url(&req.url)?;
+    refuse_env_credentials(
+        req.bearer_token.as_deref(),
+        req.oauth_client_id.as_deref(),
+        req.oauth_client_secret.as_deref(),
+    )?;
     let now = bosun_common::time::unix_secs(SystemTime::now());
     let server = McpServerSecret {
         name: name.to_string(),
@@ -2342,16 +2951,39 @@ async fn add_mcp_server(
         updated_at_secs: None,
         last_error: None,
     };
-    state.store.insert_mcp_server(&server).await?;
+    caller.store.insert_mcp_server(&server).await?;
     // A server added later than boot is connected now, so a session that
     // chose it is not told it is down until an operator clicks retry.
-    state.mcp.connect(name).await;
-    Ok(Json(mcp_server_row(&state, name).await?))
+    state.mcp.for_team(&caller.store).connect(name).await;
+    Ok(Json(mcp_server_row(&state, &caller.store, name).await?))
 }
 
-/// The fields `PATCH /api/v1/mcp/servers/{name}` changes. A field left out
+/// Refuses an MCP credential a team entered in the `env:VAR` form. Every team
+/// shares the control plane's environment, so resolving it would let a team
+/// read the operator's variables, such as the master key.
+fn refuse_env_credentials(
+    bearer_token: Option<&str>,
+    oauth_client_id: Option<&str>,
+    oauth_client_secret: Option<&str>,
+) -> Result<(), ApiError> {
+    let fields = [
+        ("bearer_token", bearer_token),
+        ("oauth_client_id", oauth_client_id),
+        ("oauth_client_secret", oauth_client_secret),
+    ];
+    match fields
+        .into_iter()
+        .find(|(_, value)| value.is_some_and(names_env_var))
+    {
+        Some((field, _)) => Err(ApiError::CredentialEnvNotAllowed { field }),
+        None => Ok(()),
+    }
+}
+
+/// The fields `PATCH /api/v1/teams/{team}/mcp/servers/{name}` changes. A field left out
 /// keeps its stored value.
-#[derive(Debug, Deserialize, JsonSchema)]
+// No `Debug`, so its token and client secret cannot reach a log line.
+#[derive(Deserialize, JsonSchema)]
 pub(crate) struct UpdateMcpServerRequest {
     #[serde(default)]
     url: Option<String>,
@@ -2377,15 +3009,16 @@ impl UpdateMcpServerRequest {
     }
 }
 
-#[instrument(skip_all)]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, server = %name))]
 async fn update_mcp_server(
     State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
     ApiJson(req): ApiJson<UpdateMcpServerRequest>,
 ) -> Result<Json<McpServer>, ApiError> {
     // The public row never returns secret columns, so the pane cannot prefill
     // them; a field left absent means "keep the stored value", not "clear it".
-    let existing = state
+    let existing = caller
         .store
         .load_mcp_server(&name)
         .await?
@@ -2393,6 +3026,11 @@ async fn update_mcp_server(
     if let Some(url) = &req.url {
         validate_mcp_url(url)?;
     }
+    refuse_env_credentials(
+        req.bearer_token.as_deref(),
+        req.oauth_client_id.as_deref(),
+        req.oauth_client_secret.as_deref(),
+    )?;
     let enabled = req.enabled.unwrap_or(existing.enabled);
     let fields_changed = req.changes_connection();
     let connection_changed = fields_changed || req.enabled.is_some();
@@ -2402,7 +3040,7 @@ async fn update_mcp_server(
         let bearer_token = req.bearer_token.or(existing.bearer_token);
         let oauth_client_id = req.oauth_client_id.or(existing.oauth_client_id);
         let oauth_client_secret = req.oauth_client_secret.or(existing.oauth_client_secret);
-        state
+        caller
             .store
             .update_mcp_server(
                 &name,
@@ -2415,45 +3053,47 @@ async fn update_mcp_server(
             .await?;
     }
     if let Some(enabled) = req.enabled {
-        state.store.set_mcp_server_enabled(&name, enabled).await?;
+        caller.store.set_mcp_server_enabled(&name, enabled).await?;
     }
     if connection_changed {
         if enabled {
             // The URL or the credential may have changed, so the live
             // connection no longer describes this server.
-            state.mcp.connect(&name).await;
+            state.mcp.for_team(&caller.store).connect(&name).await;
         } else {
             // A disabled server is served to no session, so its task ends and
             // its connection goes with it.
-            state.mcp.stop(&name);
+            state.mcp.for_team(&caller.store).stop(&name);
         }
     }
-    Ok(Json(mcp_server_row(&state, &name).await?))
+    Ok(Json(mcp_server_row(&state, &caller.store, &name).await?))
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, server = %name))]
 async fn remove_mcp_server(
     State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
 ) -> Result<StatusCode, ApiError> {
-    state.store.remove_mcp_server(&name).await?;
+    caller.store.remove_mcp_server(&name).await?;
     // A deleted server must not keep a connection behind.
-    state.mcp.stop(&name);
+    state.mcp.for_team(&caller.store).stop(&name);
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, server = %name))]
 async fn retry_mcp_server(
     State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
 ) -> Result<StatusCode, ApiError> {
     // A disabled server is not connected by design, so there is nothing to
     // retry; the operator enables it first.
-    let server = mcp_server_row(&state, &name).await?;
+    let server = mcp_server_row(&state, &caller.store, &name).await?;
     if !server.enabled {
         return Err(ApiError::McpServerUnavailable { name });
     }
-    state.mcp.connect(&name).await;
+    state.mcp.for_team(&caller.store).connect(&name).await;
     // The attempt runs in the server's task, so the row's state and error are
     // where its outcome lands.
     Ok(StatusCode::ACCEPTED)
@@ -2467,12 +3107,13 @@ pub(crate) struct McpAuthorization {
 
 /// Starts the OAuth auth-code flow for an OAuth server and returns the URL
 /// the browser must navigate to.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, server = %name))]
 async fn authorize_mcp_server(
     State(state): State<Arc<AppState>>,
-    ApiPath(name): ApiPath<String>,
+    caller: Caller,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
 ) -> Result<Json<McpAuthorization>, ApiError> {
-    let server = state
+    let server = caller
         .store
         .load_mcp_server(&name)
         .await?
@@ -2480,42 +3121,67 @@ async fn authorize_mcp_server(
     if server.auth != McpAuth::OAuth {
         return Err(ApiError::McpServerNotOAuth { name });
     }
-    let authorize_url = state.mcp_oauth.start_authorization(&server).await?;
+    let authorize_url = state
+        .mcp_oauth
+        .start_authorization(&caller.team_id, &server)
+        .await?;
     Ok(Json(McpAuthorization { authorize_url }))
 }
 
 /// The OAuth callback: the authorization server redirects the operator's
-/// browser here with `code`, `state`, `error`, and `iss`.
+/// browser here with `code`, `state`, `error`, and `iss`. Its path names no
+/// team: the flow `state` names holds the team it was started for. Only a
+/// member of that team completes it, so a user who opens another team's
+/// authorize URL cannot store their provider tokens in that team.
 #[instrument(skip_all)]
 async fn mcp_oauth_callback(
     State(state): State<Arc<AppState>>,
+    signed_in: Result<SignedIn, ApiError>,
     ApiQuery(query): ApiQuery<OAuthCallbackQuery>,
 ) -> Result<Response, ApiError> {
-    // A failed callback becomes an `ApiError`, whose response logs the full
-    // chain and maps the status like every other route.
-    let name = state.mcp_oauth.complete_authorization(&query).await?;
+    // The flow is taken before the user is checked, so a refused callback
+    // still uses up its state. A failed callback becomes an `ApiError`, whose
+    // response logs the full chain and maps the status like every other
+    // route.
+    let pending = state.mcp_oauth.take_flow(&query).await?;
+    let SignedIn { user_id } = signed_in?;
+    let team = pending.team().as_str().to_string();
+    if state
+        .directory
+        .member_role(&team, &user_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::TeamNotFound { team });
+    }
+    let (store, name) = state
+        .mcp_oauth
+        .complete_authorization(&state.directory, &state.master_key, pending, &query)
+        .await?;
     // The tokens are stored, so the server connects now rather than at its
     // task's next backoff.
-    state.mcp.connect(&name).await;
+    state.mcp.for_team(&store).connect(&name).await;
     // The browser left Setup to sign in, so it goes back there. A failure
     // above answers with the error instead, which the reader can read.
-    Ok(Redirect::to(crate::ui::setup_path()).into_response())
+    Ok(Redirect::to(&crate::ui::setup_path(&team)).into_response())
 }
 
 /// One stored MCP server row, or a 404 when the server is unknown. The row
 /// carries the manager's step-up URL when one is pending. The manager answers
 /// first, because dropping a step-up whose flow is gone clears the error the
 /// row records.
-async fn mcp_server_row(state: &AppState, name: &str) -> Result<McpServer, ApiError> {
-    let reauthorize_url = state.mcp.reauthorize_url(name).await;
-    let mut row =
-        state
-            .store
-            .get_mcp_server(name)
-            .await?
-            .ok_or_else(|| ApiError::McpServerNotFound {
-                name: name.to_string(),
-            })?;
+async fn mcp_server_row(
+    state: &AppState,
+    store: &TeamStore,
+    name: &str,
+) -> Result<McpServer, ApiError> {
+    let reauthorize_url = state.mcp.for_team(store).reauthorize_url(name).await;
+    let mut row = store
+        .get_mcp_server(name)
+        .await?
+        .ok_or_else(|| ApiError::McpServerNotFound {
+            name: name.to_string(),
+        })?;
     row.reauthorize_url = reauthorize_url;
     Ok(row)
 }
@@ -2530,7 +3196,7 @@ fn validate_mcp_url(url: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Deserialize, JsonSchema)]
 pub(crate) struct AddMessageRequest {
     /// The message, or a text answer to the open question. Ignored when
     /// `answers` is given.
@@ -2549,16 +3215,28 @@ pub(crate) struct AddMessageRequest {
     redirect: bool,
 }
 
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for AddMessageRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AddMessageRequest")
+            .field("content_len", &self.content.len())
+            .field("answers", &self.answers)
+            .field("redirect", &self.redirect)
+            .finish()
+    }
+}
+
 /// Accepts a user message for a session. Only the owner of a tree accepts
 /// input: attaching to a child session is watch-only, so a message aimed at
 /// a child is refused.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn add_message(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiJson(req): ApiJson<AddMessageRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
+    let Some(session) = caller.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
     };
     ensure_root(&session)?;
@@ -2566,7 +3244,7 @@ async fn add_message(
     // the session whose question it is receives them as one text.
     let (content, answers) = match &req.answers {
         Some(answers) => {
-            let Some(ask) = state.store.open_ask(&id).await? else {
+            let Some(ask) = caller.store.open_ask(&id).await? else {
                 return Err(ApiError::NoQuestionOnScreen { id });
             };
             let answers = answer_texts(&ask.questions, answers)?;
@@ -2583,9 +3261,11 @@ async fn add_message(
     // leaf's loop is woken, exactly like a `message_child` message, while the
     // root is left out of the turn entirely.
     if !req.redirect || req.answers.is_some() {
-        match state.store.route_answer(&id, &content, &answers).await? {
+        match caller.store.route_answer(&id, &content, &answers).await? {
             RouteAnswer::Routed { leaf_id } => {
-                state.loops.send(&leaf_id, LoopEvent::ParentMessage);
+                state
+                    .loops
+                    .send(&caller.team_id, &leaf_id, LoopEvent::ParentMessage);
                 info!(
                     session_id = %id,
                     leaf_id = %leaf_id,
@@ -2606,9 +3286,15 @@ async fn add_message(
         }
     }
     if !record_answers {
-        message_root(&state, &id, content).await?;
-    } else if state.store.answer_open_ask(&id, &content, &answers).await? {
-        state.loops.send(&id, LoopEvent::UserMessage);
+        message_root(&state, &caller.store, &id, content).await?;
+    } else if caller
+        .store
+        .answer_open_ask(&id, &content, &answers)
+        .await?
+    {
+        state
+            .loops
+            .send(&caller.team_id, &id, LoopEvent::UserMessage);
     } else {
         return Err(ApiError::NoQuestionOnScreen { id });
     }
@@ -2621,16 +3307,16 @@ async fn add_message(
 /// runs until the user sends their next message. When the user does, the
 /// marker precedes it in the thread and in the transcript. 409 when the
 /// session has no unanswered question on screen.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn reject_ask(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
+    let Some(session) = caller.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
     };
     ensure_root(&session)?;
-    if state.store.reject_ask(&id, USER_REJECTED_TEXT).await? {
+    if caller.store.reject_ask(&id, USER_REJECTED_TEXT).await? {
         info!(session_id = %id, "the user rejected the question on screen");
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -2647,12 +3333,13 @@ async fn reject_ask(
 /// with no queued wake is not stopped — while `waiting_for_input` and
 /// `interrupted` mean the root's own session is already parked, so the press
 /// stops the rest of the tree.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn interrupt(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
+    let Some(session) = caller.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id });
     };
     ensure_root(&session)?;
@@ -2660,9 +3347,9 @@ async fn interrupt(
         session.state,
         SessionState::Running | SessionState::Creating
     ) {
-        state.loops.interrupt(&id);
+        state.loops.interrupt(&caller.team_id, &id);
     } else {
-        interrupt_tree(&state, &id).await?;
+        interrupt_tree(&state, &caller.store, &id).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2677,36 +3364,35 @@ async fn interrupt(
 /// interrupt loop cancels any resume a mid-wake parent dispatched after the
 /// mark — a `message_child` that would otherwise start a turn in a child
 /// that is supposed to hold.
-async fn interrupt_tree(state: &AppState, owner: &str) -> Result<(), ApiError> {
+async fn interrupt_tree(state: &AppState, store: &TeamStore, owner: &str) -> Result<(), ApiError> {
     let mut descendants = Vec::new();
     let mut stack = vec![owner.to_string()];
     while let Some(id) = stack.pop() {
-        let children = state.store.child_sessions(&id).await?;
+        let children = store.child_sessions(&id).await?;
         for child in children {
             stack.push(child.id.clone());
             descendants.push(child);
         }
     }
     for child in &descendants {
-        let Some(child) = state.store.get_session(&child.id).await? else {
+        let Some(child) = store.get_session(&child.id).await? else {
             continue;
         };
         if matches!(child.state, SessionState::Stopped) {
             continue;
         }
-        state
-            .store
+        store
             .mark_interrupted(&child.id, InterruptCause::User)
             .await?;
     }
     for child in &descendants {
-        let Some(child) = state.store.get_session(&child.id).await? else {
+        let Some(child) = store.get_session(&child.id).await? else {
             continue;
         };
         if matches!(child.state, SessionState::Stopped) {
             continue;
         }
-        state.loops.interrupt(&child.id);
+        state.loops.interrupt(store.team_id(), &child.id);
         info!(
             session_id = %child.id,
             owner_id = %owner,
@@ -2716,7 +3402,7 @@ async fn interrupt_tree(state: &AppState, owner: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The fields `PATCH /api/v1/sessions/{id}` changes.
+/// The fields `PATCH /api/v1/teams/{team}/sessions/{id}` changes.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct UpdateSessionRequest {
     #[serde(default)]
@@ -2727,36 +3413,44 @@ pub(crate) struct UpdateSessionRequest {
 
 /// Changes a root session's persona, then its permission, so a request that
 /// names both ends on the permission it names.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn update_session(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiJson(req): ApiJson<UpdateSessionRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(session) = state.store.get_session(&id).await? else {
+    let Some(session) = caller.store.get_session(&id).await? else {
         return Err(ApiError::SessionNotFound { id: id.clone() });
     };
     ensure_root(&session)?;
     if let Some(persona) = req.persona {
-        switch_persona(&state, &session, persona).await?;
+        switch_persona(&state, &caller.store, &session, persona).await?;
     }
     if let Some(permission) = req.permission {
-        set_permission(&state, &session, permission).await?;
+        set_permission(&state, &caller.store, &session, permission).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_permission(
     state: &AppState,
+    store: &TeamStore,
     session: &Session,
     permission: Permission,
 ) -> Result<(), ApiError> {
-    state.store.set_permission(&session.id, permission).await?;
+    store.set_permission(&session.id, permission).await?;
     // The forward is best-effort: the store is authoritative and the loop
     // gates the tool schema per turn, so a node restart reverting the
     // executor to its persisted permission is not a safety hole.
-    if let Err(error) =
-        set_executor_permission(&state.tunnels, &session.node, &session.id, permission).await
+    if let Err(error) = set_executor_permission(
+        &state.tunnels,
+        store.team_id(),
+        &session.node,
+        &session.id,
+        permission,
+    )
+    .await
     {
         warn!(
             msg = "failed to forward the permission change to the executor",
@@ -2777,13 +3471,14 @@ async fn set_permission(
 /// `set_permission`.
 async fn switch_persona(
     state: &AppState,
+    store: &TeamStore,
     session: &Session,
     persona: String,
 ) -> Result<(), ApiError> {
-    let (name, config, _provider) = state.resolve_persona(&Some(persona))?;
+    let (name, config) = state.resolve_persona(&Some(persona))?;
+    state.check_model_key(store, &config.model).await?;
     let permission_changed = session.permission != config.permission;
-    state
-        .store
+    store
         .switch_persona(
             &session.id,
             &name,
@@ -2797,6 +3492,7 @@ async fn switch_persona(
     if permission_changed
         && let Err(error) = set_executor_permission(
             &state.tunnels,
+            store.team_id(),
             &session.node,
             &session.id,
             config.permission,
@@ -2818,7 +3514,7 @@ pub(crate) struct EventsQuery {
     /// Replay only the newest this-many messages, with the events between
     /// them, when the request carries no cursor. The stream then opens with a
     /// `history` frame saying where the replay starts, so the client can ask
-    /// `/api/v1/sessions/{id}/events/history` for what came before it.
+    /// `/api/v1/teams/{team}/sessions/{id}/events/history` for what came before it.
     tail: Option<usize>,
 }
 
@@ -2845,20 +3541,20 @@ pub(crate) struct HistoryPage {
 
 /// The session's events before `before`, a page of messages at a time, for a
 /// client that opened the stream with `tail=` and is reading back.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn history(
-    State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiQuery(query): ApiQuery<HistoryQuery>,
 ) -> Result<Json<HistoryPage>, ApiError> {
-    if state.store.get_session(&id).await?.is_none() {
+    if caller.store.get_session(&id).await?.is_none() {
         return Err(ApiError::SessionNotFound { id });
     }
     let messages = query
         .messages
         .unwrap_or(HISTORY_PAGE_DEFAULT)
         .min(HISTORY_PAGE_MAX);
-    let page = state
+    let page = caller
         .store
         .events_page(&id, Some(query.before), messages)
         .await?;
@@ -2876,23 +3572,25 @@ async fn history(
 /// live text deltas from the loop's broadcast channel. While the stream is
 /// open the store is polled for new durable events, so a client that joined
 /// mid-turn still sees the terminal state.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 async fn events(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
     ApiQuery(query): ApiQuery<EventsQuery>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    if state.store.get_session(&id).await?.is_none() {
+    if caller.store.get_session(&id).await?.is_none() {
         return Err(ApiError::SessionNotFound { id });
     }
-    session_stream(state, id, query, &headers).await
+    session_stream(state, caller.store, id, query, &headers).await
 }
 
 /// The stream `events` serves: session `id`'s durable events, then live
 /// deltas from its loop.
 async fn session_stream(
     state: Arc<AppState>,
+    store: TeamStore,
     id: String,
     query: EventsQuery,
     headers: &HeaderMap,
@@ -2912,8 +3610,7 @@ async fn session_stream(
     // rather than replaying the tail again.
     let (history, replayed, read_to) = match (cursor, query.tail) {
         (None, Some(tail)) => {
-            let page = state
-                .store
+            let page = store
                 .scoped_events_page(scope.clone(), None, tail.min(HISTORY_PAGE_MAX))
                 .await?;
             let before = page.events.first().map(|event| event.seq);
@@ -2924,8 +3621,7 @@ async fn session_stream(
             )
         }
         _ => {
-            let read = state
-                .store
+            let read = store
                 .scoped_events_after(scope.clone(), cursor.unwrap_or(0))
                 .await?;
             (None, read.events, read.last_seq)
@@ -2939,7 +3635,12 @@ async fn session_stream(
     // Polls the store for durable events past the last emitted seq. Events
     // at or below the cursor are skipped, so a replay that overlaps a poll
     // never duplicates a frame.
-    let store = state.store.clone();
+    let live = match state.loops.subscribe(store.team_id(), &id) {
+        Some(receiver) => live_output(receiver)
+            .map(|text| Ok(events_frame(SessionEventsFrame::Delta(LiveDelta { text }))))
+            .boxed(),
+        None => stream::empty().boxed(),
+    };
     let poll = stream::unfold(
         (store, scope, last_seq),
         move |(store, scope, mut last_seq)| async move {
@@ -2958,13 +3659,6 @@ async fn session_stream(
     )
     .flatten()
     .boxed();
-
-    let live = match state.loops.subscribe(&id) {
-        Some(receiver) => live_output(receiver)
-            .map(|text| Ok(events_frame(SessionEventsFrame::Delta(LiveDelta { text }))))
-            .boxed(),
-        None => stream::empty().boxed(),
-    };
 
     Ok(Sse::new(stream::select(replay.chain(poll), live))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
@@ -2999,11 +3693,12 @@ fn events_frame(frame: SessionEventsFrame) -> SseEvent {
 /// node's next poll.
 async fn enqueue_and_await(
     state: &Arc<AppState>,
+    team_id: &TeamId,
     node: &str,
     command: NodeCommand,
 ) -> Result<CommandResult, ApiError> {
     let (reply, reply_rx) = oneshot::channel();
-    state.commands.enqueue(node, command, Some(reply));
+    state.commands.enqueue(team_id, node, command, Some(reply));
     match tokio::time::timeout(Duration::from_secs(SPAWN_TIMEOUT_SECS), reply_rx).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(_)) => Err(ApiError::Internal(anyhow::anyhow!(
@@ -3017,22 +3712,27 @@ async fn enqueue_and_await(
 
 /// Accepts a node's outbound tunnel. The node keeps the connection; tool
 /// calls addressed to its sessions open logical connections on it per
-/// request.
+/// request. The node's token names the node; a tunnel for another node is
+/// refused.
 async fn tunnel(
     State(state): State<Arc<AppState>>,
+    AuthenticatedNode(enrolled): AuthenticatedNode,
     ApiPath(node): ApiPath<String>,
     mut req: Request<Body>,
 ) -> Response {
-    // The store cannot gate this route: the node opens its tunnel at boot,
-    // before any clone or dev session exists. A tunnel for a node the store
-    // has no sessions on is inert — no loop dispatches tools on it — so it is
-    // harmless.
+    if node != enrolled.name {
+        return ApiError::Unauthenticated.into_response();
+    }
+    // The node opens its tunnel at boot, before any session exists. A tunnel
+    // for a node the store has no sessions on is inert: no loop dispatches
+    // tools on it.
     let upgrade = match req.extensions_mut().remove::<OnUpgrade>() {
         Some(upgrade) if wants_tunnel_upgrade(&req) => upgrade,
         _ => return ApiError::TunnelUpgradeRequired { node }.into_response(),
     };
 
     let tunnels = state.tunnels.clone();
+    let directory = state.directory.clone();
     tokio::spawn(async move {
         let stream = match upgrade.await {
             Ok(stream) => stream,
@@ -3042,9 +3742,18 @@ async fn tunnel(
             }
         };
         let (tunnel, _opens) = Tunnel::new(TokioIo::new(stream));
-        tunnels.register(&node, tunnel.clone());
-        tunnel.closed().await;
-        tunnels.unregister_if_current(&node, &tunnel);
+        tunnels.register(&enrolled.team_id, &node, tunnel.clone());
+        // A removal deletes the row before it closes the tunnel, so a check
+        // after the register finds every removal that missed this tunnel.
+        match directory.has_node(&enrolled.team_id, &enrolled.name).await {
+            Ok(true) => tunnel.closed().await,
+            Ok(false) => {}
+            Err(error) => {
+                warn!(node = %node, error = %error, "failed to check the node is enrolled; closing its tunnel");
+            }
+        }
+        tunnels.unregister_if_current(&enrolled.team_id, &node, &tunnel);
+        tunnel.close();
     });
 
     Response::builder()
@@ -3086,7 +3795,7 @@ fn now_secs() -> i64 {
 /// first occurrence, and empty entries are dropped. A name that is unknown or
 /// disabled fails before any node work or store write. Preserves the request
 /// order so the stored value reads exactly as the user picked it.
-async fn resolve_mcp_servers(state: &AppState, requested: &[String]) -> Result<String, ApiError> {
+async fn resolve_mcp_servers(store: &TeamStore, requested: &[String]) -> Result<String, ApiError> {
     let mut seen = std::collections::HashSet::new();
     let mut resolved = Vec::new();
     for name in requested {
@@ -3094,11 +3803,13 @@ async fn resolve_mcp_servers(state: &AppState, requested: &[String]) -> Result<S
         if name.is_empty() || !seen.insert(name.to_string()) {
             continue;
         }
-        let server = state.store.get_mcp_server(name).await?.ok_or_else(|| {
-            ApiError::McpServerUnavailable {
-                name: name.to_string(),
-            }
-        })?;
+        let server =
+            store
+                .get_mcp_server(name)
+                .await?
+                .ok_or_else(|| ApiError::McpServerUnavailable {
+                    name: name.to_string(),
+                })?;
         if !server.enabled {
             return Err(ApiError::McpServerUnavailable {
                 name: name.to_string(),
@@ -3113,21 +3824,20 @@ async fn resolve_mcp_servers(state: &AppState, requested: &[String]) -> Result<S
 /// turn when a prompt is present.
 async fn start_session(
     state: &AppState,
+    store: &TeamStore,
+    created_by: &str,
     session: &Session,
-    provider: Arc<dyn Provider>,
 ) -> Result<(), ApiError> {
-    state.store.create_session(session).await?;
+    store.create_session(session, created_by).await?;
     state.loops.start(
         &session.id,
-        state.store.clone(),
-        provider,
+        store.clone(),
         state.tunnels.clone(),
         &session.model,
     );
     match &session.prompt {
         Some(prompt) => {
-            state
-                .store
+            store
                 .append_message(
                     &session.id,
                     Role::User,
@@ -3136,11 +3846,10 @@ async fn start_session(
                     },
                 )
                 .await?;
-            state.loops.wake(&session.id);
+            state.loops.wake(store.team_id(), &session.id);
         }
         None => {
-            state
-                .store
+            store
                 .set_state(&session.id, SessionState::WaitingForInput)
                 .await?;
         }
@@ -3152,6 +3861,7 @@ async fn start_session(
 pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::net::SocketAddr;
+    use std::ops::Deref;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -3159,10 +3869,10 @@ pub(crate) mod tests {
 
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use bosun_agent::adapters::Models;
     use bosun_agent::adapters::provider_for;
     use bosun_agent::agent_loop::McpConnections;
-    use bosun_agent::config::ResolvedModel;
-    use bosun_agent::config::resolve_api_key;
+    use bosun_agent::provider::Provider;
     use bosun_agent::provider::ProviderCall;
     use bosun_agent::provider::ProviderError;
     use bosun_agent::provider::StopReason;
@@ -3177,6 +3887,15 @@ pub(crate) mod tests {
     use bosun_common::tool::write_tool_frame;
     use bosun_common::types::SessionInfo;
     use bosun_common::types::UpdateStatus;
+    use bosun_store::team_store::TeamId;
+    use bosun_store::testing::TEST_TEAM;
+    use bosun_store::testing::TEST_USER;
+    use bosun_store::testing::TestStore;
+    use bosun_store::testing::enrol_test_node;
+    use bosun_store::testing::signed_in_user;
+    use bosun_store::testing::test_master_key;
+    use bosun_store::testing::test_store;
+    use bosun_test_support::capture_logs;
     use bosun_test_support::stub_backend;
     use bosun_test_support::wait_for;
     use bytes::Bytes;
@@ -3185,7 +3904,6 @@ pub(crate) mod tests {
     use hyper_util::rt::TokioIo;
     use serde_json::Value;
     use serde_json::json;
-    use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio::net::TcpStream;
     use tokio::sync::mpsc;
@@ -3246,51 +3964,187 @@ pub(crate) mod tests {
         }
     }
 
-    /// A control-plane state backed by a fresh store in `dir`, with no models
+    /// The test store's team, the one `TestState` signs its user in to.
+    pub(crate) fn test_team() -> TeamId {
+        TeamId::trusted(TEST_TEAM.to_string()).unwrap()
+    }
+
+    /// The token of the user every `TestState` signs in. `client` sends it.
+    pub(crate) const TEST_SESSION_TOKEN: &str = "test-session-token";
+
+    /// A control-plane state, the test database its store reads, and the
+    /// store of the team its user is signed in to. The database lives as
+    /// long as the state.
+    pub(crate) struct TestState {
+        state: Arc<AppState>,
+        pub(crate) store: TeamStore,
+        pub(crate) team: TeamId,
+        pub(crate) test_store: TestStore,
+    }
+
+    impl TestState {
+        /// A state with `TEST_USER` signed in with `TEST_SESSION_TOKEN`, as
+        /// the only admin of `TEST_TEAM`, the test store's team.
+        async fn new(state: AppState, test_store: TestStore) -> Self {
+            let state = Self::signed_out(state, test_store);
+            state.sign_in_test_user().await;
+            state
+        }
+
+        /// A state with no user and no sign-in.
+        fn signed_out(state: AppState, test_store: TestStore) -> Self {
+            Self {
+                state: Arc::new(state),
+                store: test_store.store.clone(),
+                team: test_store.team_id().clone(),
+                test_store,
+            }
+        }
+
+        async fn sign_in_test_user(&self) {
+            // The test routes name the team in their paths.
+            assert_eq!(TEST_TEAM, "team-a");
+            signed_in_user(
+                &self.test_store.database.pool,
+                TEST_USER,
+                TEST_TEAM,
+                TEST_SESSION_TOKEN,
+            )
+            .await;
+        }
+    }
+
+    /// The `Cookie` header value that signs a request in with `token`.
+    pub(crate) fn session_cookie(token: &str) -> String {
+        format!("{}={token}", crate::sign_in::SESSION_COOKIE)
+    }
+
+    /// A client whose every request is signed in as `TestState`'s user.
+    pub(crate) fn client() -> reqwest::Client {
+        client_builder().build().unwrap()
+    }
+
+    /// A client builder whose every request is signed in as `TestState`'s
+    /// user.
+    pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&session_cookie(TEST_SESSION_TOKEN)).unwrap(),
+        );
+        reqwest::Client::builder().default_headers(headers)
+    }
+
+    /// A GET signed in as `TestState`'s user.
+    pub(crate) async fn signed_get(
+        url: impl reqwest::IntoUrl,
+    ) -> reqwest::Result<reqwest::Response> {
+        client().get(url).send().await
+    }
+
+    /// A client whose every request carries `token` as the node token.
+    pub(crate) fn node_client(token: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    /// A client for the node named `name`, enrolled in `TEST_TEAM`.
+    pub(crate) async fn enrolled_node_client(state: &AppState, name: &str) -> reqwest::Client {
+        node_client(&enrol_test_node(state.directory.pool(), TEST_TEAM, name).await)
+    }
+
+    impl Deref for TestState {
+        type Target = Arc<AppState>;
+
+        fn deref(&self) -> &Arc<AppState> {
+            &self.state
+        }
+    }
+
+    /// A control-plane state backed by a fresh test database, with no models
     /// configured and a GitHub client aimed at a dead port: tests that never
     /// fetch use this.
-    pub(crate) fn test_state(dir: &tempfile::TempDir) -> Arc<AppState> {
-        test_state_with_redirect_uri(dir, None)
+    pub(crate) async fn test_state() -> TestState {
+        test_state_with_redirect_uri(None).await
     }
 
     /// The same state as [`test_state`], with the OAuth callback configured at
     /// `redirect_uri`. The manager and the routes share one OAuth context, as
     /// the control plane does, so a step-up flow the manager starts is the one
     /// the callback completes.
-    fn test_state_with_redirect_uri(
-        dir: &tempfile::TempDir,
+    async fn test_state_with_redirect_uri(redirect_uri: Option<&str>) -> TestState {
+        let state = test_state_with(
+            redirect_uri,
+            IdentityProviders::default(),
+            SignIn::default(),
+        )
+        .await;
+        state.sign_in_test_user().await;
+        state
+    }
+
+    /// [`test_state`] whose loops call `models`.
+    pub(crate) async fn test_state_with_models(models: Models) -> TestState {
+        let state = test_state_on(
+            None,
+            IdentityProviders::default(),
+            SignIn::default(),
+            models,
+        )
+        .await;
+        state.sign_in_test_user().await;
+        state
+    }
+
+    /// A state with no user signed in, for the sign-in tests.
+    pub(crate) async fn test_state_with(
         redirect_uri: Option<&str>,
-    ) -> Arc<AppState> {
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let oauth = McpOAuthContext::new(
-            reqwest::Client::new(),
-            store.clone(),
-            redirect_uri.map(str::to_string),
-        );
-        Arc::new(AppState {
+        identity_providers: IdentityProviders,
+        sign_in: SignIn,
+    ) -> TestState {
+        test_state_on(
+            redirect_uri,
+            identity_providers,
+            sign_in,
+            Models::fixed(HashMap::new(), None),
+        )
+        .await
+    }
+
+    async fn test_state_on(
+        redirect_uri: Option<&str>,
+        identity_providers: IdentityProviders,
+        sign_in: SignIn,
+        models: Models,
+    ) -> TestState {
+        let store = test_store().await;
+        let oauth = McpOAuthContext::new(client(), redirect_uri.map(str::to_string));
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
-            loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
-            )),
-            providers: HashMap::new(),
+            loops: Arc::new(AgentRegistry::new(models, HashMap::new(), HashMap::new())),
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: redirect_uri.map(str::to_string),
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: Arc::new(McpManager::new(
-                store.clone(),
-                oauth.clone(),
-                reqwest::Client::new(),
-            )),
+            identity_providers,
+            sign_in,
+            mcp: Arc::new(McpManagers::new(oauth.clone(), client())),
             mcp_oauth: oauth,
-        })
+        };
+        TestState::signed_out(state, store)
     }
 
     /// The `code` of an error response's body.
@@ -3449,33 +4303,35 @@ pub(crate) mod tests {
     /// A state whose providers map holds one dummy provider per model and
     /// whose persona catalog holds one persona per `(name, model)` pair, all
     /// read-write with every tool allowed.
-    fn state_with_personas(
-        dir: &tempfile::TempDir,
+    async fn state_with_personas(
         providers: &[&str],
         personas: &[(&str, &str)],
         default_persona: Option<&str>,
-    ) -> Arc<AppState> {
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        Arc::new(AppState {
+    ) -> TestState {
+        let store = test_store().await;
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(
+                    providers
+                        .iter()
+                        .map(|name| {
+                            (
+                                name.to_string(),
+                                Arc::new(DummyProvider) as Arc<dyn Provider>,
+                            )
+                        })
+                        .collect(),
+                    None,
+                ),
                 HashMap::new(),
                 HashMap::new(),
             )),
-            providers: providers
-                .iter()
-                .map(|name| {
-                    (
-                        name.to_string(),
-                        Arc::new(DummyProvider) as Arc<dyn Provider>,
-                    )
-                })
-                .collect(),
             personas: personas
                 .iter()
                 .map(|(name, model)| {
@@ -3495,14 +4351,17 @@ pub(crate) mod tests {
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store, None),
-        })
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        TestState::new(state, store).await
     }
 
     fn persona_for<'a>(state: &'a AppState, name: &str) -> (&'a PersonaConfig, String) {
         let requested = Some(name.to_string());
-        let (_name, persona, _provider) = state.resolve_persona(&requested).unwrap();
+        let (_name, persona) = state.resolve_persona(&requested).unwrap();
         (persona, persona.model.clone())
     }
 
@@ -3525,76 +4384,96 @@ pub(crate) mod tests {
     /// A state built the way main() builds one: the loop registry and the
     /// request path share the same provider and persona maps, so a persona
     /// switch re-resolves the loop's provider from the session's new model.
-    fn state_with_catalog(
-        dir: &tempfile::TempDir,
+    async fn state_with_catalog(
         providers: HashMap<String, Arc<dyn Provider>>,
         personas: HashMap<String, PersonaConfig>,
         default_persona: Option<&str>,
-    ) -> Arc<AppState> {
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        Arc::new(AppState {
+    ) -> TestState {
+        state_with_catalog_on(test_store().await, providers, personas, default_persona).await
+    }
+
+    /// [`state_with_catalog`] on `store`, for a test that writes rows before
+    /// it builds the state.
+    async fn state_with_catalog_on(
+        store: TestStore,
+        providers: HashMap<String, Arc<dyn Provider>>,
+        personas: HashMap<String, PersonaConfig>,
+        default_persona: Option<&str>,
+    ) -> TestState {
+        state_with_models_on(
+            store,
+            Models::fixed(providers, None),
+            personas,
+            default_persona,
+        )
+        .await
+    }
+
+    /// [`state_with_catalog_on`] with `models` as they are.
+    async fn state_with_models_on(
+        store: TestStore,
+        models: Models,
+        personas: HashMap<String, PersonaConfig>,
+        default_persona: Option<&str>,
+    ) -> TestState {
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
-            loops: Arc::new(AgentRegistry::new(
-                providers.clone(),
-                personas.clone(),
-                HashMap::new(),
-            )),
-            providers,
+            loops: Arc::new(AgentRegistry::new(models, personas.clone(), HashMap::new())),
             personas,
             default_persona: default_persona.map(ToString::to_string),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store, None),
-        })
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        TestState::new(state, store).await
     }
 
-    #[test]
-    fn resolve_persona_prefers_the_requested_name() {
-        let dir = tempdir().unwrap();
+    #[tokio::test]
+    async fn resolve_persona_prefers_the_requested_name() {
         let state = state_with_personas(
-            &dir,
             &["alpha", "beta"],
             &[("coder", "beta"), ("reviewer", "alpha")],
             Some("reviewer"),
-        );
+        )
+        .await;
         let (persona, model) = persona_for(&state, "coder");
         assert_eq!(persona.model, "beta");
         assert_eq!(model, "beta");
     }
 
-    #[test]
-    fn resolve_persona_uses_the_default_when_none_is_requested() {
-        let dir = tempdir().unwrap();
+    #[tokio::test]
+    async fn resolve_persona_uses_the_default_when_none_is_requested() {
         let state = state_with_personas(
-            &dir,
             &["alpha", "beta"],
             &[("coder", "beta"), ("reviewer", "alpha")],
             Some("reviewer"),
-        );
-        let (_name, persona, _provider) = state.resolve_persona(&None).unwrap();
+        )
+        .await;
+        let (_name, persona) = state.resolve_persona(&None).unwrap();
         assert_eq!(persona.model, "alpha", "the default persona wins");
     }
 
-    #[test]
-    fn resolve_persona_without_a_default_is_no_persona() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["alpha"], &[("coder", "alpha")], None);
+    #[tokio::test]
+    async fn resolve_persona_without_a_default_is_no_persona() {
+        let state = state_with_personas(&["alpha"], &[("coder", "alpha")], None).await;
         assert!(matches!(
             state.resolve_persona(&None),
             Err(ApiError::NoPersona)
         ));
     }
 
-    #[test]
-    fn resolve_persona_rejects_an_unknown_requested_name() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["alpha"], &[("coder", "alpha")], Some("coder"));
+    #[tokio::test]
+    async fn resolve_persona_rejects_an_unknown_requested_name() {
+        let state = state_with_personas(&["alpha"], &[("coder", "alpha")], Some("coder")).await;
         let requested = Some("ghost".to_string());
         assert!(matches!(
             state.resolve_persona(&requested),
@@ -3602,20 +4481,18 @@ pub(crate) mod tests {
         ));
     }
 
-    #[test]
-    fn resolve_persona_rejects_an_unknown_default() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["alpha"], &[("coder", "alpha")], Some("ghost"));
+    #[tokio::test]
+    async fn resolve_persona_rejects_an_unknown_default() {
+        let state = state_with_personas(&["alpha"], &[("coder", "alpha")], Some("ghost")).await;
         assert!(matches!(
             state.resolve_persona(&None),
             Err(ApiError::PersonaNotFound { persona }) if persona == "ghost"
         ));
     }
 
-    #[test]
-    fn resolve_persona_rejects_a_persona_whose_model_has_no_provider() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &[], &[("coder", "ghost")], Some("coder"));
+    #[tokio::test]
+    async fn resolve_persona_rejects_a_persona_whose_model_has_no_provider() {
+        let state = state_with_personas(&[], &[("coder", "ghost")], Some("coder")).await;
         assert!(matches!(
             state.resolve_persona(&None),
             Err(ApiError::PersonaModelNotFound { persona, model })
@@ -3625,40 +4502,84 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn recover_starts_loops_for_sessions_with_a_configured_model() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], None);
+        let state = state_with_personas(&["test"], &[("coder", "test")], None).await;
         let mut ghost = session("ghost");
         ghost.model = "ghost".into();
-        state.store.create_session(&session("s1")).await.unwrap();
-        state.store.create_session(&ghost).await.unwrap();
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        state.store.create_session(&ghost, TEST_USER).await.unwrap();
 
         recover(&state).await;
 
         assert!(
-            state.loops.subscribe("s1").is_some(),
+            state.loops.subscribe(&state.team, "s1").is_some(),
             "a session with a configured model gets a loop"
         );
         assert!(
-            state.loops.subscribe("ghost").is_none(),
+            state.loops.subscribe(&state.team, "ghost").is_none(),
             "a session without a configured model gets no loop"
         );
     }
 
     #[tokio::test]
+    async fn recover_restores_the_sessions_of_every_team() {
+        let state = state_with_personas(&["test"], &[("coder", "test")], None).await;
+        let team_b = TeamId::trusted("team-b".into()).unwrap();
+        state.directory.ensure_team(&team_b, "B").await.unwrap();
+        let other = TeamStore::for_team(state.directory.pool().clone(), &test_master_key(), team_b);
+        let mut waiting = session("b-waiting");
+        waiting.state = SessionState::WaitingForInput;
+        other.create_session(&waiting, TEST_USER).await.unwrap();
+        other
+            .create_session(&session("b-creating"), TEST_USER)
+            .await
+            .unwrap();
+        state
+            .store
+            .create_session(&session("a-creating"), TEST_USER)
+            .await
+            .unwrap();
+
+        recover(&state).await;
+
+        assert!(
+            state
+                .loops
+                .subscribe(other.team_id(), "b-waiting")
+                .is_some(),
+            "the second team's session gets a loop"
+        );
+        let a = state
+            .store
+            .get_session("a-creating")
+            .await
+            .unwrap()
+            .unwrap();
+        let b = other.get_session("b-creating").await.unwrap().unwrap();
+        assert_eq!(a.state, SessionState::Interrupted);
+        assert_eq!(b.state, SessionState::Interrupted);
+    }
+
+    #[tokio::test]
     async fn the_sessions_api_reports_parent_and_owner_for_clients_to_render_the_tree() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root-1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
         store
-            .create_session(&child_session("child-1", "root-1"))
+            .create_session(&session("root-1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("child-1", "root-1"), TEST_USER)
             .await
             .unwrap();
 
         let sessions: Value = client
-            .get(format!("http://{addr}/api/v1/sessions"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .send()
             .await
             .unwrap()
@@ -3680,7 +4601,9 @@ pub(crate) mod tests {
         assert_eq!(child["owner_id"], "root-1");
 
         let detail: Value = client
-            .get(format!("http://{addr}/api/v1/sessions/child-1"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/child-1"
+            ))
             .send()
             .await
             .unwrap()
@@ -3693,19 +4616,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_child_session_accepts_no_user_messages() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root-1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
         store
-            .create_session(&child_session("child-1", "root-1"))
+            .create_session(&session("root-1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("child-1", "root-1"), TEST_USER)
             .await
             .unwrap();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/child-1/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/child-1/messages"
+            ))
             .json(&json!({ "content": "hello" }))
             .send()
             .await
@@ -3719,7 +4646,9 @@ pub(crate) mod tests {
 
         // The owner keeps accepting input.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/root-1/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/root-1/messages"
+            ))
             .json(&json!({ "content": "hello" }))
             .send()
             .await
@@ -3730,14 +4659,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn mutating_endpoints_refuse_a_child_session() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root-1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
         store
-            .create_session(&child_session("child-1", "root-1"))
+            .create_session(&session("root-1"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("child-1", "root-1"), TEST_USER)
             .await
             .unwrap();
 
@@ -3747,14 +4678,18 @@ pub(crate) mod tests {
         let refused: Vec<(&str, reqwest::Response)> = vec![
             ("interrupt", {
                 client
-                    .post(format!("http://{addr}/api/v1/sessions/child-1/interrupt"))
+                    .post(format!(
+                        "http://{addr}/api/v1/teams/team-a/sessions/child-1/interrupt"
+                    ))
                     .send()
                     .await
                     .unwrap()
             }),
             ("permission", {
                 client
-                    .patch(format!("http://{addr}/api/v1/sessions/child-1"))
+                    .patch(format!(
+                        "http://{addr}/api/v1/teams/team-a/sessions/child-1"
+                    ))
                     .json(&json!({ "permission": "read_only" }))
                     .send()
                     .await
@@ -3762,7 +4697,9 @@ pub(crate) mod tests {
             }),
             ("persona", {
                 client
-                    .patch(format!("http://{addr}/api/v1/sessions/child-1"))
+                    .patch(format!(
+                        "http://{addr}/api/v1/teams/team-a/sessions/child-1"
+                    ))
                     .json(&json!({ "persona": "coder" }))
                     .send()
                     .await
@@ -3792,7 +4729,9 @@ pub(crate) mod tests {
         // Stop cascades: stopping this child (which has no subtree of its
         // own) removes its row.
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/child-1"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/child-1"
+            ))
             .send()
             .await
             .unwrap();
@@ -3804,13 +4743,15 @@ pub(crate) mod tests {
 
         // The owner keeps accepting the same actions.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/root-1/interrupt"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/root-1/interrupt"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/root-1"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/root-1"))
             .json(&json!({ "permission": "read_only" }))
             .send()
             .await
@@ -3845,31 +4786,34 @@ pub(crate) mod tests {
         let backend_addr = stub_backend().await;
         let session_id = uuid::Uuid::new_v4().to_string();
 
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         state
             .store
-            .create_session(&Session {
-                id: session_id.clone(),
-                node: "n1".into(),
-                repo_url: None,
-                git_ref: None,
-                dir: "/tmp/x".into(),
-                model: "test".into(),
-                persona: Some("coder".into()),
-                parent_id: None,
-                owner_id: session_id.clone(),
-                permission: Permission::ReadWrite,
-                allowed_tools: "*".into(),
-                mcp_servers: "".into(),
-                state: SessionState::WaitingForInput,
-                interrupt_cause: None,
-                created_at_secs: 1_700_000_000,
-                prompt: None,
-                summary: None,
-            })
+            .create_session(
+                &Session {
+                    id: session_id.clone(),
+                    node: "n1".into(),
+                    repo_url: None,
+                    git_ref: None,
+                    dir: "/tmp/x".into(),
+                    model: "test".into(),
+                    persona: Some("coder".into()),
+                    parent_id: None,
+                    owner_id: session_id.clone(),
+                    permission: Permission::ReadWrite,
+                    allowed_tools: "*".into(),
+                    mcp_servers: "".into(),
+                    state: SessionState::WaitingForInput,
+                    interrupt_cause: None,
+                    created_at_secs: 1_700_000_000,
+                    prompt: None,
+                    summary: None,
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
+        let token = enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
         let addr = serve(state.clone()).await;
 
         let stream = TcpStream::connect(addr).await.unwrap();
@@ -3884,6 +4828,7 @@ pub(crate) mod tests {
             .method("GET")
             .uri("/node/v1/tunnel/n1")
             .header(header::HOST, addr.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, "bosun-tunnel")
             .body(http_body_util::Empty::<bytes::Bytes>::new())
@@ -3912,7 +4857,7 @@ pub(crate) mod tests {
         let tunnels = state.tunnels.clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let stream = match tunnels.open("n1", &session_id).await {
+            let stream = match tunnels.open(&state.team, "n1", &session_id).await {
                 Ok(stream) => stream,
                 Err(TunnelError::NoTunnel { .. }) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3950,15 +4895,19 @@ pub(crate) mod tests {
 
     const LISTED_ORIGIN: &str = "http://localhost:1420";
 
-    async fn serve_with_cors_origins(dir: &tempfile::TempDir, origins: &[&str]) -> SocketAddr {
-        let mut state = Arc::into_inner(test_state(dir)).unwrap();
-        state.cors_origins = origins.iter().map(|origin| origin.to_string()).collect();
-        serve(Arc::new(state)).await
+    /// Serves a state that allows `origins`, and returns the state with the
+    /// address, so its database lives as long as the caller holds it.
+    async fn serve_with_cors_origins(origins: &[&str]) -> (SocketAddr, TestState) {
+        let mut state = test_state().await;
+        Arc::get_mut(&mut state.state)
+            .expect("a new state has one owner")
+            .cors_origins = origins.iter().map(|origin| origin.to_string()).collect();
+        (serve(state.clone()).await, state)
     }
 
     /// A browser's preflight for a cross-origin POST with a JSON body.
     async fn preflight(addr: SocketAddr, path: &str, origin: &str) -> reqwest::Response {
-        reqwest::Client::new()
+        client()
             .request(Method::OPTIONS, format!("http://{addr}{path}"))
             .header(header::ORIGIN, origin)
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
@@ -3970,9 +4919,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_preflight_from_a_listed_origin_is_allowed_on_the_client_api() {
-        let dir = tempdir().unwrap();
-        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
-        let response = preflight(addr, "/api/v1/sessions", LISTED_ORIGIN).await;
+        let (addr, _state) = serve_with_cors_origins(&[LISTED_ORIGIN]).await;
+        let response = preflight(addr, "/api/v1/teams/team-a/sessions", LISTED_ORIGIN).await;
         assert_eq!(response.status(), StatusCode::OK);
         let headers = response.headers();
         assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], LISTED_ORIGIN);
@@ -3989,8 +4937,8 @@ pub(crate) mod tests {
 
         // The streams are plain GETs, so an EventSource from the listed
         // origin needs the allow header on the answer itself.
-        let response = reqwest::Client::new()
-            .get(format!("http://{addr}/api/v1/trees"))
+        let response = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/trees"))
             .header(header::ORIGIN, LISTED_ORIGIN)
             .send()
             .await
@@ -4004,14 +4952,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_client_api_errors_answer_a_listed_origin() {
-        let dir = tempdir().unwrap();
-        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
-        let client = reqwest::Client::new();
+        let (addr, _state) = serve_with_cors_origins(&[LISTED_ORIGIN]).await;
+        let client = client();
         for (path, code) in [
             ("/api/v1/nope", "not_found"),
             ("/api/v1/", "not_found"),
             ("/api/v1", "not_found"),
-            ("/api/v1/sessions/ghost", "session_not_found"),
+            ("/api/v1/teams/team-a/sessions/ghost", "session_not_found"),
         ] {
             let response = client
                 .get(format!("http://{addr}{path}"))
@@ -4035,10 +4982,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_event_stream_may_resend_its_last_event_id() {
-        let dir = tempdir().unwrap();
-        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
-        let response = reqwest::Client::new()
-            .request(Method::OPTIONS, format!("http://{addr}/api/v1/trees"))
+        let (addr, _state) = serve_with_cors_origins(&[LISTED_ORIGIN]).await;
+        let response = client()
+            .request(
+                Method::OPTIONS,
+                format!("http://{addr}/api/v1/teams/team-a/trees"),
+            )
             .header(header::ORIGIN, LISTED_ORIGIN)
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
             .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "last-event-id")
@@ -4053,9 +5002,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_preflight_from_an_unlisted_origin_gets_no_allow_headers() {
-        let dir = tempdir().unwrap();
-        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
-        let response = preflight(addr, "/api/v1/sessions", "http://evil.example").await;
+        let (addr, _state) = serve_with_cors_origins(&[LISTED_ORIGIN]).await;
+        let response =
+            preflight(addr, "/api/v1/teams/team-a/sessions", "http://evil.example").await;
         assert!(
             !response
                 .headers()
@@ -4065,8 +5014,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_node_routes_never_carry_cors_headers() {
-        let dir = tempdir().unwrap();
-        let addr = serve_with_cors_origins(&dir, &[LISTED_ORIGIN]).await;
+        let (addr, _state) = serve_with_cors_origins(&[LISTED_ORIGIN]).await;
         let response = preflight(addr, "/node/v1/poll", LISTED_ORIGIN).await;
         assert!(
             !response
@@ -4077,9 +5025,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn no_cors_origins_means_no_cors_headers() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let response = preflight(addr, "/api/v1/sessions", LISTED_ORIGIN).await;
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let response = preflight(addr, "/api/v1/teams/team-a/sessions", LISTED_ORIGIN).await;
         assert!(
             !response
                 .headers()
@@ -4089,9 +5037,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_front_end_serves_outside_the_api_and_the_client_api_still_answers() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         for path in ["/", "/work", "/work/s/abc", "/ui/main.js"] {
             let response = client
                 .get(format!("http://{addr}{path}"))
@@ -4122,9 +5070,9 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(error_code(response).await, "not_found");
         for path in [
-            "/api/v1/sessions",
-            "/api/v1/trees",
-            "/api/v1/nodes",
+            "/api/v1/teams/team-a/sessions",
+            "/api/v1/teams/team-a/trees",
+            "/api/v1/teams/team-a/nodes",
             "/api/v1/push/key",
             "/api/v1/schema.json",
         ] {
@@ -4148,15 +5096,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_personas_endpoint_lists_the_catalog_with_the_default_marked() {
-        let dir = tempdir().unwrap();
         let state = state_with_personas(
-            &dir,
             &["alpha"],
             &[("coder", "alpha"), ("reviewer", "alpha")],
             Some("coder"),
-        );
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        )
+        .await;
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         let personas: Value = client
             .get(format!("http://{addr}/api/v1/personas"))
@@ -4187,10 +5134,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_auth_providers_endpoint_lists_only_providers_in_service() {
+        use crate::identity::tests::StubDiscovery;
+        use crate::identity::tests::github_settings;
+        use crate::identity::tests::oidc_settings;
+        use crate::identity::tests::stub_oidc;
+
+        let valid = stub_oidc(StubDiscovery::Valid).await;
+        let failing = stub_oidc(StubDiscovery::Failing).await;
+        let providers = IdentityProviders::discover(
+            &client(),
+            vec![
+                oidc_settings("corp", &valid),
+                oidc_settings("down", &failing),
+                github_settings("gh"),
+            ],
+            crate::identity::GITHUB_WEB_URL,
+            crate::identity::GITHUB_API_URL,
+        )
+        .await;
+        let state = test_state_with(None, providers, SignIn::default()).await;
+        let addr = serve(state.clone()).await;
+
+        let response = signed_get(format!("http://{addr}/api/v1/auth/providers"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed: Value = response.json().await.unwrap();
+        assert_eq!(
+            listed,
+            json!([
+                {"id": "corp", "kind": "oidc", "name": "corp name"},
+                {"id": "gh", "kind": "github", "name": "GitHub"},
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn the_personas_endpoint_is_empty_without_a_catalog() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         let response = client
             .get(format!("http://{addr}/api/v1/personas"))
@@ -4208,15 +5192,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn poll_response_carries_the_control_plane_version() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = enrolled_node_client(&state, "node-1").await;
 
         // A queued command makes the poll answer immediately instead of
         // holding for the queue's timeout.
         let (reply, _reply_rx) = oneshot::channel();
         state.commands.enqueue(
+            &state.team,
             "node-1",
             NodeCommand::Stop {
                 id: 1,
@@ -4250,23 +5234,28 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn each_node_counts_its_sessions_that_have_not_stopped() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n2").await;
         for node in ["n1", "n2"] {
-            state
-                .registry
-                .upsert(node, "0.5.5", UpdateStatus::default(), SystemTime::now());
+            state.registry.upsert(
+                &state.team,
+                node,
+                "0.5.5",
+                UpdateStatus::default(),
+                SystemTime::now(),
+            );
         }
         let mut stopped = session("s3");
         stopped.state = SessionState::Stopped;
         let mut elsewhere = session("s4");
         elsewhere.node = "gone".into();
         for each in [session("s1"), child_session("s2", "s1"), stopped, elsewhere] {
-            state.store.create_session(&each).await.unwrap();
+            state.store.create_session(&each, TEST_USER).await.unwrap();
         }
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
 
-        let nodes: Value = reqwest::get(format!("http://{addr}/api/v1/nodes"))
+        let nodes: Value = signed_get(format!("http://{addr}/api/v1/teams/team-a/nodes"))
             .await
             .unwrap()
             .json()
@@ -4279,13 +5268,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn poll_records_the_node_version_in_the_registry() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let node = enrolled_node_client(&state, "node-1").await;
 
         let (reply, _reply_rx) = oneshot::channel();
         state.commands.enqueue(
+            &state.team,
             "node-1",
             NodeCommand::Stop {
                 id: 1,
@@ -4294,7 +5283,7 @@ pub(crate) mod tests {
             Some(reply),
         );
 
-        let response = client
+        let response = node
             .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-1",
@@ -4307,8 +5296,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        let nodes: Value = client
-            .get(format!("http://{addr}/api/v1/nodes"))
+        let nodes: Value = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/nodes"))
             .send()
             .await
             .unwrap()
@@ -4321,13 +5310,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn poll_records_the_node_update_status_in_the_registry() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let node_1 = enrolled_node_client(&state, "node-1").await;
+        let node_2 = enrolled_node_client(&state, "node-2").await;
 
         let (reply, _reply_rx) = oneshot::channel();
         state.commands.enqueue(
+            &state.team,
             "node-1",
             NodeCommand::Stop {
                 id: 1,
@@ -4335,7 +5325,7 @@ pub(crate) mod tests {
             },
             Some(reply),
         );
-        client
+        node_1
             .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-1",
@@ -4350,6 +5340,7 @@ pub(crate) mod tests {
 
         let (reply, _reply_rx) = oneshot::channel();
         state.commands.enqueue(
+            &state.team,
             "node-2",
             NodeCommand::Stop {
                 id: 1,
@@ -4357,7 +5348,7 @@ pub(crate) mod tests {
             },
             Some(reply),
         );
-        client
+        node_2
             .post(format!("http://{addr}/node/v1/poll"))
             .json(&json!({
                 "node_name": "node-2",
@@ -4370,8 +5361,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let nodes: Value = client
-            .get(format!("http://{addr}/api/v1/nodes"))
+        let nodes: Value = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/nodes"))
             .send()
             .await
             .unwrap()
@@ -4380,6 +5371,751 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(nodes[0]["update_status"]["failed"], "checksum mismatch");
         assert_eq!(nodes[1]["update_status"], "disabled");
+    }
+
+    /// A poll from `node_name` that a queued command answers at once.
+    async fn poll_once(
+        state: &TestState,
+        addr: SocketAddr,
+        client: &reqwest::Client,
+        node_name: &str,
+    ) -> reqwest::Response {
+        let (reply, _reply_rx) = oneshot::channel();
+        state.commands.enqueue(
+            &state.team,
+            node_name,
+            NodeCommand::Stop {
+                id: 1,
+                session_id: "s1".into(),
+            },
+            Some(reply),
+        );
+        client
+            .post(format!("http://{addr}/node/v1/poll"))
+            .json(&json!({ "node_name": node_name, "status": "up", "result": null }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Opens the tunnel of the node `name` with `token`, as a node does, and
+    /// returns the node's end of it.
+    async fn open_node_tunnel(addr: SocketAddr, name: &str, token: &str) -> Tunnel {
+        dial_node_tunnel(addr, name, token).await.0
+    }
+
+    /// Opens the tunnel of the node `name` with `token`, as
+    /// [`open_node_tunnel`] does, and answers every tool call on it with
+    /// `{"team": team}`, so a test can tell which node a call reached.
+    async fn answering_node_tunnel(addr: SocketAddr, name: &str, token: &str, team: &'static str) {
+        answering_node_tunnel_with(addr, name, token, json!({ "team": team })).await;
+    }
+
+    /// [`answering_node_tunnel`], answering every tool call with `content`.
+    async fn answering_node_tunnel_with(addr: SocketAddr, name: &str, token: &str, content: Value) {
+        let (tunnel, mut opens) = dial_node_tunnel(addr, name, token).await;
+        tokio::spawn(async move {
+            while let Some(event) = opens.recv().await {
+                let Some(mut conn) = tunnel.attach(event.conn_id, event.rx) else {
+                    continue;
+                };
+                let content = content.clone();
+                tokio::spawn(async move {
+                    if let Ok(Some(ToolOp::Call { .. })) =
+                        read_tool_frame::<_, ToolOp>(&mut conn).await
+                    {
+                        let reply = ToolMsg::Result { content };
+                        let _ = write_tool_frame(&mut conn, &reply).await;
+                    }
+                });
+            }
+        });
+    }
+
+    /// The node's end of the tunnel of the node `name`, and the connections
+    /// the control plane opens on it.
+    async fn dial_node_tunnel(
+        addr: SocketAddr,
+        name: &str,
+        token: &str,
+    ) -> (
+        Tunnel,
+        tokio::sync::mpsc::UnboundedReceiver<bosun_common::tunnel::OpenEvent>,
+    ) {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) =
+            http1::handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let request = HttpRequest::builder()
+            .method("GET")
+            .uri(format!("/node/v1/tunnel/{name}"))
+            .header(header::HOST, addr.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "bosun-tunnel")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = hyper::upgrade::on(response).await.unwrap();
+        Tunnel::new(TokioIo::new(upgraded))
+    }
+
+    /// Makes `user-2` a member, not an admin, of `TEST_TEAM` and returns the
+    /// cookie that signs them in.
+    async fn sign_in_a_member(state: &TestState) -> String {
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        state
+            .test_store
+            .database
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO members (team_id, user_id, role) VALUES ('team-a', 'user-2', 'member')",
+                &[],
+            )
+            .await
+            .unwrap();
+        session_cookie("token-b")
+    }
+
+    #[tokio::test]
+    async fn an_admin_enrols_a_node_that_then_polls_with_its_token() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+
+        let enrolment: Value = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/nodes/enrolment"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = enrolment["token"].as_str().unwrap();
+        assert_eq!(
+            enrolment["command"],
+            format!("bosun node --config node.toml --join {token}")
+        );
+        let expires = enrolment["expires_at_secs"].as_i64().unwrap();
+        assert!((expires - now_secs() - ENROLMENT_TOKEN_SECS).abs() <= 5);
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/node/v1/enrol"))
+            .json(&json!({ "token": token, "node_name": "alpha" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let enrolled: EnrolResponse = response.json().await.unwrap();
+        assert_eq!(enrolled.team_id, TEST_TEAM);
+
+        let response = poll_once(&state, addr, &node_client(&enrolled.node_token), "alpha").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let node = state
+            .registry
+            .node(&state.team, "alpha", SystemTime::now())
+            .expect("the enrolled node is up after its poll");
+        assert_eq!(node.name, "alpha");
+    }
+
+    #[tokio::test]
+    async fn an_enrolment_with_a_bad_token_or_a_taken_name_is_refused() {
+        let state = test_state().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        let token = state
+            .directory
+            .create_enrolment_token(&state.team, TEST_USER, now_secs() + ENROLMENT_TOKEN_SECS)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let enrol = async |token: &str, node_name: &str| {
+            let response = reqwest::Client::new()
+                .post(format!("http://{addr}/node/v1/enrol"))
+                .json(&json!({ "token": token, "node_name": node_name }))
+                .send()
+                .await
+                .unwrap();
+            (response.status(), error_code(response).await)
+        };
+
+        assert_eq!(
+            enrol("unknown-token", "beta").await,
+            (StatusCode::FORBIDDEN, "enrolment_token_invalid".to_string())
+        );
+        assert_eq!(
+            enrol(token.as_str(), "alpha").await,
+            (StatusCode::CONFLICT, "node_name_taken".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_poll_without_a_valid_token_for_its_node_is_refused() {
+        let state = test_state().await;
+        let alpha = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "beta").await;
+        let addr = serve(state.clone()).await;
+
+        for (client, node_name) in [
+            (reqwest::Client::new(), "alpha"),
+            (node_client("unknown-token"), "alpha"),
+            (node_client(&alpha), "beta"),
+        ] {
+            let response = poll_once(&state, addr, &client, node_name).await;
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::UNAUTHORIZED, "unauthenticated".to_string()),
+                "{node_name}"
+            );
+        }
+        assert!(
+            state
+                .registry
+                .list(&state.team, SystemTime::now())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_without_a_valid_token_for_its_node_is_refused() {
+        let state = test_state().await;
+        let alpha = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "beta").await;
+        let addr = serve(state.clone()).await;
+
+        for (client, node_name) in [
+            (reqwest::Client::new(), "alpha"),
+            (node_client("unknown-token"), "alpha"),
+            (node_client(&alpha), "beta"),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/node/v1/tunnel/{node_name}"))
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "bosun-tunnel")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::UNAUTHORIZED, "unauthenticated".to_string()),
+                "{node_name}"
+            );
+        }
+        assert!(!state.tunnels.has_tunnel(&state.team, "alpha"));
+        assert!(!state.tunnels.has_tunnel(&state.team, "beta"));
+    }
+
+    #[tokio::test]
+    async fn a_removed_node_loses_its_registry_entry_its_tunnel_and_its_token() {
+        let state = test_state().await;
+        let token = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        let addr = serve(state.clone()).await;
+        let node = node_client(&token);
+        let node_tunnel = open_node_tunnel(addr, "alpha", &token).await;
+        wait_for("the tunnel to register", || async {
+            state.tunnels.has_tunnel(&state.team, "alpha")
+        })
+        .await;
+        assert_eq!(
+            poll_once(&state, addr, &node, "alpha").await.status(),
+            StatusCode::OK
+        );
+
+        let response = client()
+            .delete(format!("http://{addr}/api/v1/teams/team-a/nodes/alpha"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            state
+                .registry
+                .list(&state.team, SystemTime::now())
+                .is_empty()
+        );
+        assert!(!state.tunnels.has_tunnel(&state.team, "alpha"));
+        tokio::time::timeout(Duration::from_secs(5), node_tunnel.closed())
+            .await
+            .expect("the node's end of the tunnel must close");
+        let response = poll_once(&state, addr, &node, "alpha").await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::UNAUTHORIZED, "unauthenticated".to_string())
+        );
+        let response = client()
+            .delete(format!("http://{addr}/api/v1/teams/team-a/nodes/alpha"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::NOT_FOUND, "node_not_found".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_removed_while_its_poll_is_held_gets_no_command() {
+        let state = test_state().await;
+        let token = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        let addr = serve(state.clone()).await;
+        let held = tokio::spawn(async move {
+            node_client(&token)
+                .post(format!("http://{addr}/node/v1/poll"))
+                .json(&json!({ "node_name": "alpha", "status": "up", "result": null }))
+                .send()
+                .await
+                .unwrap()
+        });
+        wait_for("the poll to be held", || async {
+            state
+                .registry
+                .node(&state.team, "alpha", SystemTime::now())
+                .is_some()
+        })
+        .await;
+
+        let response = client()
+            .delete(format!("http://{addr}/api/v1/teams/team-a/nodes/alpha"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        state.commands.enqueue(
+            &state.team,
+            "alpha",
+            NodeCommand::Stop {
+                id: 1,
+                session_id: "s1".into(),
+            },
+            None,
+        );
+
+        let response = held.await.unwrap();
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::UNAUTHORIZED, "unauthenticated".to_string())
+        );
+        assert!(
+            state
+                .registry
+                .list(&state.team, SystemTime::now())
+                .is_empty()
+        );
+        assert!(!state.commands.pending(&state.team, "alpha"));
+    }
+
+    #[tokio::test]
+    async fn an_enrolment_with_an_invalid_node_name_is_refused() {
+        let state = test_state().await;
+        let token = state
+            .directory
+            .create_enrolment_token(&state.team, TEST_USER, now_secs() + ENROLMENT_TOKEN_SECS)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let too_long = "a".repeat(MAX_NODE_NAME_BYTES + 1);
+
+        for node_name in ["", "has space", "slash/name", "nödé", too_long.as_str()] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{addr}/node/v1/enrol"))
+                .json(&json!({ "token": token.as_str(), "node_name": node_name }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::BAD_REQUEST, "node_name_invalid".to_string()),
+                "{node_name}"
+            );
+        }
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/node/v1/enrol"))
+            .json(&json!({ "token": token.as_str(), "node_name": "Node_1.example-a" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_member_who_is_not_an_admin_cannot_enrol_or_remove_a_node() {
+        let state = test_state().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        let member = sign_in_a_member(&state).await;
+        let addr = serve(state.clone()).await;
+
+        for (method, path) in [("POST", "/nodes/enrolment"), ("DELETE", "/nodes/alpha")] {
+            assert_eq!(
+                team_route(addr, method, TEST_TEAM, path, Some(&member)).await,
+                (StatusCode::FORBIDDEN, "forbidden".to_string()),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            state.directory.team_nodes(&state.team).await.unwrap().len(),
+            1
+        );
+    }
+
+    /// The test state with a second team, `team-b`, whose admin signs in
+    /// with the returned cookie, and that team's store.
+    async fn with_team_b(state: &TestState) -> (TeamStore, String) {
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        let store = TeamStore::for_team(
+            state.directory.pool().clone(),
+            &test_master_key(),
+            TeamId::trusted("team-b".to_string()).unwrap(),
+        );
+        (store, session_cookie("token-b"))
+    }
+
+    /// The `Dev` directories a fake node was asked to open.
+    fn dev_dirs(seen: &Mutex<Vec<NodeCommand>>) -> Vec<PathBuf> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                NodeCommand::Dev { dir, .. } => Some(dir.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_team_runs_its_sessions_only_on_its_own_nodes() {
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
+        let (_, team_b_cookie) = with_team_b(&state).await;
+        let addr = serve(state.clone()).await;
+        let seen_a = start_fake_node_in(&state, addr, TEST_TEAM, "alpha").await;
+        let seen_b = start_fake_node_in(&state, addr, "team-b", "alpha").await;
+        let seen_b_beta = start_fake_node_in(&state, addr, "team-b", "beta").await;
+        let create = async |cookie: &str, body: Value| {
+            reqwest::Client::new()
+                .post(format!(
+                    "http://{addr}/api/v1/teams/{}/sessions",
+                    if cookie == team_b_cookie {
+                        "team-b"
+                    } else {
+                        TEST_TEAM
+                    }
+                ))
+                .header(header::COOKIE, cookie)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        };
+        let team_a_cookie = session_cookie(TEST_SESSION_TOKEN);
+
+        let response = create(
+            &team_a_cookie,
+            json!({ "node": "alpha", "source": { "dir": { "path": "/work/a" } } }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = create(
+            &team_b_cookie,
+            json!({ "node": "alpha", "source": { "dir": { "path": "/work/b" } } }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(dev_dirs(&seen_a), [PathBuf::from("/work/a")]);
+        assert_eq!(dev_dirs(&seen_b), [PathBuf::from("/work/b")]);
+
+        // Team B's `beta` is up and idle, but team A cannot name it.
+        let response = create(
+            &team_a_cookie,
+            json!({ "node": "beta", "source": { "dir": { "path": "/work/a" } } }),
+        )
+        .await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::NOT_FOUND, "node_not_found".to_string())
+        );
+
+        // Team A's `alpha` has a session and team B's `beta` has none, so
+        // only a choice among team A's nodes picks `alpha`.
+        let response = create(
+            &team_a_cookie,
+            json!({ "source": { "clone": { "repo_url": "https://example.com/repo" } } }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Session = response.json().await.unwrap();
+        assert_eq!(session.node, "alpha");
+        assert!(seen_b_beta.lock().unwrap().is_empty());
+        assert_eq!(seen_b.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_reaches_the_node_of_its_sessions_team() {
+        let state = test_state().await;
+        let (team_b, _) = with_team_b(&state).await;
+        let mut on_alpha = session("s1");
+        on_alpha.node = "alpha".into();
+        state
+            .store
+            .create_session(&on_alpha, TEST_USER)
+            .await
+            .unwrap();
+        team_b.create_session(&on_alpha, "user-2").await.unwrap();
+        let token_a = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        let token_b = enrol_test_node(state.directory.pool(), "team-b", "alpha").await;
+        let addr = serve(state.clone()).await;
+
+        // Team B's node dials in after team A's, so a registry keyed by name
+        // alone would hand it team A's calls.
+        answering_node_tunnel(addr, "alpha", &token_a, TEST_TEAM).await;
+        wait_for("team A's tunnel to register", || async {
+            state.tunnels.has_tunnel(&state.team, "alpha")
+        })
+        .await;
+        answering_node_tunnel(addr, "alpha", &token_b, "team-b").await;
+        wait_for("team B's tunnel to register", || async {
+            state.tunnels.has_tunnel(team_b.team_id(), "alpha")
+        })
+        .await;
+        let reached = async |store: &TeamStore| {
+            crate::tools::call_executor(&state.tunnels, store, "s1", "file_read", &json!({}))
+                .await
+                .map(|outcome| outcome.content["team"].clone())
+        };
+
+        assert_eq!(reached(&state.store).await.unwrap(), TEST_TEAM);
+        assert_eq!(reached(&team_b).await.unwrap(), "team-b");
+
+        let response = client()
+            .delete(format!("http://{addr}/api/v1/teams/team-a/nodes/alpha"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(reached(&state.store).await.is_err());
+        assert_eq!(reached(&team_b).await.unwrap(), "team-b");
+    }
+
+    #[tokio::test]
+    async fn a_node_of_another_team_takes_none_of_the_commands_of_a_node_of_the_same_name() {
+        let state = test_state().await;
+        let (team_b, _) = with_team_b(&state).await;
+        let team_b = team_b.team_id().clone();
+        let token_a = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        let token_b = enrol_test_node(state.directory.pool(), "team-b", "alpha").await;
+        let addr = serve(state.clone()).await;
+        assert_eq!(
+            poll_once(&state, addr, &node_client(&token_a), "alpha")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let (reply, _reply_rx) = oneshot::channel();
+        state.commands.enqueue(
+            &state.team,
+            "alpha",
+            NodeCommand::Stop {
+                id: 1,
+                session_id: "team-a-session".into(),
+            },
+            Some(reply),
+        );
+        state.commands.enqueue(
+            &team_b,
+            "alpha",
+            NodeCommand::Stop {
+                id: 2,
+                session_id: "team-b-session".into(),
+            },
+            None,
+        );
+
+        let response: Value = node_client(&token_b)
+            .post(format!("http://{addr}/node/v1/poll"))
+            .json(&json!({
+                "node_name": "alpha",
+                "status": "up",
+                "result": { "kind": "stop", "id": 1 },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["command"]["session_id"], "team-b-session");
+        assert!(
+            state.commands.pending(&state.team, "alpha"),
+            "team A's command and its reply channel stay for team A's node"
+        );
+        assert_eq!(state.registry.list(&state.team, SystemTime::now()).len(), 1);
+        assert_eq!(state.registry.list(&team_b, SystemTime::now()).len(), 1);
+
+        let response = client()
+            .delete(format!("http://{addr}/api/v1/teams/team-a/nodes/alpha"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            state
+                .registry
+                .list(&state.team, SystemTime::now())
+                .is_empty()
+        );
+        assert!(
+            state
+                .registry
+                .node(&team_b, "alpha", SystemTime::now())
+                .is_some()
+        );
+        assert!(state.directory.has_node(&team_b, "alpha").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_imported_session_runs_its_next_tool_call_on_the_node_enrolled_with_its_node_name() {
+        use bosun_store::import::ImportSource;
+        use bosun_store::import::OLD_TABLES;
+        use bosun_store::import::OldValue;
+
+        let state = test_state().await;
+        let text = |value: &str| OldValue::Text(value.to_string());
+        let old_session = vec![
+            text("s1"),
+            text("alpha"),
+            OldValue::Null,
+            OldValue::Null,
+            text("/work/s1"),
+            text("m"),
+            OldValue::Null,
+            // Both stores keep the permission and the state as JSON strings.
+            text("\"read_write\""),
+            text("*"),
+            text(""),
+            text("\"waiting_for_input\""),
+            OldValue::Integer(0),
+            OldValue::Null,
+            OldValue::Null,
+            text("s1"),
+            OldValue::Null,
+            OldValue::Null,
+            OldValue::Null,
+        ];
+        let sessions = OLD_TABLES
+            .iter()
+            .find(|table| table.name == "sessions")
+            .unwrap();
+        let imported = state
+            .directory
+            .import_store(
+                &test_master_key(),
+                &ImportSource {
+                    path: "/data/store.db".into(),
+                    size_bytes: 4096,
+                },
+                async |importer| importer.insert_rows(sessions, &[old_session]).await,
+            )
+            .await
+            .unwrap()
+            .team_id;
+        let store = TeamStore::for_team(
+            state.directory.pool().clone(),
+            &test_master_key(),
+            imported.clone(),
+        );
+        assert_eq!(
+            store.get_session("s1").await.unwrap().unwrap().node,
+            "alpha"
+        );
+        let enrolment = state
+            .directory
+            .create_enrolment_token(&imported, TEST_USER, now_secs() + ENROLMENT_TOKEN_SECS)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+
+        // The operator enrols the machine with the node name it had before
+        // the upgrade.
+        let enrolled: EnrolResponse = reqwest::Client::new()
+            .post(format!("http://{addr}/node/v1/enrol"))
+            .json(&json!({ "token": enrolment.as_str(), "node_name": "alpha" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(enrolled.team_id, imported.as_str());
+        answering_node_tunnel(addr, "alpha", &enrolled.node_token, "imported").await;
+        wait_for("the node's tunnel to register", || async {
+            state.tunnels.has_tunnel(&imported, "alpha")
+        })
+        .await;
+
+        let outcome =
+            crate::tools::call_executor(&state.tunnels, &store, "s1", "file_read", &json!({}))
+                .await
+                .unwrap();
+        assert_eq!(outcome.content["team"], "imported");
+    }
+
+    #[tokio::test]
+    async fn the_nodes_route_lists_the_teams_enrolled_nodes_that_are_down_too() {
+        let state = test_state().await;
+        let (team_b, _) = with_team_b(&state).await;
+        let token = enrol_test_node(state.directory.pool(), TEST_TEAM, "alpha").await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "beta").await;
+        enrol_test_node(state.directory.pool(), "team-b", "gamma").await;
+        state.registry.upsert(
+            team_b.team_id(),
+            "gamma",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
+        let addr = serve(state.clone()).await;
+        assert_eq!(
+            poll_once(&state, addr, &node_client(&token), "alpha")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+
+        let nodes: Value = signed_get(format!("http://{addr}/api/v1/teams/team-a/nodes"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert_eq!(nodes[0]["up"], true);
+        assert!(nodes[0]["last_seen_at_secs"].is_u64());
+        assert_eq!(nodes[1]["up"], false);
+        assert!(nodes[1]["last_seen_at_secs"].is_null());
+        assert_eq!(nodes[1]["version"], "");
     }
 
     /// A fake OpenAI-compatible provider: answers every chat completion with
@@ -4555,12 +6291,12 @@ pub(crate) mod tests {
     /// prepared its directory, and starts its loop. `request` names `node`,
     /// `dir`, and optionally `persona`, `prompt` and `mcp_servers`, so a test
     /// that needs no node work gets a running session.
-    pub(crate) async fn record_session(state: &AppState, request: Value) -> Value {
+    pub(crate) async fn record_session(state: &TestState, request: Value) -> Value {
         let text = |key: &str| request[key].as_str().map(str::to_string);
-        let (persona, config, provider) = state.resolve_persona(&text("persona")).unwrap();
+        let (persona, config) = state.resolve_persona(&text("persona")).unwrap();
         let requested: Vec<String> =
             serde_json::from_value(request["mcp_servers"].clone()).unwrap_or_default();
-        let mcp_servers = resolve_mcp_servers(state, &requested).await.unwrap();
+        let mcp_servers = resolve_mcp_servers(&state.store, &requested).await.unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let session = Session {
             id: id.clone(),
@@ -4581,7 +6317,9 @@ pub(crate) mod tests {
             prompt: text("prompt"),
             summary: None,
         };
-        start_session(state, &session, provider).await.unwrap();
+        start_session(state, &state.store, TEST_USER, &session)
+            .await
+            .unwrap();
         serde_json::to_value(state.store.get_session(&id).await.unwrap().unwrap()).unwrap()
     }
 
@@ -4590,11 +6328,18 @@ pub(crate) mod tests {
     /// in the directory it was given — or in a directory of its own making when the
     /// caller named none, as a real node does under its work directory.
     fn fake_node(
+        state: &AppState,
         addr: SocketAddr,
         node_name: &'static str,
         seen: Arc<Mutex<Vec<NodeCommand>>>,
     ) -> tokio::task::JoinHandle<()> {
-        fake_node_with(addr, node_name, seen, Arc::new(|| Box::pin(async {})))
+        fake_node_with(
+            state,
+            addr,
+            node_name,
+            seen,
+            Arc::new(|| Box::pin(async {})),
+        )
     }
 
     /// Runs before a fake node answers a `Start`, so a test can change the
@@ -4603,13 +6348,27 @@ pub(crate) mod tests {
 
     /// `fake_node`, running `before_start` before it answers each `Start`.
     fn fake_node_with(
+        state: &AppState,
         addr: SocketAddr,
         node_name: &'static str,
         seen: Arc<Mutex<Vec<NodeCommand>>>,
         before_start: BeforeStart,
     ) -> tokio::task::JoinHandle<()> {
-        let client = reqwest::Client::new();
+        fake_node_in(state, addr, TEST_TEAM, node_name, seen, before_start)
+    }
+
+    /// `fake_node_with`, enrolled in `team`.
+    fn fake_node_in(
+        state: &AppState,
+        addr: SocketAddr,
+        team: &'static str,
+        node_name: &'static str,
+        seen: Arc<Mutex<Vec<NodeCommand>>>,
+        before_start: BeforeStart,
+    ) -> tokio::task::JoinHandle<()> {
+        let pool = state.directory.pool().clone();
         tokio::spawn(async move {
+            let client = node_client(&enrol_test_node(&pool, team, node_name).await);
             let mut result: Option<CommandResult> = None;
             loop {
                 let poll = json!({
@@ -4729,39 +6488,37 @@ pub(crate) mod tests {
     }
 
     fn openai_provider_with_model(addr: SocketAddr, model: &str) -> Arc<dyn Provider> {
-        let resolved = ResolvedModel {
-            config: ModelConfig {
-                provider: "openai".into(),
-                name: model.into(),
-                base_url: Some(format!("http://{addr}")),
-                api_key: "x".into(),
-                price_input_per_mtok: 0.0,
-                price_output_per_mtok: 0.0,
-                max_output_tokens: None,
-                thinking_budget_tokens: None,
-            },
-            api_key: "x".into(),
+        let config = ModelConfig {
+            provider: "openai".into(),
+            name: model.into(),
+            base_url: Some(format!("http://{addr}")),
+            price_input_per_mtok: 0.0,
+            price_output_per_mtok: 0.0,
+            max_output_tokens: None,
+            thinking_budget_tokens: None,
         };
-        Arc::from(provider_for(&resolved).unwrap())
+        Arc::from(provider_for(&config, "x", &reqwest::Client::new()).unwrap())
     }
 
     #[tokio::test]
     async fn create_session_then_messages_drive_the_loop() {
         let provider_addr = fake_provider().await;
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let state = Arc::new(AppState {
+        let store = test_store().await;
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(
+                    HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
+                    None,
+                ),
                 HashMap::new(),
                 HashMap::new(),
             )),
-            providers: HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
             personas: HashMap::from([(
                 "test".to_string(),
                 PersonaConfig {
@@ -4776,11 +6533,15 @@ pub(crate) mod tests {
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let session = record_session(
             &state,
@@ -4798,7 +6559,7 @@ pub(crate) mod tests {
             let id = id.clone();
             async move {
                 let sessions: Value = client
-                    .get(format!("http://{addr}/api/v1/sessions"))
+                    .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
                     .send()
                     .await
                     .unwrap()
@@ -4814,7 +6575,9 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/{id}/events?after=0"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{id}/events?after=0"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -4848,7 +6611,9 @@ pub(crate) mod tests {
         );
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{id}/messages"
+            ))
             .json(&json!({ "content": "again" }))
             .send()
             .await
@@ -4873,7 +6638,9 @@ pub(crate) mod tests {
         .await;
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{id}/interrupt"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{id}/interrupt"
+            ))
             .send()
             .await
             .unwrap();
@@ -4886,7 +6653,7 @@ pub(crate) mod tests {
         assert_eq!(stored.state, SessionState::WaitingForInput);
 
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/{id}"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/{id}"))
             .json(&json!({ "permission": "read_only" }))
             .send()
             .await
@@ -4904,14 +6671,14 @@ pub(crate) mod tests {
         .await;
 
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/{id}"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/{id}"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
         let sessions: Value = client
-            .get(format!("http://{addr}/api/v1/sessions"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .send()
             .await
             .unwrap()
@@ -4921,7 +6688,7 @@ pub(crate) mod tests {
         assert_eq!(sessions.as_array().unwrap().len(), 0);
 
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/{id}"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/{id}"))
             .send()
             .await
             .unwrap();
@@ -4931,20 +6698,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_session_derives_model_permission_and_allowed_tools_from_its_persona() {
         let provider_addr = fake_provider().await;
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let state = Arc::new(AppState {
+        let store = test_store().await;
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(
+                    HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
+                    None,
+                ),
                 HashMap::new(),
                 HashMap::new(),
             )),
-            providers: HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
             personas: HashMap::from([(
                 "reviewer".to_string(),
                 PersonaConfig {
@@ -4959,9 +6728,13 @@ pub(crate) mod tests {
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
 
         // No persona named: the default persona resolves, and the request's
         // permission field no longer exists on the wire.
@@ -5032,8 +6805,7 @@ pub(crate) mod tests {
         let root_addr = scripted_provider(root_scripts).await;
         let child_addr = scripted_provider(child_scripts).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let node_timeout = Duration::from_secs(4);
         let nodes = Arc::new(NodeRegistry::new(node_timeout));
         let commands = Arc::new(CommandQueue::new(node_timeout));
@@ -5071,26 +6843,30 @@ pub(crate) mod tests {
             ),
         ]);
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             personas.clone(),
             HashMap::new(),
         ));
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: nodes.clone(),
             commands: commands.clone(),
             tunnels: tunnels.clone(),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
         // A node that answers `Start` commands like a real node: it starts an
@@ -5099,7 +6875,7 @@ pub(crate) mod tests {
         // was requested on the parent's working copy.
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = enrolled_node_client(&state, "n1").await;
         let seen_for_node = seen.clone();
         let addr_for_node = addr;
         tokio::spawn(async move {
@@ -5159,7 +6935,12 @@ pub(crate) mod tests {
         let state_for_ready = state.clone();
         wait_for("the fake node to register", move || {
             let state = state_for_ready.clone();
-            async move { state.registry.node("n1", SystemTime::now()).is_some() }
+            async move {
+                state
+                    .registry
+                    .node(&test_team(), "n1", SystemTime::now())
+                    .is_some()
+            }
         })
         .await;
 
@@ -5329,8 +7110,7 @@ pub(crate) mod tests {
         let root_addr = scripted_provider(root_scripts).await;
         let child_addr = scripted_provider(child_scripts).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let node_timeout = Duration::from_secs(4);
         let nodes = Arc::new(NodeRegistry::new(node_timeout));
         let commands = Arc::new(CommandQueue::new(node_timeout));
@@ -5368,33 +7148,37 @@ pub(crate) mod tests {
             ),
         ]);
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             personas.clone(),
             HashMap::new(),
         ));
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: nodes.clone(),
             commands: commands.clone(),
             tunnels: tunnels.clone(),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
         let addr = serve(state.clone()).await;
         let seen_n1: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_n2: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        fake_node(addr, "n1", seen_n1.clone());
-        fake_node(addr, "n2", seen_n2.clone());
+        fake_node(&state, addr, "n1", seen_n1.clone());
+        fake_node(&state, addr, "n2", seen_n2.clone());
 
         // Both nodes are up before the root exists: the spawn tool refuses a
         // node that is not.
@@ -5404,8 +7188,8 @@ pub(crate) mod tests {
                 let state = state.clone();
                 async move {
                     let now = SystemTime::now();
-                    state.registry.node("n1", now).is_some()
-                        && state.registry.node("n2", now).is_some()
+                    state.registry.node(&test_team(), "n1", now).is_some()
+                        && state.registry.node(&test_team(), "n2", now).is_some()
                 }
             }
         })
@@ -5513,8 +7297,7 @@ pub(crate) mod tests {
         let root_addr = scripted_provider(root_scripts).await;
         let child_addr = scripted_provider(child_scripts).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let node_timeout = Duration::from_secs(4);
         let nodes = Arc::new(NodeRegistry::new(node_timeout));
         let commands = Arc::new(CommandQueue::new(node_timeout));
@@ -5552,32 +7335,36 @@ pub(crate) mod tests {
             ),
         ]);
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             personas.clone(),
             HashMap::new(),
         ));
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: nodes.clone(),
             commands: commands.clone(),
             tunnels: tunnels.clone(),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
         let addr = serve(state.clone()).await;
         let seen_n2: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        fake_node(addr, "n1", Arc::new(Mutex::new(Vec::new())));
-        fake_node(addr, "n2", seen_n2.clone());
+        fake_node(&state, addr, "n1", Arc::new(Mutex::new(Vec::new())));
+        fake_node(&state, addr, "n2", seen_n2.clone());
 
         wait_for("both fake nodes to register", {
             let state = state.clone();
@@ -5585,8 +7372,8 @@ pub(crate) mod tests {
                 let state = state.clone();
                 async move {
                     let now = SystemTime::now();
-                    state.registry.node("n1", now).is_some()
-                        && state.registry.node("n2", now).is_some()
+                    state.registry.node(&test_team(), "n1", now).is_some()
+                        && state.registry.node(&test_team(), "n2", now).is_some()
                 }
             }
         })
@@ -5685,8 +7472,7 @@ pub(crate) mod tests {
             ])));
         let root_addr = scripted_provider(root_scripts).await;
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let node_timeout = Duration::from_secs(4);
         let nodes = Arc::new(NodeRegistry::new(node_timeout));
         let commands = Arc::new(CommandQueue::new(node_timeout));
@@ -5724,26 +7510,30 @@ pub(crate) mod tests {
             ),
         ]);
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             personas.clone(),
             HashMap::new(),
         ));
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: nodes.clone(),
             commands: commands.clone(),
             tunnels: tunnels.clone(),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
         state.loops.attach_child_spawner(nodes, commands, tunnels);
 
         // A node whose browse roots do not cover the parent's working copy:
@@ -5752,7 +7542,7 @@ pub(crate) mod tests {
         // the refused start named the parent's directory.
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = enrolled_node_client(&state, "n1").await;
         let seen_for_node = seen.clone();
         let addr_for_node = addr;
         tokio::spawn(async move {
@@ -5800,11 +7590,16 @@ pub(crate) mod tests {
         let state_for_ready = state.clone();
         wait_for("the fake node to register", move || {
             let state = state_for_ready.clone();
-            async move { state.registry.node("n1", SystemTime::now()).is_some() }
+            async move {
+                state
+                    .registry
+                    .node(&test_team(), "n1", SystemTime::now())
+                    .is_some()
+            }
         })
         .await;
 
-        let client = reqwest::Client::new();
+        let client = crate::api::tests::client();
         let root = record_session(
             &state,
             json!({
@@ -5854,7 +7649,7 @@ pub(crate) mod tests {
         );
 
         let sessions: Value = client
-            .get(format!("http://{addr}/api/v1/sessions"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .send()
             .await
             .unwrap()
@@ -5896,21 +7691,20 @@ pub(crate) mod tests {
     /// starts with an assignment, so waking the child makes it ask. Returns
     /// the state, the store, and the root and child ids.
     async fn state_with_child_tree(
-        dir: &tempfile::TempDir,
         root_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
         child_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
-    ) -> (Arc<AppState>, Store, String, String) {
+    ) -> (TestState, TeamStore, String, String) {
         let root_addr = scripted_provider(root_scripts).await;
         let child_addr = scripted_provider(child_scripts).await;
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut root = session("root-s6");
         root.model = "root-model".into();
         root.persona = None;
         let mut child = child_session("child-s6", "root-s6");
         child.model = "child-model".into();
         child.persona = None;
-        store.create_session(&root).await.unwrap();
-        store.create_session(&child).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
+        store.create_session(&child, TEST_USER).await.unwrap();
         store
             .append_message(
                 &child.id,
@@ -5933,41 +7727,33 @@ pub(crate) mod tests {
         ]);
         let tunnels = Arc::new(TunnelRegistry::new());
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             HashMap::new(),
             HashMap::new(),
         ));
-        loops.start(
-            "root-s6",
-            store.clone(),
-            providers["root-model"].clone(),
-            tunnels.clone(),
-            "root-model",
-        );
-        loops.start(
-            "child-s6",
-            store.clone(),
-            providers["child-model"].clone(),
-            tunnels.clone(),
-            "child-model",
-        );
-        let state = Arc::new(AppState {
+        loops.start("root-s6", store.clone(), tunnels.clone(), "root-model");
+        loops.start("child-s6", store.clone(), tunnels.clone(), "child-model");
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels,
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
-        (state, store, root.id, child.id)
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let team_store = store.clone();
+        let state = TestState::new(state, store).await;
+        (state, team_store, root.id, child.id)
     }
 
     #[tokio::test]
@@ -5984,9 +7770,8 @@ pub(crate) mod tests {
                 )],
                 vec![text_chunk("the child is reviewing the patch")],
             ])));
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id) =
-            state_with_child_tree(&dir, root_scripts, Arc::new(Mutex::new(VecDeque::new()))).await;
+            state_with_child_tree(root_scripts, Arc::new(Mutex::new(VecDeque::new()))).await;
         store
             .set_state(&child_id, SessionState::Running)
             .await
@@ -5996,10 +7781,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "content": "how is the child doing?" }))
             .send()
             .await
@@ -6050,48 +7837,52 @@ pub(crate) mod tests {
         // messages, interrupts, permission and persona changes all refuse a
         // grandchild session exactly as they refuse a child. Stop is not in
         // the set: S8's cascade lets a stop remove a grandchild's subtree.
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        store.create_session(&session("root-watch")).await.unwrap();
+        let store = test_store().await;
         store
-            .create_session(&child_session("child-watch", "root-watch"))
+            .create_session(&session("root-watch"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("child-watch", "root-watch"), TEST_USER)
             .await
             .unwrap();
         let mut grandchild = child_session("grand-watch", "child-watch");
         grandchild.owner_id = "root-watch".into();
-        store.create_session(&grandchild).await.unwrap();
-        let state = state_with_catalog(
-            &dir,
+        store.create_session(&grandchild, TEST_USER).await.unwrap();
+        let state = state_with_catalog_on(
+            store,
             HashMap::from([(
                 "test".to_string(),
                 Arc::new(DummyProvider) as Arc<dyn Provider>,
             )]),
             HashMap::new(),
             None,
-        );
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        )
+        .await;
+        let store = state.store.clone();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let url = |path: &str| format!("http://{addr}{path}");
 
         let bodies: Vec<(reqwest::Method, &str, Option<serde_json::Value>)> = vec![
             (
                 reqwest::Method::POST,
-                "/api/v1/sessions/grand-watch/messages",
+                "/api/v1/teams/team-a/sessions/grand-watch/messages",
                 Some(json!({ "content": "hi" })),
             ),
             (
                 reqwest::Method::POST,
-                "/api/v1/sessions/grand-watch/interrupt",
+                "/api/v1/teams/team-a/sessions/grand-watch/interrupt",
                 None,
             ),
             (
                 reqwest::Method::PATCH,
-                "/api/v1/sessions/grand-watch",
+                "/api/v1/teams/team-a/sessions/grand-watch",
                 Some(json!({ "permission": "read_only" })),
             ),
             (
                 reqwest::Method::PATCH,
-                "/api/v1/sessions/grand-watch",
+                "/api/v1/teams/team-a/sessions/grand-watch",
                 Some(json!({ "persona": "coder" })),
             ),
         ];
@@ -6111,7 +7902,7 @@ pub(crate) mod tests {
 
         // Stopping the grandchild removes it and leaves the ancestor rows.
         let response = client
-            .delete(url("/api/v1/sessions/grand-watch"))
+            .delete(url("/api/v1/teams/team-a/sessions/grand-watch"))
             .send()
             .await
             .unwrap();
@@ -6151,13 +7942,12 @@ pub(crate) mod tests {
                 )],
                 vec![text_chunk("pushed to main")],
             ])));
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id) =
-            state_with_child_tree(&dir, root_scripts, child_scripts).await;
+            state_with_child_tree(root_scripts, child_scripts).await;
         // The child's assignment is in its thread; waking it makes it ask.
-        state.loops.wake(&child_id);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        state.loops.wake(&state.team, &child_id);
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         wait_for("the child to ask and the root to surface the bound ask", {
             let store = store.clone();
@@ -6178,7 +7968,9 @@ pub(crate) mod tests {
         // The user answers. The answer routes verbatim to the child and no
         // root model call is spent on it.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "content": answer }))
             .send()
             .await
@@ -6292,12 +8084,11 @@ pub(crate) mod tests {
                 "ask",
                 r#"{"message":"may I push?","options":["yes","no"]}"#,
             )]])));
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id) =
-            state_with_child_tree(&dir, root_scripts, child_scripts).await;
-        state.loops.wake(&child_id);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+            state_with_child_tree(root_scripts, child_scripts).await;
+        state.loops.wake(&state.team, &child_id);
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         wait_for("the child to ask and the root to surface the bound ask", {
             let store = store.clone();
@@ -6316,7 +8107,9 @@ pub(crate) mod tests {
 
         // The user rejects the question instead of answering.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/reject"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/reject"
+            ))
             .send()
             .await
             .unwrap();
@@ -6351,7 +8144,9 @@ pub(crate) mod tests {
         // The next user message is a new instruction; it is not routed to the
         // child as an answer to the rejected question.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "content": "review the README instead" }))
             .send()
             .await
@@ -6369,9 +8164,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn rejecting_with_no_live_question_conflicts() {
-        let dir = tempdir().unwrap();
         let (state, store, root_id, _child_id) = state_with_child_tree(
-            &dir,
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(VecDeque::new())),
         )
@@ -6386,10 +8179,12 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/reject"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/reject"
+            ))
             .send()
             .await
             .unwrap();
@@ -6407,8 +8202,10 @@ pub(crate) mod tests {
         "1. Which database?\nAnswer: SQLite\n\n2. Ship today?\nAnswer: next week";
 
     async fn post_answers(addr: SocketAddr, root_id: &str, answers: Value) -> reqwest::Response {
-        reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+        client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "answers": answers }))
             .send()
             .await
@@ -6417,14 +8214,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_reader_answers_each_question_of_the_roots_own_ask() {
-        let dir = tempdir().unwrap();
         let (state, store, root_id, _child_id) = state_with_child_tree(
-            &dir,
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(VecDeque::new())),
         )
         .await;
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let answers = json!([
             {"question": 0, "option": 1},
             {"question": 1, "text": "next week"},
@@ -6479,17 +8274,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_empty_message_is_refused_and_appends_nothing() {
-        let dir = tempdir().unwrap();
         let (state, store, root_id, _child_id) = state_with_child_tree(
-            &dir,
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(VecDeque::new())),
         )
         .await;
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         for body in [json!({}), json!({ "content": "  \n" })] {
-            let response = reqwest::Client::new()
-                .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            let response = client()
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+                ))
                 .json(&body)
                 .send()
                 .await
@@ -6502,9 +8297,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn answers_to_a_question_whose_leaf_is_gone_reach_the_root_once() {
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id) = state_with_child_tree(
-            &dir,
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(VecDeque::new())),
         )
@@ -6525,7 +8318,7 @@ pub(crate) mod tests {
             .set_pending_ask(&root_id, &child_id, "gone-leaf", "Which database?", ask_id)
             .await
             .unwrap();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
 
         let response = post_answers(
             addr,
@@ -6551,9 +8344,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_readers_answers_to_a_passed_question_reach_the_child_that_asked() {
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id) = state_with_child_tree(
-            &dir,
             Arc::new(Mutex::new(VecDeque::new())),
             Arc::new(Mutex::new(VecDeque::new())),
         )
@@ -6574,7 +8365,7 @@ pub(crate) mod tests {
             .set_pending_ask(&root_id, &child_id, &child_id, "Which database?", ask_id)
             .await
             .unwrap();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
 
         let response = post_answers(
             addr,
@@ -6604,15 +8395,14 @@ pub(crate) mod tests {
     /// with an assignment, so waking the leaf makes it ask. Returns the state,
     /// the store, and the root, mid, and leaf ids.
     async fn state_with_tree(
-        dir: &tempfile::TempDir,
         root_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
         mid_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
         leaf_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
-    ) -> (Arc<AppState>, Store, String, String, String) {
+    ) -> (TestState, TeamStore, String, String, String) {
         let root_addr = scripted_provider(root_scripts).await;
         let mid_addr = scripted_provider(mid_scripts).await;
         let leaf_addr = scripted_provider(leaf_scripts).await;
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut root = session("root-s7api");
         root.model = "root-model".into();
         root.persona = None;
@@ -6623,9 +8413,9 @@ pub(crate) mod tests {
         leaf.model = "leaf-model".into();
         leaf.persona = None;
         leaf.owner_id = "root-s7api".into();
-        store.create_session(&root).await.unwrap();
-        store.create_session(&mid).await.unwrap();
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
+        store.create_session(&mid, TEST_USER).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         store
             .append_message(
                 &leaf.id,
@@ -6652,7 +8442,7 @@ pub(crate) mod tests {
         ]);
         let tunnels = Arc::new(TunnelRegistry::new());
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             HashMap::new(),
             HashMap::new(),
         ));
@@ -6661,31 +8451,29 @@ pub(crate) mod tests {
             ("mid-s7api", "mid-model"),
             ("leaf-s7api", "leaf-model"),
         ] {
-            loops.start(
-                id,
-                store.clone(),
-                providers[model].clone(),
-                tunnels.clone(),
-                model,
-            );
+            loops.start(id, store.clone(), tunnels.clone(), model);
         }
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels,
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
-        (state, store, root.id, mid.id, leaf.id)
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let team_store = store.clone();
+        let state = TestState::new(state, store).await;
+        (state, team_store, root.id, mid.id, leaf.id)
     }
 
     #[tokio::test]
@@ -6724,14 +8512,13 @@ pub(crate) mod tests {
                 )],
                 vec![text_chunk("pushed to main")],
             ])));
-        let dir = tempdir().unwrap();
         let (state, store, root_id, mid_id, leaf_id) =
-            state_with_tree(&dir, root_scripts, mid_scripts, leaf_scripts).await;
+            state_with_tree(root_scripts, mid_scripts, leaf_scripts).await;
         // The leaf's assignment is in its thread; waking it makes it ask, and
         // the surface chain climbs to the root on its own.
-        state.loops.wake(&leaf_id);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        state.loops.wake(&state.team, &leaf_id);
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         wait_for("the chain to surface at the root", {
             let store = store.clone();
@@ -6765,7 +8552,9 @@ pub(crate) mod tests {
         // The user answers; the answer routes verbatim to the leaf and no
         // model at any level is spent relaying it.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "content": answer }))
             .send()
             .await
@@ -6860,13 +8649,12 @@ pub(crate) mod tests {
                 "ask",
                 r#"{"message":"may I push?","options":["yes","no"]}"#,
             )]])));
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id) =
-            state_with_child_tree(&dir, root_scripts, child_scripts).await;
+            state_with_child_tree(root_scripts, child_scripts).await;
         // The child's assignment is in its thread; waking it makes it ask.
-        state.loops.wake(&child_id);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        state.loops.wake(&state.team, &child_id);
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         wait_for("the child to ask and the root to surface the bound ask", {
             let store = store.clone();
@@ -6888,7 +8676,9 @@ pub(crate) mod tests {
         // The user redirects instead of answering: the message is an ordinary
         // root message, so the root wakes to decide the pending ask's fate.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "content": redirect, "redirect": true }))
             .send()
             .await
@@ -6954,8 +8744,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_persona_prompt_reaches_the_loop_as_the_system_prompt() {
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let systems = Arc::new(Mutex::new(Vec::new()));
         let provider: Arc<dyn Provider> = Arc::new(RecordingProvider::new(systems.clone(), "test"));
         let personas = HashMap::from([(
@@ -6968,26 +8757,29 @@ pub(crate) mod tests {
                 system_prompt: Some("You are the coder persona.".into()),
             },
         )]);
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(HashMap::from([("test".to_string(), provider)]), None),
                 personas.clone(),
                 HashMap::new(),
             )),
-            providers: HashMap::from([("test".to_string(), provider)]),
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
 
         let session = record_session(
             &state,
@@ -7024,9 +8816,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_persona_switch_replaces_the_stored_session_fields_and_records_the_event() {
-        let dir = tempdir().unwrap();
         let state = state_with_catalog(
-            &dir,
             HashMap::from([
                 (
                     "test".to_string(),
@@ -7048,14 +8838,18 @@ pub(crate) mod tests {
                 ),
             ]),
             Some("coder"),
-        );
+        )
+        .await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -7069,7 +8863,7 @@ pub(crate) mod tests {
         assert_eq!(stored.allowed_tools, "file_read, grep");
 
         let session: Value = client
-            .get(format!("http://{addr}/api/v1/sessions/s1"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .send()
             .await
             .unwrap()
@@ -7081,7 +8875,9 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?after=0"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?after=0"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -7107,9 +8903,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_patch_naming_persona_and_permission_applies_the_persona_first() {
-        let dir = tempdir().unwrap();
         let state = state_with_catalog(
-            &dir,
             HashMap::from([(
                 "cheap".to_string(),
                 Arc::new(DummyProvider) as Arc<dyn Provider>,
@@ -7119,13 +8913,17 @@ pub(crate) mod tests {
                 persona_config("cheap", Permission::ReadOnly, "file_read, grep", None),
             )]),
             Some("reviewer"),
-        );
+        )
+        .await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
-        let response = reqwest::Client::new()
-            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+        let response = client()
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .json(&json!({ "persona": "reviewer", "permission": "read_write" }))
             .send()
             .await
@@ -7144,19 +8942,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_patch_or_delete_of_an_unknown_session_is_not_found_or_done() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         let patch = client
-            .patch(format!("http://{addr}/api/v1/sessions/ghost"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/ghost"))
             .json(&json!({ "permission": "read_only" }))
             .send()
             .await
             .unwrap();
         assert_eq!(patch.status(), StatusCode::NOT_FOUND);
         let delete = client
-            .delete(format!("http://{addr}/api/v1/sessions/ghost"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/ghost"))
             .send()
             .await
             .unwrap();
@@ -7165,11 +8963,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_routes_before_the_prefixes_are_gone() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let get = reqwest::Method::GET;
         let post = reqwest::Method::POST;
         for (method, path) in [
@@ -7178,12 +8979,15 @@ pub(crate) mod tests {
             (get.clone(), "/sessions/s1"),
             (get.clone(), "/sessions/s1/events"),
             (get.clone(), "/sessions/s1/history?before=10"),
-            (get.clone(), "/api/v1/sessions/s1/history?before=10"),
+            (
+                get.clone(),
+                "/api/v1/teams/team-a/sessions/s1/history?before=10",
+            ),
             (post.clone(), "/sessions/s1/messages"),
             (post.clone(), "/sessions/s1/permission"),
             (post.clone(), "/sessions/s1/persona"),
-            (post.clone(), "/api/v1/sessions/s1/permission"),
-            (post.clone(), "/api/v1/sessions/s1/persona"),
+            (post.clone(), "/api/v1/teams/team-a/sessions/s1/permission"),
+            (post.clone(), "/api/v1/teams/team-a/sessions/s1/persona"),
             (post.clone(), "/clone"),
             (post.clone(), "/dev"),
             (post.clone(), "/stop"),
@@ -7194,7 +8998,7 @@ pub(crate) mod tests {
             (post.clone(), "/skills/repos/owner%2Facme/enabled"),
             (get.clone(), "/mcp/servers"),
             (post.clone(), "/mcp/servers/srv/enabled"),
-            (post.clone(), "/api/v1/mcp/servers/srv/enabled"),
+            (post.clone(), "/api/v1/teams/team-a/mcp/servers/srv/enabled"),
             (get.clone(), "/push/key"),
             (post.clone(), "/poll"),
             (get.clone(), "/tunnel/node/n1"),
@@ -7227,9 +9031,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_persona_switch_to_an_unknown_persona_is_refused_and_changes_nothing() {
-        let dir = tempdir().unwrap();
         let state = state_with_catalog(
-            &dir,
             HashMap::from([(
                 "test".to_string(),
                 Arc::new(DummyProvider) as Arc<dyn Provider>,
@@ -7239,14 +9041,18 @@ pub(crate) mod tests {
                 persona_config("test", Permission::ReadWrite, "*", None),
             )]),
             Some("coder"),
-        );
+        )
+        .await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .json(&json!({ "persona": "ghost" }))
             .send()
             .await
@@ -7265,7 +9071,7 @@ pub(crate) mod tests {
 
         // A missing session 404s even when the persona exists.
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/ghost"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/ghost"))
             .json(&json!({ "persona": "coder" }))
             .send()
             .await
@@ -7275,7 +9081,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_next_model_call_after_a_persona_switch_uses_the_new_persona() {
-        let dir = tempdir().unwrap();
         let coder_systems = Arc::new(Mutex::new(Vec::new()));
         let reviewer_systems = Arc::new(Mutex::new(Vec::new()));
         let providers: HashMap<String, Arc<dyn Provider>> = HashMap::from([
@@ -7310,10 +9115,10 @@ pub(crate) mod tests {
                 ),
             ),
         ]);
-        let state = state_with_catalog(&dir, providers, personas, Some("coder"));
+        let state = state_with_catalog(providers, personas, Some("coder")).await;
         let store = state.store.clone();
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let session = record_session(
             &state,
@@ -7350,7 +9155,7 @@ pub(crate) mod tests {
         }
 
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/{id}"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/{id}"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -7361,7 +9166,9 @@ pub(crate) mod tests {
         assert_eq!(stored.permission, Permission::ReadOnly);
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{id}/messages"
+            ))
             .json(&json!({ "content": "continue" }))
             .send()
             .await
@@ -7398,7 +9205,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_persona_switch_mid_turn_does_not_abort_the_running_turn() {
-        let dir = tempdir().unwrap();
         let slow_requests = Arc::new(AtomicUsize::new(0));
         let (slow_addr, slow_requests_observed) =
             fake_provider_with_delay_and_requests(Duration::from_millis(500), slow_requests).await;
@@ -7423,10 +9229,10 @@ pub(crate) mod tests {
                 persona_config("beta", Permission::ReadOnly, "*", None),
             ),
         ]);
-        let state = state_with_catalog(&dir, providers, personas, Some("coder"));
+        let state = state_with_catalog(providers, personas, Some("coder")).await;
         let store = state.store.clone();
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let session = record_session(
             &state,
@@ -7448,7 +9254,7 @@ pub(crate) mod tests {
         .await;
 
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/{id}"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/{id}"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -7478,7 +9284,9 @@ pub(crate) mod tests {
         );
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{id}/messages"
+            ))
             .json(&json!({ "content": "continue" }))
             .send()
             .await
@@ -7511,9 +9319,10 @@ pub(crate) mod tests {
         let (cp_tunnel, _) = Tunnel::new(cp_side);
         let (node_tunnel, mut opens) = Tunnel::new(node_side);
         let tunnels = Arc::new(TunnelRegistry::new());
-        // The session helper puts s1 on node n1, and the registry is keyed by
-        // node, so n1's tunnel is what the permission toggle opens on.
-        tunnels.register("n1", cp_tunnel);
+        // The session helper puts s1 on node n1 of the test team, and the
+        // registry is keyed by team and node, so that tunnel is what the
+        // permission toggle opens on.
+        tunnels.register(&test_team(), "n1", cp_tunnel);
         tokio::spawn(async move {
             while let Some(event) = opens.recv().await {
                 let tunnel = node_tunnel.clone();
@@ -7533,23 +9342,25 @@ pub(crate) mod tests {
             }
         });
 
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let state = Arc::new(AppState {
+        let store = test_store().await;
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels,
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(
+                    HashMap::from([(
+                        "m".to_string(),
+                        Arc::new(DummyProvider) as Arc<dyn Provider>,
+                    )]),
+                    None,
+                ),
                 HashMap::new(),
                 HashMap::new(),
             )),
-            providers: HashMap::from([(
-                "m".to_string(),
-                Arc::new(DummyProvider) as Arc<dyn Provider>,
-            )]),
             personas: HashMap::from([
                 (
                     "coder".to_string(),
@@ -7568,17 +9379,23 @@ pub(crate) mod tests {
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
         let store = state.store.clone();
-        state.store.create_session(&session("s1")).await.unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         // coder (read_write) -> reviewer (read_only): the executor toggles.
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .json(&json!({ "persona": "reviewer" }))
             .send()
             .await
@@ -7592,7 +9409,7 @@ pub(crate) mod tests {
 
         // reviewer (read_only) -> architect (read_write): the executor toggles.
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .json(&json!({ "persona": "architect" }))
             .send()
             .await
@@ -7616,7 +9433,7 @@ pub(crate) mod tests {
         // architect (read_write) -> coder (read_write): the permission does
         // not differ, so the executor is not touched again.
         let response = client
-            .patch(format!("http://{addr}/api/v1/sessions/s1"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .json(&json!({ "persona": "coder" }))
             .send()
             .await
@@ -7641,13 +9458,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_replays_after_a_sequence() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
-        store.create_session(&session("s1")).await.unwrap();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s1",
@@ -7665,7 +9484,9 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -7691,7 +9512,9 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?after=1"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?after=1"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -7705,7 +9528,9 @@ pub(crate) mod tests {
         // polling for new durable events, so no frame arrives.
         let frames = read_sse_frames_for(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?after=2"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?after=2"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -7717,10 +9542,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_persona_avatar_routes_are_gone() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["m"], &[("builder", "m")], None);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = state_with_personas(&["m"], &[("builder", "m")], None).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         for (method, path) in [
             (reqwest::Method::GET, "/api/v1/personas/builder/avatar"),
             (reqwest::Method::PUT, "/api/v1/personas/builder/avatar"),
@@ -7738,7 +9562,7 @@ pub(crate) mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
             assert_eq!(error_code(response).await, "not_found", "{method} {path}");
         }
-        let listed: Value = reqwest::get(format!("http://{addr}/api/v1/personas"))
+        let listed: Value = signed_get(format!("http://{addr}/api/v1/personas"))
             .await
             .unwrap()
             .json()
@@ -7758,11 +9582,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_session_list_and_detail_carry_each_sessions_overview() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_model_call(
                 "s1",
@@ -7784,12 +9610,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let list: serde_json::Value = reqwest::get(format!("http://{addr}/api/v1/sessions"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let list: serde_json::Value =
+            signed_get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         assert_eq!(
             list[0]["id"], "s1",
             "the row's own fields stay at the top level"
@@ -7801,12 +9628,13 @@ pub(crate) mod tests {
             json!({ "total": 1, "done": 1, "in_progress": 0 })
         );
 
-        let detail: serde_json::Value = reqwest::get(format!("http://{addr}/api/v1/sessions/s1"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail: serde_json::Value =
+            signed_get(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         assert_eq!(detail["cost"], 0.5);
         let parsed: Session = serde_json::from_value(detail).unwrap();
         assert_eq!(
@@ -7817,22 +9645,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_client_session_list_carries_each_sessions_status() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let mut root = session("root");
         root.state = SessionState::WaitingForInput;
-        store.create_session(&root).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
         let mut kid = child_session("kid", "root");
         kid.state = SessionState::WaitingForInput;
         kid.created_at_secs += 1;
-        store.create_session(&kid).await.unwrap();
+        store.create_session(&kid, TEST_USER).await.unwrap();
         let mut leaf = child_session("leaf", "kid");
         leaf.owner_id = "root".into();
         leaf.state = SessionState::WaitingForInput;
         leaf.created_at_secs += 2;
-        store.create_session(&leaf).await.unwrap();
+        store.create_session(&leaf, TEST_USER).await.unwrap();
         store
             .append_message(
                 "root",
@@ -7847,12 +9674,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let list: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/api/v1/sessions"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let list: Vec<serde_json::Value> =
+            signed_get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         let status = |id: &str| {
             let view = list.iter().find(|view| view["id"] == id).unwrap();
             (
@@ -7875,20 +9703,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_trees_route_gives_each_tree_a_card_with_the_question_its_root_stored() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let mut root = session("root");
         root.state = SessionState::WaitingForInput;
-        store.create_session(&root).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
         let mut kid = child_session("kid", "root");
         kid.state = SessionState::WaitingForInput;
         kid.created_at_secs += 1;
-        store.create_session(&kid).await.unwrap();
+        store.create_session(&kid, TEST_USER).await.unwrap();
         let mut busy = session("busy");
         busy.created_at_secs += 10;
-        store.create_session(&busy).await.unwrap();
+        store.create_session(&busy, TEST_USER).await.unwrap();
         store
             .append_message(
                 "root",
@@ -7906,12 +9733,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let cards: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/api/v1/trees"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let cards: Vec<serde_json::Value> =
+            signed_get(format!("http://{addr}/api/v1/teams/team-a/trees"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         let groups: Vec<(&str, &str)> = cards
             .iter()
             .map(|card| {
@@ -7932,13 +9760,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_trees_query_finds_a_tree_by_any_sessions_summary_brief_or_prompt() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         let mut by_summary = session("by-summary");
         by_summary.prompt = Some("Do the thing".into());
-        store.create_session(&by_summary).await.unwrap();
+        store.create_session(&by_summary, TEST_USER).await.unwrap();
         store
             .set_summary("by-summary", "Fix the Heartbeat retry")
             .await
@@ -7946,29 +9773,30 @@ pub(crate) mod tests {
         let mut by_brief = session("by-brief");
         by_brief.prompt = Some("Port the HEARTBEAT map\nwith care".into());
         by_brief.created_at_secs += 1;
-        store.create_session(&by_brief).await.unwrap();
+        store.create_session(&by_brief, TEST_USER).await.unwrap();
         let mut by_prompt = session("by-prompt");
         by_prompt.prompt = Some("Tidy the docs\nand the heartbeat notes".into());
         by_prompt.created_at_secs += 2;
-        store.create_session(&by_prompt).await.unwrap();
+        store.create_session(&by_prompt, TEST_USER).await.unwrap();
         let mut other = session("other");
         other.prompt = Some("Write the vault broker".into());
         other.created_at_secs += 3;
-        store.create_session(&other).await.unwrap();
+        store.create_session(&other, TEST_USER).await.unwrap();
         let mut by_child = session("by-child");
         by_child.created_at_secs += 4;
-        store.create_session(&by_child).await.unwrap();
+        store.create_session(&by_child, TEST_USER).await.unwrap();
         let mut child = child_session("child", "by-child");
         child.prompt = Some("Check the heartbeat logs".into());
-        store.create_session(&child).await.unwrap();
+        store.create_session(&child, TEST_USER).await.unwrap();
 
         let ids = |query: &'static str| async move {
-            let cards: Vec<Value> = reqwest::get(format!("http://{addr}/api/v1/trees{query}"))
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let cards: Vec<Value> =
+                signed_get(format!("http://{addr}/api/v1/teams/team-a/trees{query}"))
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
             cards
                 .iter()
                 .map(|card| card["root"]["id"].as_str().unwrap().to_string())
@@ -7994,7 +9822,7 @@ pub(crate) mod tests {
     }
 
     /// The text of root `id`'s newest message.
-    pub(crate) async fn newest_text(store: &Store, id: &str) -> String {
+    pub(crate) async fn newest_text(store: &TeamStore, id: &str) -> String {
         let messages = store.messages(id, true).await.unwrap();
         match &messages.last().unwrap().1.block {
             Block::Text { text } => text.clone(),
@@ -8004,13 +9832,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_trees_decisions_are_listed_newest_first_from_any_member() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
         store
@@ -8022,12 +9852,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let body: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/kid/decisions"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let body: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/kid/decisions"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(
             (&body["need_you"], &body["made_alone"]),
             (&json!(2), &json!(2))
@@ -8051,28 +9883,32 @@ pub(crate) mod tests {
             "the moves the decision allows come with it"
         );
 
-        let missing = reqwest::get(format!("http://{addr}/api/v1/sessions/gone/decisions"))
-            .await
-            .unwrap();
+        let missing = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/gone/decisions"
+        ))
+        .await
+        .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(error_code(missing).await, "session_not_found");
     }
 
     #[tokio::test]
     async fn keep_sets_a_decision_kept_once_and_refuses_what_its_state_forbids() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
         let decision = store
             .record_decision("root", &decided("first"), "call-decide")
             .await
             .unwrap();
         let patch = |id: i64, state: &'static str| {
             client
-                .patch(format!("http://{addr}/api/v1/decisions/{id}"))
+                .patch(format!("http://{addr}/api/v1/teams/team-a/decisions/{id}"))
                 .json(&json!({ "state": state }))
                 .send()
         };
@@ -8103,14 +9939,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn change_sets_a_decision_changed_and_sends_the_root_the_instruction() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
         let decision = store
@@ -8119,7 +9957,9 @@ pub(crate) mod tests {
             .unwrap();
         let change = |id: i64, instruction: &'static str| {
             client
-                .post(format!("http://{addr}/api/v1/decisions/{id}/change"))
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/decisions/{id}/change"
+                ))
                 .json(&json!({ "instruction": instruction }))
                 .send()
         };
@@ -8152,10 +9992,9 @@ pub(crate) mod tests {
     /// root `root` that recorded a decision alone between `the task` and
     /// `after the decision`, as the loop writes a `decide` call.
     async fn state_with_a_decision(
-        dir: &tempfile::TempDir,
         replies: &[&str],
     ) -> (
-        Arc<AppState>,
+        TestState,
         SocketAddr,
         Arc<Mutex<Vec<Value>>>,
         Arc<Mutex<Vec<NodeCommand>>>,
@@ -8168,19 +10007,23 @@ pub(crate) mod tests {
                 .map(|reply| vec![text_chunk(reply)])
                 .collect::<VecDeque<_>>(),
         ));
-        let (state, _, bodies) = state_with_provider(dir, scripts).await;
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let (state, _, bodies) = state_with_provider(scripts).await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        let node = fake_node(addr, "n1", seen.clone());
+        let node = fake_node(&state, addr, "n1", seen.clone());
 
         let store = &state.store;
         let mut root = session("root");
         root.model = "main-model".into();
         root.state = SessionState::WaitingForInput;
-        store.create_session(&root).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
         let text = |text: &str| Block::Text { text: text.into() };
         store
             .append_message("root", Role::User, &text("the task"))
@@ -8235,13 +10078,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_first_message_about_a_decision_opens_a_read_only_chat_cut_at_the_decision() {
-        let dir = tempdir().unwrap();
         let (state, addr, bodies, seen, node, decision) =
-            state_with_a_decision(&dir, &["the chat's first answer", "a", "b", "c"]).await;
-        let client = reqwest::Client::new();
+            state_with_a_decision(&["the chat's first answer", "a", "b", "c"]).await;
+        let client = client();
         let send = |id: i64, content: &'static str| {
             client
-                .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/decisions/{id}/messages"
+                ))
                 .json(&json!({ "content": content }))
                 .send()
         };
@@ -8351,12 +10195,14 @@ pub(crate) mod tests {
             .count();
         assert_eq!(starts, 1, "one chat per decision");
 
-        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/{chat_id}/crew"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let crew: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/{chat_id}/crew"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let items = crew["items"].to_string();
         assert!(items.contains("why not cap it at 10 s?"));
         assert!(
@@ -8377,14 +10223,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_first_message_that_loses_the_race_goes_to_the_chat_that_won() {
-        let dir = tempdir().unwrap();
-        let (state, addr, _, seen, node, decision) = state_with_a_decision(&dir, &["a", "b"]).await;
+        let (state, addr, _, seen, node, decision) = state_with_a_decision(&["a", "b"]).await;
         node.abort();
         // Another first message opens the chat while this one waits for the
         // node to start its executor.
         let store = state.store.clone();
         let id = decision.id;
         let node = fake_node_with(
+            &state,
             addr,
             "n1",
             seen.clone(),
@@ -8394,15 +10240,17 @@ pub(crate) mod tests {
                     let mut won = session("chat-won");
                     won.permission = Permission::ReadOnly;
                     store
-                        .open_decision_chat(id, &won, &[], "the other message")
+                        .open_decision_chat(id, &won, TEST_USER, &[], "the other message")
                         .await
                         .unwrap();
                 })
             }),
         );
 
-        let sent = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
+        let sent = client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/decisions/{id}/messages"
+            ))
             .json(&json!({ "content": "why?" }))
             .send()
             .await
@@ -8442,15 +10290,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_chat_needs_its_makers_model_and_node() {
-        let dir = tempdir().unwrap();
-        let (state, addr, _, _, node, _) = state_with_a_decision(&dir, &[]).await;
+        let (state, addr, _, _, node, _) = state_with_a_decision(&[]).await;
         let decision_of = |id: &'static str, model: &'static str, node: &'static str| {
             let store = state.store.clone();
             async move {
                 let mut maker = session(id);
                 maker.model = model.into();
                 maker.node = node.into();
-                store.create_session(&maker).await.unwrap();
+                store.create_session(&maker, TEST_USER).await.unwrap();
                 store
                     .record_decision(id, &decided("t"), "call")
                     .await
@@ -8461,8 +10308,10 @@ pub(crate) mod tests {
         let off_node = decision_of("off-node", "main-model", "n9").await;
         let no_model = decision_of("no-model", "missing", "n1").await;
         let send = |id: i64| {
-            reqwest::Client::new()
-                .post(format!("http://{addr}/api/v1/decisions/{id}/messages"))
+            client()
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/decisions/{id}/messages"
+                ))
                 .json(&json!({ "content": "why?" }))
                 .send()
         };
@@ -8477,13 +10326,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_decision_chat_is_no_tree_and_no_session_of_work() {
-        let dir = tempdir().unwrap();
         let (state, addr, _, _, node, decision) =
-            state_with_a_decision(&dir, &["answer", "a", "b"]).await;
-        let client = reqwest::Client::new();
+            state_with_a_decision(&["answer", "a", "b"]).await;
+        let client = client();
         let opened: bosun_common::decision::Decision = client
             .post(format!(
-                "http://{addr}/api/v1/decisions/{}/messages",
+                "http://{addr}/api/v1/teams/team-a/decisions/{}/messages",
                 decision.id
             ))
             .json(&json!({ "content": "why?" }))
@@ -8498,7 +10346,7 @@ pub(crate) mod tests {
             let client = client.clone();
             async move {
                 client
-                    .get(format!("http://{addr}/api/v1{path}"))
+                    .get(format!("http://{addr}/api/v1/teams/team-a{path}"))
                     .send()
                     .await
                     .unwrap()
@@ -8526,7 +10374,7 @@ pub(crate) mod tests {
         );
 
         let stopped = client
-            .delete(format!("http://{addr}/api/v1/sessions/root"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/root"))
             .send()
             .await
             .unwrap();
@@ -8540,22 +10388,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn revise_sends_the_root_the_decision_change_with_the_chat_and_ends_the_chat() {
-        let dir = tempdir().unwrap();
-        let (state, addr, _, seen, node, decision) = state_with_a_decision(
-            &dir,
-            &[
-                "it cannot tell a lost beat",
-                "a",
-                "the root's reply",
-                "b",
-                "c",
-            ],
-        )
+        let (state, addr, _, seen, node, decision) = state_with_a_decision(&[
+            "it cannot tell a lost beat",
+            "a",
+            "the root's reply",
+            "b",
+            "c",
+        ])
         .await;
-        let client = reqwest::Client::new();
+        let client = client();
         let opened: bosun_common::decision::Decision = client
             .post(format!(
-                "http://{addr}/api/v1/decisions/{}/messages",
+                "http://{addr}/api/v1/teams/team-a/decisions/{}/messages",
                 decision.id
             ))
             .json(&json!({ "content": "why not the receiver?" }))
@@ -8578,7 +10422,7 @@ pub(crate) mod tests {
 
         let changed = client
             .post(format!(
-                "http://{addr}/api/v1/decisions/{}/change",
+                "http://{addr}/api/v1/teams/team-a/decisions/{}/change",
                 decision.id
             ))
             .json(&json!({ "instruction": "retry in the receiver" }))
@@ -8624,7 +10468,7 @@ pub(crate) mod tests {
         );
         let refused = client
             .post(format!(
-                "http://{addr}/api/v1/decisions/{}/messages",
+                "http://{addr}/api/v1/teams/team-a/decisions/{}/messages",
                 decision.id
             ))
             .json(&json!({ "content": "one more" }))
@@ -8637,13 +10481,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_tree_card_counts_its_open_decisions_made_alone() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
         store
@@ -8662,7 +10508,7 @@ pub(crate) mod tests {
             .set_decision_state(kept.id, DecisionState::Kept)
             .await
             .unwrap();
-        let cards: Vec<Value> = reqwest::get(format!("http://{addr}/api/v1/trees"))
+        let cards: Vec<Value> = signed_get(format!("http://{addr}/api/v1/teams/team-a/trees"))
             .await
             .unwrap()
             .json()
@@ -8673,19 +10519,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn since_you_left_counts_the_decisions_made_alone_after_the_seen_time() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
         store
             .record_decision("root", &decided("before"), "call-decide")
             .await
             .unwrap();
         let since = || async {
             client
-                .get(format!("http://{addr}/api/v1/reader/since"))
+                .get(format!("http://{addr}/api/v1/teams/team-a/reader/since"))
                 .send()
                 .await
                 .unwrap()
@@ -8697,7 +10545,7 @@ pub(crate) mod tests {
         assert_eq!(since().await, 1, "with no time seen every decision counts");
 
         let seen = client
-            .put(format!("http://{addr}/api/v1/reader"))
+            .put(format!("http://{addr}/api/v1/teams/team-a/reader"))
             .send()
             .await
             .unwrap()
@@ -8733,18 +10581,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn since_you_left_counts_what_happened_after_the_readers_seen_time() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let work = |at_ms: u64| Event::Activity {
             at_ms,
             phase: bosun_common::session::ActivityPhase::WakeStarted,
         };
         let mut done = session("done");
         done.state = SessionState::WaitingForInput;
-        store.create_session(&done).await.unwrap();
+        store.create_session(&done, TEST_USER).await.unwrap();
         store.append_event("done", &work(1_000)).await.unwrap();
         store
             .append_model_call("done", "m", "p", "completion", None, None, None, Some(0.25))
@@ -8752,7 +10599,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut asks = session("asks");
         asks.state = SessionState::WaitingForInput;
-        store.create_session(&asks).await.unwrap();
+        store.create_session(&asks, TEST_USER).await.unwrap();
         store
             .append_message(
                 "asks",
@@ -8768,7 +10615,7 @@ pub(crate) mod tests {
             .unwrap();
         let since = || async {
             client
-                .get(format!("http://{addr}/api/v1/reader/since"))
+                .get(format!("http://{addr}/api/v1/teams/team-a/reader/since"))
                 .send()
                 .await
                 .unwrap()
@@ -8788,7 +10635,7 @@ pub(crate) mod tests {
 
         let before = bosun_common::time::unix_ms(SystemTime::now());
         let answer = client
-            .put(format!("http://{addr}/api/v1/reader"))
+            .put(format!("http://{addr}/api/v1/teams/team-a/reader"))
             .send()
             .await
             .unwrap();
@@ -8815,25 +10662,32 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_trees_route_says_whether_each_roots_node_is_up() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        state
-            .registry
-            .upsert("n1", "1.0.0", UpdateStatus::default(), SystemTime::now());
-        let addr = serve(state).await;
-        store.create_session(&session("on-n1")).await.unwrap();
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "1.0.0",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
+        let addr = serve(state.clone()).await;
+        store
+            .create_session(&session("on-n1"), TEST_USER)
+            .await
+            .unwrap();
         let mut elsewhere = session("on-n2");
         elsewhere.node = "n2".into();
         elsewhere.created_at_secs += 1;
-        store.create_session(&elsewhere).await.unwrap();
+        store.create_session(&elsewhere, TEST_USER).await.unwrap();
 
-        let cards: Vec<serde_json::Value> = reqwest::get(format!("http://{addr}/api/v1/trees"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let cards: Vec<serde_json::Value> =
+            signed_get(format!("http://{addr}/api/v1/teams/team-a/trees"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
         let up: Vec<(&str, bool)> = cards
             .iter()
             .map(|card| {
@@ -8848,13 +10702,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_replays_and_polls_activity_events() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
-        store.create_session(&session("s1")).await.unwrap();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_event(
                 "s1",
@@ -8891,7 +10747,9 @@ pub(crate) mod tests {
         let mut received = Some(received_tx);
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -8934,20 +10792,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn events_stream_delivers_the_terminal_state_live() {
         let provider_addr = fake_provider_with_delay(Duration::from_millis(800)).await;
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        let state = Arc::new(AppState {
+        let store = test_store().await;
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(
+                    HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
+                    None,
+                ),
                 HashMap::new(),
                 HashMap::new(),
             )),
-            providers: HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
             personas: HashMap::from([(
                 "test".to_string(),
                 PersonaConfig {
@@ -8962,11 +10822,15 @@ pub(crate) mod tests {
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
+        let store = state.store.clone();
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let id = record_session(
             &state,
@@ -8996,7 +10860,9 @@ pub(crate) mod tests {
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/{id}/events?after=0"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{id}/events?after=0"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -9031,13 +10897,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_resumes_from_last_event_id() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
-        store.create_session(&session("s1")).await.unwrap();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_message(
                 "s1",
@@ -9057,7 +10925,9 @@ pub(crate) mod tests {
         // the stream must resume past the replayed seq.
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events"
+                ))
                 .header("last-event-id", "1")
                 .send()
                 .await
@@ -9071,8 +10941,11 @@ pub(crate) mod tests {
     }
 
     /// Three user messages, each followed by a state change: seq 1 to 6.
-    async fn three_turns(store: &Store) {
-        store.create_session(&session("s1")).await.unwrap();
+    async fn three_turns(store: &TeamStore) {
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         for text in ["one", "two", "three"] {
             store
                 .append_message("s1", Role::User, &Block::Text { text: text.into() })
@@ -9087,16 +10960,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_with_tail_replays_the_newest_messages_after_a_history_frame() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         three_turns(&store).await;
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=2"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?tail=2"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -9115,15 +10989,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_with_tail_continues_live_without_repeating_the_replay() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         three_turns(&store).await;
 
         let response = client
-            .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=1"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/events?tail=1"
+            ))
             .send()
             .await
             .unwrap();
@@ -9155,16 +11030,17 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_with_tail_zero_replays_one_message_not_the_session() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         three_turns(&store).await;
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=0"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?tail=0"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -9181,16 +11057,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_with_tail_on_an_empty_session_says_there_is_nothing_older() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=5"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?tail=5"
+                ))
                 .send()
                 .await
                 .unwrap(),
@@ -9203,12 +11083,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn history_caps_the_page_and_never_answers_more_with_an_empty_page() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        store.create_session(&session("s1")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        let client = client();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         for index in 0..HISTORY_PAGE_MAX + 5 {
             store
                 .append_message(
@@ -9225,7 +11107,7 @@ pub(crate) mod tests {
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/api/v1/sessions/s1/events/history?before={}&messages=100000",
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/events/history?before={}&messages=100000",
                 newest + 1
             ))
             .send()
@@ -9239,7 +11121,7 @@ pub(crate) mod tests {
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/api/v1/sessions/s1/events/history?before=3&messages=0"
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/events/history?before=3&messages=0"
             ))
             .send()
             .await
@@ -9253,18 +11135,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn events_stream_resumes_from_a_cursor_whatever_the_tail() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         three_turns(&store).await;
 
         // EventSource reconnects to the same URL, tail included, and sends the
         // last seq it saw: the stream resumes there and sends no history frame.
         let frames = read_sse_frames(
             client
-                .get(format!("http://{addr}/api/v1/sessions/s1/events?tail=1"))
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/s1/events?tail=1"
+                ))
                 .header("last-event-id", "4")
                 .send()
                 .await
@@ -9281,16 +11164,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn history_returns_the_page_before_a_seq() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         three_turns(&store).await;
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/api/v1/sessions/s1/events/history?before=5&messages=1"
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/events/history?before=5&messages=1"
             ))
             .send()
             .await
@@ -9310,7 +11192,7 @@ pub(crate) mod tests {
 
         let page: Value = client
             .get(format!(
-                "http://{addr}/api/v1/sessions/s1/events/history?before=3"
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/events/history?before=3"
             ))
             .send()
             .await
@@ -9323,7 +11205,7 @@ pub(crate) mod tests {
 
         let response = client
             .get(format!(
-                "http://{addr}/api/v1/sessions/ghost/events/history?before=3"
+                "http://{addr}/api/v1/teams/team-a/sessions/ghost/events/history?before=3"
             ))
             .send()
             .await
@@ -9333,16 +11215,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_clone_with_an_unconfigured_persona_rejects_before_the_node_sees_a_command() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "n1",
                 "source": { "clone": { "repo_url": "https://example.com/repo" } },
@@ -9354,7 +11240,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "persona_not_found");
         assert!(
-            !state.commands.pending("n1"),
+            !state.commands.pending(&state.team, "n1"),
             "the node must never receive a command"
         );
         assert!(state.store.list_sessions().await.unwrap().is_empty());
@@ -9362,16 +11248,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_dir_session_with_an_unconfigured_persona_rejects_before_the_node_sees_a_command() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "n1",
                 "source": { "dir": { "path": "/tmp/x" } },
@@ -9383,7 +11273,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "persona_not_found");
         assert!(
-            !state.commands.pending("n1"),
+            !state.commands.pending(&state.team, "n1"),
             "the node must never receive a command"
         );
         assert!(state.store.list_sessions().await.unwrap().is_empty());
@@ -9391,16 +11281,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_clone_without_any_persona_rejects_before_the_node_sees_a_command() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "n1",
                 "source": { "clone": { "repo_url": "https://example.com/repo" } }
@@ -9411,16 +11305,17 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "no_persona");
         assert!(
-            !state.commands.pending("n1"),
+            !state.commands.pending(&state.team, "n1"),
             "the node must never receive a command"
         );
         assert!(state.store.list_sessions().await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn tunnel_accepts_a_node_the_store_does_not_know() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
+    async fn tunnel_accepts_an_enrolled_node_with_no_sessions() {
+        let state = test_state().await;
+        let token = enrol_test_node(state.directory.pool(), TEST_TEAM, "ghost").await;
+        let addr = serve(state.clone()).await;
 
         let stream = TcpStream::connect(addr).await.unwrap();
         let (mut sender, conn) =
@@ -9434,6 +11329,7 @@ pub(crate) mod tests {
             .method("GET")
             .uri("/node/v1/tunnel/ghost")
             .header(header::HOST, addr.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONNECTION, "upgrade")
             .header(header::UPGRADE, "bosun-tunnel")
             .body(http_body_util::Empty::<bytes::Bytes>::new())
@@ -9442,25 +11338,29 @@ pub(crate) mod tests {
         assert_eq!(
             response.status(),
             StatusCode::SWITCHING_PROTOCOLS,
-            "the tunnel must not depend on the store: a node's tunnel can arrive before its first poll or session"
+            "the tunnel must not depend on sessions: a node's tunnel can arrive before its first poll or session"
         );
     }
 
     #[tokio::test]
     async fn session_404s() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         let response = client
-            .get(format!("http://{addr}/api/v1/sessions/missing"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/missing"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/missing/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/missing/messages"
+            ))
             .json(&json!({ "content": "hi" }))
             .send()
             .await
@@ -9470,13 +11370,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn model_calls_endpoint_returns_totals_and_rows() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
-        store.create_session(&session("s1")).await.unwrap();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
         store
             .append_model_call(
                 "s1",
@@ -9518,7 +11420,9 @@ pub(crate) mod tests {
             .unwrap();
 
         let response = client
-            .get(format!("http://{addr}/api/v1/sessions/s1/model-calls"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/model-calls"
+            ))
             .send()
             .await
             .unwrap();
@@ -9547,7 +11451,9 @@ pub(crate) mod tests {
         assert_eq!(summary["compaction_calls"], 1);
 
         let response = client
-            .get(format!("http://{addr}/api/v1/sessions/missing/model-calls"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/missing/model-calls"
+            ))
             .send()
             .await
             .unwrap();
@@ -9556,23 +11462,25 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stop_is_idempotent_and_removes_the_session() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
 
-        store.create_session(&session("s1")).await.unwrap();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/s1"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
         let sessions: Value = client
-            .get(format!("http://{addr}/api/v1/sessions"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .send()
             .await
             .unwrap()
@@ -9582,7 +11490,7 @@ pub(crate) mod tests {
         assert_eq!(sessions.as_array().unwrap().len(), 0);
 
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/s1"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .send()
             .await
             .unwrap();
@@ -9591,22 +11499,24 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stop_with_the_node_down_still_reaches_the_node_on_its_next_poll() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
-        store.create_session(&session("s1")).await.unwrap();
+        store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
 
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/s1"))
+            .delete(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(
-            state.commands.pending("n1"),
+            state.commands.pending(&state.team, "n1"),
             "the stop command must be waiting for the node's next poll"
         );
         assert!(store.get_session("s1").await.unwrap().is_none());
@@ -9614,16 +11524,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn node_update_enqueues_an_update_command_with_the_cp_version() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/nodes/n1/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -9632,7 +11545,7 @@ pub(crate) mod tests {
 
         let command = state
             .commands
-            .next("n1")
+            .next(&state.team, "n1")
             .await
             .expect("the update command must be queued");
         let NodeCommand::Update { version, force, .. } = command else {
@@ -9644,50 +11557,56 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn node_update_is_fire_and_forget_and_keeps_no_pending_reply() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/nodes/n1/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(
-            state.commands.pending("n1"),
+            state.commands.pending(&state.team, "n1"),
             "the update command must be waiting for the node's next poll"
         );
 
         let command = state
             .commands
-            .next("n1")
+            .next(&state.team, "n1")
             .await
             .expect("the update command must be queued");
         assert!(matches!(command, NodeCommand::Update { .. }));
         assert!(
-            !state.commands.pending("n1"),
+            !state.commands.pending(&state.team, "n1"),
             "a fire-and-forget update must leave no reply channel behind"
         );
     }
 
     #[tokio::test]
     async fn node_update_defaults_force_to_false() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/nodes/n1/update"))
             .json(&json!({}))
             .send()
             .await
@@ -9696,7 +11615,7 @@ pub(crate) mod tests {
 
         let command = state
             .commands
-            .next("n1")
+            .next(&state.team, "n1")
             .await
             .expect("the update command must be queued");
         let NodeCommand::Update { force, .. } = command else {
@@ -9707,16 +11626,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn node_update_refuses_a_node_that_predates_the_version_handshake() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
-        state
-            .registry
-            .upsert("n1", "", UpdateStatus::default(), SystemTime::now());
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let response = client
-            .post(format!("http://{addr}/api/v1/nodes/n1/update"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/nodes/n1/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
@@ -9724,58 +11646,59 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "node_predates_auto_update");
         assert!(
-            !state.commands.pending("n1"),
+            !state.commands.pending(&state.team, "n1"),
             "a node without a version must never receive an update command"
         );
 
         state.registry.upsert(
+            &state.team,
             "n2",
             "not-a-version",
             UpdateStatus::default(),
             SystemTime::now(),
         );
         let response = client
-            .post(format!("http://{addr}/api/v1/nodes/n2/update"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/nodes/n2/update"))
             .json(&json!({ "force": true }))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(
-            !state.commands.pending("n2"),
+            !state.commands.pending(&state.team, "n2"),
             "a node with an unparsable version must never receive an update command"
         );
     }
 
     #[tokio::test]
     async fn node_update_rejects_an_unknown_node_without_queueing() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/nodes/ghost/update"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/nodes/ghost/update"
+            ))
             .json(&json!({ "force": true }))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "node_not_up");
-        assert!(!state.commands.pending("ghost"));
+        assert!(!state.commands.pending(&state.team, "ghost"));
     }
 
     /// A tree of two live loops (root and child) whose first turns are held
     /// in flight for `delay`, plus the store and the loop registry, for the
     /// interrupt-ladder test.
     async fn state_with_ladder_tree(
-        dir: &tempfile::TempDir,
         root_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
         child_scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
         delay: Duration,
     ) -> (
-        Arc<AppState>,
-        Store,
+        TestState,
+        TeamStore,
         String,
         String,
         Arc<AtomicUsize>,
@@ -9783,15 +11706,15 @@ pub(crate) mod tests {
     ) {
         let (root_addr, root_requests, _) = delayed_scripted_provider(root_scripts, delay).await;
         let (child_addr, child_requests, _) = delayed_scripted_provider(child_scripts, delay).await;
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let mut root = session("root-s8l");
         root.model = "root-model".into();
         root.persona = None;
         let mut child = child_session("child-s8l", "root-s8l");
         child.model = "child-model".into();
         child.persona = None;
-        store.create_session(&root).await.unwrap();
-        store.create_session(&child).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
+        store.create_session(&child, TEST_USER).await.unwrap();
         store
             .append_message(
                 &root.id,
@@ -9824,38 +11747,36 @@ pub(crate) mod tests {
         ]);
         let tunnels = Arc::new(TunnelRegistry::new());
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             HashMap::new(),
             HashMap::new(),
         ));
         for (id, model) in [("root-s8l", "root-model"), ("child-s8l", "child-model")] {
-            loops.start(
-                id,
-                store.clone(),
-                providers[model].clone(),
-                tunnels.clone(),
-                model,
-            );
+            loops.start(id, store.clone(), tunnels.clone(), model);
         }
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels,
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let team_store = store.clone();
+        let state = TestState::new(state, store).await;
         (
             state,
-            store,
+            team_store,
             root.id,
             child.id,
             root_requests,
@@ -9885,16 +11806,15 @@ pub(crate) mod tests {
                 vec![text_chunk("reviewing")],
                 vec![text_chunk("the review is finished")],
             ])));
-        let dir = tempdir().unwrap();
         let (state, store, root_id, child_id, root_requests, child_requests) =
-            state_with_ladder_tree(&dir, root_scripts, child_scripts, Duration::from_secs(6)).await;
+            state_with_ladder_tree(root_scripts, child_scripts, Duration::from_secs(6)).await;
         // Wake both sessions: the root answers its user message and the child
         // starts on its assignment, and each stays in flight on the held
         // first request until the interrupts land.
-        state.loops.wake(&root_id);
-        state.loops.wake(&child_id);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        state.loops.wake(&state.team, &root_id);
+        state.loops.wake(&state.team, &child_id);
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         // Both loops are mid-turn: each provider holds its first request.
         let store_for_wait = store.clone();
@@ -9917,7 +11837,9 @@ pub(crate) mod tests {
 
         // First press: the root's own session stops, the child keeps running.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/interrupt"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/interrupt"
+            ))
             .send()
             .await
             .unwrap();
@@ -9949,7 +11871,9 @@ pub(crate) mod tests {
         // Second press: the root has nothing in flight, so every other
         // session in the tree stops.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/interrupt"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/interrupt"
+            ))
             .send()
             .await
             .unwrap();
@@ -9989,7 +11913,9 @@ pub(crate) mod tests {
         // interrupted child with message_child, which resumes it from its
         // archived thread.
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/{root_id}/messages"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{root_id}/messages"
+            ))
             .json(&json!({ "content": "make sure the review still lands" }))
             .send()
             .await
@@ -10052,8 +11978,7 @@ pub(crate) mod tests {
     /// not in the sweep — the interrupt ladder stops it separately.
     #[tokio::test]
     async fn interrupt_tree_marks_non_stopped_descendants_and_leaves_archived_ones() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = &state.store;
         let mut root = session("root-s8t");
         root.state = SessionState::WaitingForInput;
@@ -10065,10 +11990,10 @@ pub(crate) mod tests {
         leaf.parent_id = Some("child-s8t-a".to_string());
         leaf.state = SessionState::Running;
         for session in [&root, &running, &stopped, &leaf] {
-            store.create_session(session).await.unwrap();
+            store.create_session(session, TEST_USER).await.unwrap();
         }
 
-        interrupt_tree(&state, "root-s8t").await.unwrap();
+        interrupt_tree(&state, store, "root-s8t").await.unwrap();
 
         for id in ["child-s8t-a", "leaf-s8t"] {
             let child = store.get_session(id).await.unwrap().unwrap();
@@ -10106,11 +12031,10 @@ pub(crate) mod tests {
     /// model is one the control plane can run, which is what makes it
     /// resumable after a restart and forkable.
     async fn state_with_provider(
-        dir: &tempfile::TempDir,
         scripts: Arc<Mutex<VecDeque<Vec<Value>>>>,
-    ) -> (Arc<AppState>, Arc<AtomicUsize>, Arc<Mutex<Vec<Value>>>) {
+    ) -> (TestState, Arc<AtomicUsize>, Arc<Mutex<Vec<Value>>>) {
         let (addr, requests, bodies) = delayed_scripted_provider(scripts, Duration::ZERO).await;
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
         let node_timeout = Duration::from_secs(4);
         let nodes = Arc::new(NodeRegistry::new(node_timeout));
         let commands = Arc::new(CommandQueue::new(node_timeout));
@@ -10130,26 +12054,29 @@ pub(crate) mod tests {
             },
         )]);
         let loops = Arc::new(AgentRegistry::new(
-            providers.clone(),
+            Models::fixed(providers.clone(), None),
             personas.clone(),
             HashMap::new(),
         ));
-        let state = Arc::new(AppState {
+        let state = AppState {
             registry: nodes.clone(),
             commands: commands.clone(),
             tunnels: tunnels.clone(),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github: dead_github(),
             loops,
-            providers,
             personas,
             default_persona: Some("coder".into()),
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-        });
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        let state = TestState::new(state, store).await;
         (state, requests, bodies)
     }
 
@@ -10163,14 +12090,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn recover_resumes_a_running_session_without_marking_it() {
-        let dir = tempdir().unwrap();
         let scripts = Arc::new(Mutex::new(VecDeque::from(vec![vec![text_chunk(
             "carried on",
         )]])));
-        let (state, requests, _) = state_with_provider(&dir, scripts).await;
+        let (state, requests, _) = state_with_provider(scripts).await;
         state
             .store
-            .create_session(&recoverable_session("running", SessionState::Running))
+            .create_session(
+                &recoverable_session("running", SessionState::Running),
+                TEST_USER,
+            )
             .await
             .unwrap();
         state
@@ -10189,7 +12118,7 @@ pub(crate) mod tests {
         // The resume waits for the session's node to reconnect, which its own
         // test covers; the wake is sent here directly, so this test is about
         // what the resumed turn does.
-        state.loops.resume("running");
+        state.loops.resume(&state.team, "running");
 
         // The resume is the turn re-sent from the durable thread: the model is
         // asked once, and the session is never marked.
@@ -10218,48 +12147,63 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn recover_marks_only_what_has_no_work_to_resume() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         // This state has no providers, so a running session has no loop to
         // resume: the crash rule is what is left for it.
         let mut unconfigured = session("unconfigured");
         unconfigured.state = SessionState::Running;
-        state.store.create_session(&unconfigured).await.unwrap();
         state
             .store
-            .create_session(&{
-                let mut creating = session("creating");
-                creating.state = SessionState::Creating;
-                creating
-            })
+            .create_session(&unconfigured, TEST_USER)
             .await
             .unwrap();
         state
             .store
-            .create_session(&{
-                let mut waiting = session("waiting");
-                waiting.state = SessionState::WaitingForInput;
-                waiting
-            })
+            .create_session(
+                &{
+                    let mut creating = session("creating");
+                    creating.state = SessionState::Creating;
+                    creating
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         state
             .store
-            .create_session(&{
-                let mut stopped = session("stopped");
-                stopped.state = SessionState::Stopped;
-                stopped
-            })
+            .create_session(
+                &{
+                    let mut waiting = session("waiting");
+                    waiting.state = SessionState::WaitingForInput;
+                    waiting
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
         state
             .store
-            .create_session(&{
-                let mut interrupted = session("interrupted");
-                interrupted.state = SessionState::Interrupted;
-                interrupted.interrupt_cause = Some(InterruptCause::User);
-                interrupted
-            })
+            .create_session(
+                &{
+                    let mut stopped = session("stopped");
+                    stopped.state = SessionState::Stopped;
+                    stopped
+                },
+                TEST_USER,
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .create_session(
+                &{
+                    let mut interrupted = session("interrupted");
+                    interrupted.state = SessionState::Interrupted;
+                    interrupted.interrupt_cause = Some(InterruptCause::User);
+                    interrupted
+                },
+                TEST_USER,
+            )
             .await
             .unwrap();
 
@@ -10319,37 +12263,46 @@ pub(crate) mod tests {
     /// started for a session it cannot copy.
     #[tokio::test]
     async fn fork_refuses_a_session_it_cannot_copy() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let state = test_state().await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         // A dev session: it waits for input, and records no repository.
         let mut dev = session("dev-1");
         dev.state = SessionState::WaitingForInput;
         dev.repo_url = None;
-        state.store.create_session(&dev).await.unwrap();
+        state.store.create_session(&dev, TEST_USER).await.unwrap();
         // A session with a repository that is not waiting for input.
         let mut running = session("running-1");
         running.state = SessionState::Running;
         running.repo_url = Some("https://example.com/repo".into());
-        state.store.create_session(&running).await.unwrap();
+        state
+            .store
+            .create_session(&running, TEST_USER)
+            .await
+            .unwrap();
         // A child, which waits for input and has a repository.
         state
             .store
-            .create_session(&session("root-1"))
+            .create_session(&session("root-1"), TEST_USER)
             .await
             .unwrap();
         let mut child = child_session("child-1", "root-1");
         child.state = SessionState::WaitingForInput;
         child.repo_url = Some("https://example.com/repo".into());
-        state.store.create_session(&child).await.unwrap();
+        state.store.create_session(&child, TEST_USER).await.unwrap();
 
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let fork = |id: &str| {
             client
-                .post(format!("http://{addr}/api/v1/sessions/{id}/fork"))
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{id}/fork"
+                ))
                 .send()
         };
 
@@ -10375,11 +12328,18 @@ pub(crate) mod tests {
         let mut unconfigured = session("unconfigured-1");
         unconfigured.state = SessionState::WaitingForInput;
         unconfigured.repo_url = Some("https://example.com/repo".into());
-        state.store.create_session(&unconfigured).await.unwrap();
+        state
+            .store
+            .create_session(&unconfigured, TEST_USER)
+            .await
+            .unwrap();
         let response = fork("unconfigured-1").await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-        assert!(!state.commands.pending("n1"), "no node saw a command");
+        assert!(
+            !state.commands.pending(&state.team, "n1"),
+            "no node saw a command"
+        );
         assert_eq!(
             state.store.list_sessions().await.unwrap().len(),
             5,
@@ -10391,14 +12351,16 @@ pub(crate) mod tests {
     /// answers the fork's clone, so the copy's re-check refuses a source that
     /// moved on — the race the stop below exists for.
     fn node_that_moves_the_source_on(
+        state: &AppState,
         addr: SocketAddr,
         node_name: &'static str,
-        store: Store,
+        store: TeamStore,
         original: &'static str,
         seen: Arc<Mutex<Vec<NodeCommand>>>,
     ) -> tokio::task::JoinHandle<()> {
-        let client = reqwest::Client::new();
+        let pool = state.directory.pool().clone();
         tokio::spawn(async move {
+            let client = node_client(&enrol_test_node(&pool, TEST_TEAM, node_name).await);
             let mut result: Option<CommandResult> = None;
             loop {
                 let poll = json!({
@@ -10461,14 +12423,18 @@ pub(crate) mod tests {
     /// persisted session and a boot restore for a fork that does not exist.
     #[tokio::test]
     async fn fork_stops_the_clone_a_refused_fork_no_longer_needs() {
-        let dir = tempdir().unwrap();
-        let (state, _, _) = state_with_provider(&dir, Arc::new(Mutex::new(VecDeque::new()))).await;
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let (state, _, _) = state_with_provider(Arc::new(Mutex::new(VecDeque::new()))).await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
         let node = node_that_moves_the_source_on(
+            &state,
             addr,
             "n1",
             state.store.clone(),
@@ -10480,10 +12446,16 @@ pub(crate) mod tests {
         original.model = "main-model".into();
         original.state = SessionState::WaitingForInput;
         original.repo_url = Some("https://example.com/repo".into());
-        state.store.create_session(&original).await.unwrap();
+        state
+            .store
+            .create_session(&original, TEST_USER)
+            .await
+            .unwrap();
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions/original-1/fork"))
+        let response = client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/original-1/fork"
+            ))
             .send()
             .await
             .unwrap();
@@ -10577,22 +12549,30 @@ pub(crate) mod tests {
     /// before anything is cloned.
     #[tokio::test]
     async fn fork_refuses_a_session_whose_node_is_not_up() {
-        let dir = tempdir().unwrap();
-        let (state, _, _) = state_with_provider(&dir, Arc::new(Mutex::new(VecDeque::new()))).await;
+        let (state, _, _) = state_with_provider(Arc::new(Mutex::new(VecDeque::new()))).await;
         let mut original = session("original-1");
         original.model = "main-model".into();
         original.state = SessionState::WaitingForInput;
         original.repo_url = Some("https://example.com/repo".into());
-        state.store.create_session(&original).await.unwrap();
+        state
+            .store
+            .create_session(&original, TEST_USER)
+            .await
+            .unwrap();
 
         let addr = serve(state.clone()).await;
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions/original-1/fork"))
+        let response = client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/original-1/fork"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(!state.commands.pending("n1"), "no node saw a command");
+        assert!(
+            !state.commands.pending(&state.team, "n1"),
+            "no node saw a command"
+        );
         assert_eq!(
             state.store.list_sessions().await.unwrap().len(),
             1,
@@ -10604,17 +12584,20 @@ pub(crate) mod tests {
     /// thread as its own, and a first request that carries that thread.
     #[tokio::test]
     async fn fork_copies_the_thread_and_opens_the_fork() {
-        let dir = tempdir().unwrap();
         let scripts = Arc::new(Mutex::new(VecDeque::from(vec![vec![text_chunk(
             "the fork's first answer",
         )]])));
-        let (state, requests, bodies) = state_with_provider(&dir, scripts).await;
-        state
-            .registry
-            .upsert("n1", "0.5.5", UpdateStatus::default(), SystemTime::now());
+        let (state, requests, bodies) = state_with_provider(scripts).await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
         let addr = serve(state.clone()).await;
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        let node = fake_node(addr, "n1", seen.clone());
+        let node = fake_node(&state, addr, "n1", seen.clone());
 
         let mut original = session("original-1");
         original.model = "main-model".into();
@@ -10625,7 +12608,11 @@ pub(crate) mod tests {
         original.prompt = Some("the prompt the original started from".into());
         original.allowed_tools = "file_read,grep".into();
         original.mcp_servers = "srv-a".into();
-        state.store.create_session(&original).await.unwrap();
+        state
+            .store
+            .create_session(&original, TEST_USER)
+            .await
+            .unwrap();
         state
             .store
             .set_summary("original-1", "the original's summary")
@@ -10654,9 +12641,11 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions/original-1/fork"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/original-1/fork"
+            ))
             .send()
             .await
             .unwrap();
@@ -10736,7 +12725,7 @@ pub(crate) mod tests {
         // somewhere, and its model reads what the original's had read.
         let response = client
             .post(format!(
-                "http://{addr}/api/v1/sessions/{}/messages",
+                "http://{addr}/api/v1/teams/team-a/sessions/{}/messages",
                 fork.id
             ))
             .json(&json!({ "content": "take it further" }))
@@ -10775,11 +12764,14 @@ pub(crate) mod tests {
     /// follows it, and the session waits for the reader's next message.
     #[tokio::test]
     async fn clear_cuts_the_context_and_leaves_the_session_waiting() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let mut waiting = session("root-1");
         waiting.state = SessionState::WaitingForInput;
-        state.store.create_session(&waiting).await.unwrap();
+        state
+            .store
+            .create_session(&waiting, TEST_USER)
+            .await
+            .unwrap();
         state
             .store
             .append_message(
@@ -10793,8 +12785,10 @@ pub(crate) mod tests {
             .unwrap();
 
         let addr = serve(state.clone()).await;
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions/root-1/clear"))
+        let response = client()
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/root-1/clear"
+            ))
             .send()
             .await
             .unwrap();
@@ -10838,8 +12832,7 @@ pub(crate) mod tests {
     /// marker.
     #[tokio::test]
     async fn clear_refuses_a_running_creating_or_asked_session_without_writing() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         for (id, session_state) in [
             ("running-1", SessionState::Running),
             ("creating-1", SessionState::Creating),
@@ -10847,7 +12840,7 @@ pub(crate) mod tests {
         ] {
             let mut row = session(id);
             row.state = session_state;
-            state.store.create_session(&row).await.unwrap();
+            state.store.create_session(&row, TEST_USER).await.unwrap();
             state
                 .store
                 .append_message(
@@ -10867,10 +12860,12 @@ pub(crate) mod tests {
             .unwrap();
 
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let clear = |id: &str| {
             client
-                .post(format!("http://{addr}/api/v1/sessions/{id}/clear"))
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{id}/clear"
+                ))
                 .send()
         };
 
@@ -10898,15 +12893,14 @@ pub(crate) mod tests {
     /// waiting for input.
     #[tokio::test]
     async fn clear_cuts_the_context_of_a_stopped_or_interrupted_session() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         for (id, session_state) in [
             ("stopped-1", SessionState::Stopped),
             ("interrupted-1", SessionState::Interrupted),
         ] {
             let mut row = session(id);
             row.state = session_state;
-            state.store.create_session(&row).await.unwrap();
+            state.store.create_session(&row, TEST_USER).await.unwrap();
             state
                 .store
                 .append_message(
@@ -10921,10 +12915,12 @@ pub(crate) mod tests {
         }
 
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         for id in ["stopped-1", "interrupted-1"] {
             let response = client
-                .post(format!("http://{addr}/api/v1/sessions/{id}/clear"))
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{id}/clear"
+                ))
                 .send()
                 .await
                 .unwrap();
@@ -10950,14 +12946,16 @@ pub(crate) mod tests {
     /// reach the node and record that failure as the call's result.
     #[tokio::test]
     async fn recover_holds_a_resume_until_the_node_reconnects() {
-        let dir = tempdir().unwrap();
         let scripts = Arc::new(Mutex::new(VecDeque::from(vec![vec![text_chunk(
             "the call is answered",
         )]])));
-        let (state, requests, _) = state_with_provider(&dir, scripts).await;
+        let (state, requests, _) = state_with_provider(scripts).await;
         state
             .store
-            .create_session(&recoverable_session("running", SessionState::Running))
+            .create_session(
+                &recoverable_session("running", SessionState::Running),
+                TEST_USER,
+            )
             .await
             .unwrap();
         state
@@ -11014,7 +13012,7 @@ pub(crate) mod tests {
         // The receiver is the peer's: a connection the control plane opens
         // arrives on the node's side.
         let (node_tunnel, mut opens) = bosun_common::tunnel::Tunnel::new(node_side);
-        state.tunnels.register("n1", cp_tunnel);
+        state.tunnels.register(&state.team, "n1", cp_tunnel);
 
         let opened = tokio::time::timeout(Duration::from_secs(10), opens.recv())
             .await
@@ -11028,14 +13026,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn recover_resumes_a_running_root_whose_thread_ends_on_a_call() {
-        let dir = tempdir().unwrap();
         let scripts = Arc::new(Mutex::new(VecDeque::from(vec![vec![text_chunk(
             "the call is answered",
         )]])));
-        let (state, requests, _) = state_with_provider(&dir, scripts).await;
+        let (state, requests, _) = state_with_provider(scripts).await;
         state
             .store
-            .create_session(&recoverable_session("running", SessionState::Running))
+            .create_session(
+                &recoverable_session("running", SessionState::Running),
+                TEST_USER,
+            )
             .await
             .unwrap();
         // The plane wrote the call before dispatching it and stopped before the
@@ -11068,7 +13068,7 @@ pub(crate) mod tests {
 
         recover(&state).await;
         // The wait for the node is its own test; the wake is sent here directly.
-        state.loops.resume("running");
+        state.loops.resume(&state.team, "running");
 
         wait_for("the resumed turn to end", {
             let store = state.store.clone();
@@ -11114,7 +13114,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn recover_parks_a_running_child_and_its_parent_decides() {
-        let dir = tempdir().unwrap();
         // The parent's own turn, and then the child's resumption: the parent
         // decides over the restart by messaging the child back.
         let scripts = Arc::new(Mutex::new(VecDeque::from(vec![
@@ -11125,19 +13124,19 @@ pub(crate) mod tests {
             )],
             vec![text_chunk("carrying on")],
         ])));
-        let (state, requests, _) = state_with_provider(&dir, scripts).await;
+        let (state, requests, _) = state_with_provider(scripts).await;
         state
             .store
-            .create_session(&recoverable_session(
-                "parent-1",
-                SessionState::WaitingForInput,
-            ))
+            .create_session(
+                &recoverable_session("parent-1", SessionState::WaitingForInput),
+                TEST_USER,
+            )
             .await
             .unwrap();
         let mut child = recoverable_session("child-1", SessionState::Running);
         child.parent_id = Some("parent-1".into());
         child.owner_id = "parent-1".into();
-        state.store.create_session(&child).await.unwrap();
+        state.store.create_session(&child, TEST_USER).await.unwrap();
 
         recover(&state).await;
 
@@ -11223,8 +13222,7 @@ pub(crate) mod tests {
         let a_scripts: Arc<Mutex<VecDeque<Vec<Value>>>> = Arc::new(Mutex::new(VecDeque::from(
             vec![vec![text_chunk("the review is done")]],
         )));
-        let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let store = test_store().await;
 
         let mut root = session("root-s8c");
         root.model = "root-model".into();
@@ -11243,10 +13241,10 @@ pub(crate) mod tests {
         c.persona = None;
         c.state = SessionState::Interrupted;
         c.interrupt_cause = Some(InterruptCause::User);
-        store.create_session(&root).await.unwrap();
-        store.create_session(&a).await.unwrap();
-        store.create_session(&b).await.unwrap();
-        store.create_session(&c).await.unwrap();
+        store.create_session(&root, TEST_USER).await.unwrap();
+        store.create_session(&a, TEST_USER).await.unwrap();
+        store.create_session(&b, TEST_USER).await.unwrap();
+        store.create_session(&c, TEST_USER).await.unwrap();
         store
             .append_message(
                 &a.id,
@@ -11280,7 +13278,8 @@ pub(crate) mod tests {
                 openai_provider_with_model(c_addr, "c-model"),
             ),
         ]);
-        let state = state_with_catalog(&dir, providers, HashMap::new(), None);
+        let state = state_with_catalog_on(store, providers, HashMap::new(), None).await;
+        let store = state.store.clone();
 
         recover(&state).await;
 
@@ -11384,20 +13383,25 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn stop_cascades_the_owner_tree_and_a_child_subtree() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        store.create_session(&session("root-s8s")).await.unwrap();
         store
-            .create_session(&child_session("child-s8s", "root-s8s"))
+            .create_session(&session("root-s8s"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("child-s8s", "root-s8s"), TEST_USER)
             .await
             .unwrap();
         let mut grandchild = child_session("grand-s8s", "child-s8s");
         grandchild.owner_id = "root-s8s".into();
-        store.create_session(&grandchild).await.unwrap();
-        store.create_session(&session("root2-s8s")).await.unwrap();
+        store.create_session(&grandchild, TEST_USER).await.unwrap();
         store
-            .create_session(&child_session("child2-s8s", "root2-s8s"))
+            .create_session(&session("root2-s8s"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("child2-s8s", "root2-s8s"), TEST_USER)
             .await
             .unwrap();
         // Give the tree loops, so the cascade's loop teardown is visible.
@@ -11409,23 +13413,21 @@ pub(crate) mod tests {
             "root2-s8s",
             "child2-s8s",
         ] {
-            state.loops.start(
-                id,
-                store.clone(),
-                Arc::new(DummyProvider),
-                tunnels.clone(),
-                "test",
-            );
+            state
+                .loops
+                .start(id, store.clone(), tunnels.clone(), "test");
         }
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         // Stopping the owner stops its whole tree: every subtree member gets
         // an executor stop on the node (the node is down, so the commands
         // wait for its next poll), its loop is dropped, and its rows are
         // removed.
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/root-s8s"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/root-s8s"
+            ))
             .send()
             .await
             .unwrap();
@@ -11435,7 +13437,10 @@ pub(crate) mod tests {
                 store.get_session(id).await.unwrap().is_none(),
                 "{id} removed"
             );
-            assert!(state.loops.subscribe(id).is_none(), "{id} loop stopped");
+            assert!(
+                state.loops.subscribe(&state.team, id).is_none(),
+                "{id} loop stopped"
+            );
         }
         assert!(
             store.get_session("root2-s8s").await.unwrap().is_some(),
@@ -11446,7 +13451,7 @@ pub(crate) mod tests {
         for _ in 0..3 {
             let command = state
                 .commands
-                .next("n1")
+                .next(&state.team, "n1")
                 .await
                 .expect("a stop command per subtree member is queued");
             let NodeCommand::Stop { session_id, .. } = command else {
@@ -11462,7 +13467,9 @@ pub(crate) mod tests {
 
         // Stopping a child cascades only its subtree.
         let response = client
-            .delete(format!("http://{addr}/api/v1/sessions/child2-s8s"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/child2-s8s"
+            ))
             .send()
             .await
             .unwrap();
@@ -11474,7 +13481,7 @@ pub(crate) mod tests {
         );
         let command = state
             .commands
-            .next("n1")
+            .next(&state.team, "n1")
             .await
             .expect("the child subtree's stop command is queued");
         let NodeCommand::Stop { session_id, .. } = command else {
@@ -11495,40 +13502,39 @@ pub(crate) mod tests {
 
     /// The MCP manager a test state gets: no server is connected, so a test
     /// that needs one starts it through the route it is checking.
-    fn idle_mcp(store: &Store) -> Arc<McpManager> {
-        Arc::new(McpManager::new(
-            store.clone(),
-            McpOAuthContext::new(reqwest::Client::new(), store.clone(), None),
-            reqwest::Client::new(),
+    fn idle_mcp() -> Arc<McpManagers> {
+        Arc::new(McpManagers::new(
+            McpOAuthContext::new(client(), None),
+            client(),
         ))
     }
 
     /// A control-plane state whose GitHub client points at a stub.
-    pub(crate) fn state_with_github(
-        dir: &tempfile::TempDir,
-        github: GitHubClient,
-    ) -> Arc<AppState> {
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
-        Arc::new(AppState {
+    pub(crate) async fn state_with_github(github: GitHubClient) -> TestState {
+        let store = test_store().await;
+        let state = AppState {
             registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
             commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
             tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
+            directory: Directory::new(store.database.pool.clone()),
+            master_key: test_master_key(),
             github,
             loops: Arc::new(AgentRegistry::new(
-                HashMap::new(),
+                Models::fixed(HashMap::new(), None),
                 HashMap::new(),
                 HashMap::new(),
             )),
-            providers: HashMap::new(),
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: None,
             cors_origins: Vec::new(),
             parked_after_days: 3,
-            mcp: idle_mcp(&store),
-            mcp_oauth: McpOAuthContext::new(reqwest::Client::new(), store, None),
-        })
+            identity_providers: IdentityProviders::default(),
+            sign_in: SignIn::default(),
+            mcp: idle_mcp(),
+            mcp_oauth: McpOAuthContext::new(client(), None),
+        };
+        TestState::new(state, store).await
     }
 
     /// One canned response the GitHub stub serves for a request path.
@@ -11721,11 +13727,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_skill_repos_endpoint_lists_an_empty_store() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap();
@@ -11760,12 +13766,11 @@ pub(crate) mod tests {
         ])));
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stub = github_stub(routes, hits.clone()).await;
-        let dir = tempdir().unwrap();
-        let state = state_with_github(&dir, client_at(stub, None));
+        let state = state_with_github(client_at(stub, None)).await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/skills/repos"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .json(&json!({ "repo": "owner/acme" }))
             .send()
             .await
@@ -11792,7 +13797,7 @@ pub(crate) mod tests {
             "{requested:?}"
         );
         let repos: Value = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -11839,11 +13844,10 @@ pub(crate) mod tests {
         ])));
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stub = github_stub(routes, hits.clone()).await;
-        let dir = tempdir().unwrap();
-        let state = state_with_github(&dir, client_at(stub, None));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/api/v1/skills/repos");
+        let state = state_with_github(client_at(stub, None)).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
+        let url = format!("http://{addr}/api/v1/teams/team-a/skills/repos");
         let response = client
             .post(&url)
             .json(&json!({ "repo": "owner/acme" }))
@@ -11871,12 +13875,11 @@ pub(crate) mod tests {
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stub = github_stub(routes, hits.clone()).await;
-        let dir = tempdir().unwrap();
-        let state = state_with_github(&dir, client_at(stub, None));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = state_with_github(client_at(stub, None)).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/skills/repos"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .json(&json!({ "repo": "a/b/c" }))
             .send()
             .await
@@ -11889,7 +13892,7 @@ pub(crate) mod tests {
         );
         // The row is stored with the failure, so the pane can show it.
         let repos: Value = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -11914,12 +13917,11 @@ pub(crate) mod tests {
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stub = github_stub(routes, hits.clone()).await;
-        let dir = tempdir().unwrap();
-        let state = state_with_github(&dir, client_at(stub, None));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = state_with_github(client_at(stub, None)).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/skills/repos"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .json(&json!({ "repo": "owner/ghost" }))
             .send()
             .await
@@ -11932,7 +13934,7 @@ pub(crate) mod tests {
             "the add resolves the default branch and stops at the 404"
         );
         let repos: Value = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -11975,12 +13977,11 @@ pub(crate) mod tests {
         ])));
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stub = github_stub(routes.clone(), hits.clone()).await;
-        let dir = tempdir().unwrap();
-        let state = state_with_github(&dir, client_at(stub, None));
+        let state = state_with_github(client_at(stub, None)).await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/skills/repos"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .json(&json!({ "repo": "owner/acme", "ref": "main" }))
             .send()
             .await
@@ -12016,7 +14017,7 @@ pub(crate) mod tests {
         );
         let response = client
             .post(format!(
-                "http://{addr}/api/v1/skills/repos/owner%2Facme/update"
+                "http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme/update"
             ))
             .send()
             .await
@@ -12072,12 +14073,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn updating_an_unknown_skill_repo_is_not_found() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
             .post(format!(
-                "http://{addr}/api/v1/skills/repos/owner%2Facme/update"
+                "http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme/update"
             ))
             .send()
             .await
@@ -12091,8 +14092,7 @@ pub(crate) mod tests {
         let routes = Arc::new(Mutex::new(one_package_routes("sha1234")));
         let hits = Arc::new(Mutex::new(Vec::new()));
         let stub = github_stub(routes, hits).await;
-        let dir = tempdir().unwrap();
-        let state = state_with_github(&dir, client_at(stub, None));
+        let state = state_with_github(client_at(stub, None)).await;
         let store = state.store.clone();
         store
             .insert_skill_repo("owner/acme", "github.com", Some("main"))
@@ -12101,16 +14101,18 @@ pub(crate) mod tests {
         fetch_and_index(&state.github, &store, "owner/acme", Some("main"))
             .await
             .unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .delete(format!("http://{addr}/api/v1/skills/repos/owner%2Facme"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let repos: Value = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -12124,7 +14126,9 @@ pub(crate) mod tests {
         );
         // Removing again is a 404: the row and its packages are gone.
         let response = client
-            .delete(format!("http://{addr}/api/v1/skills/repos/owner%2Facme"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme"
+            ))
             .send()
             .await
             .unwrap();
@@ -12133,16 +14137,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_skill_repo_enabled_toggle_flips_a_repo() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         state
             .store
             .insert_skill_repo("owner/acme", "github.com", None)
             .await
             .unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/api/v1/skills/repos/owner%2Facme");
+        let addr = serve(state.clone()).await;
+        let client = client();
+        let url = format!("http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme");
         let response = client
             .patch(&url)
             .json(&json!({ "enabled": false }))
@@ -12151,7 +14154,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let repos: Value = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -12167,7 +14170,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let repos: Value = client
-            .get(format!("http://{addr}/api/v1/skills/repos"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .send()
             .await
             .unwrap()
@@ -12177,7 +14180,9 @@ pub(crate) mod tests {
         assert_eq!(repos[0]["enabled"], true);
         // An unknown repo toggles to a 404.
         let response = client
-            .patch(format!("http://{addr}/api/v1/skills/repos/owner%2Facme2"))
+            .patch(format!(
+                "http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme2"
+            ))
             .json(&json!({ "enabled": false }))
             .send()
             .await
@@ -12187,11 +14192,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_secret_is_set_listed_without_its_value_replaced_and_deleted() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/api/v1/secrets/GITHUB_TOKEN");
+        let client = client();
+        let url = format!("http://{addr}/api/v1/teams/team-a/secrets/GITHUB_TOKEN");
 
         let set = client
             .put(&url)
@@ -12214,7 +14218,7 @@ pub(crate) mod tests {
         assert_eq!(replaced.status(), StatusCode::OK);
 
         let listed = client
-            .get(format!("http://{addr}/api/v1/secrets"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/secrets"))
             .send()
             .await
             .unwrap()
@@ -12242,10 +14246,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_secret_with_an_invalid_name_or_value_is_refused_before_writing() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         for (name, value, code) in [
             ("github_token", "ghp_long_value", "secret_name_invalid"),
@@ -12253,7 +14256,7 @@ pub(crate) mod tests {
             ("GITHUB_TOKEN", "short", "secret_value_invalid"),
         ] {
             let response = client
-                .put(format!("http://{addr}/api/v1/secrets/{name}"))
+                .put(format!("http://{addr}/api/v1/teams/team-a/secrets/{name}"))
                 .json(&json!({ "value": value }))
                 .send()
                 .await
@@ -12265,13 +14268,288 @@ pub(crate) mod tests {
         assert!(state.store.list_secrets().await.unwrap().is_empty());
     }
 
+    /// A state whose persona `coder` runs on `test`, an OpenAI model from
+    /// the catalogue, so a call needs the team's key.
+    async fn state_with_a_catalogue_model() -> TestState {
+        let models = Models::new(
+            HashMap::from([(
+                "test".to_string(),
+                ModelConfig {
+                    provider: "openai".into(),
+                    name: "gpt-test".into(),
+                    base_url: Some("http://127.0.0.1:9".into()),
+                    price_input_per_mtok: 0.0,
+                    price_output_per_mtok: 0.0,
+                    max_output_tokens: None,
+                    thinking_budget_tokens: None,
+                },
+            )]),
+            client(),
+        );
+        let personas = HashMap::from([(
+            "coder".to_string(),
+            persona_config("test", Permission::ReadWrite, "*", None),
+        )]);
+        state_with_models_on(test_store().await, models, personas, Some("coder")).await
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_model_has_no_key_is_refused_before_the_node_sees_a_command() {
+        let state = state_with_a_catalogue_model().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
+        let addr = serve(state.clone()).await;
+
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .json(&json!({
+                "node": "n1",
+                "source": { "dir": { "path": "/tmp/x" } },
+                "persona": "coder"
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "provider_key_missing");
+        assert!(!state.commands.pending(&state.team, "n1"));
+        assert!(state.store.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_model_has_a_key_reaches_the_node() {
+        let state = state_with_a_catalogue_model().await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        state
+            .store
+            .set_provider_key("openai", "Team key", "sk-value", TEST_USER, 0)
+            .await
+            .unwrap();
+        state.registry.upsert(
+            &state.team,
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
+        let addr = serve(state.clone()).await;
+
+        let request = tokio::spawn(
+            client()
+                .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+                .json(&json!({
+                    "node": "n1",
+                    "source": { "dir": { "path": "/tmp/x" } },
+                    "persona": "coder"
+                }))
+                .send(),
+        );
+
+        wait_for("the node to receive the session's command", || {
+            let state = state.clone();
+            async move { state.commands.pending(&test_team(), "n1") }
+        })
+        .await;
+        request.abort();
+    }
+
+    #[tokio::test]
+    async fn a_persona_switch_to_a_model_with_no_key_is_refused_and_changes_nothing() {
+        let state = state_with_a_catalogue_model().await;
+        let store = state.store.clone();
+        let mut root = session("s1");
+        root.persona = Some("old".into());
+        store.create_session(&root, TEST_USER).await.unwrap();
+        let addr = serve(state.clone()).await;
+
+        let response = client()
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
+            .json(&json!({ "persona": "coder" }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "provider_key_missing");
+        let stored = store.get_session("s1").await.unwrap().unwrap();
+        assert_eq!(stored.persona.as_deref(), Some("old"));
+    }
+
+    /// A state whose one model, `test`, is an OpenAI model.
+    async fn state_with_an_openai_model() -> TestState {
+        let unused: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        state_with_catalog(
+            HashMap::from([("test".to_string(), openai_provider(unused))]),
+            HashMap::new(),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_provider_key_is_set_listed_without_its_value_replaced_and_deleted() {
+        let state = state_with_an_openai_model().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
+        let url = format!("http://{addr}/api/v1/teams/team-a/keys/openai");
+
+        let set = client
+            .put(&url)
+            .json(&json!({ "label": "Team key", "value": "sk-first-value" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(set.status(), StatusCode::OK);
+        let set: Value = set.json().await.unwrap();
+        assert_eq!(set["provider"], "openai");
+        assert_eq!(set["label"], "Team key");
+        assert!(set.get("value").is_none());
+
+        let replaced = client
+            .put(&url)
+            .json(&json!({ "label": "New key", "value": "sk-second-value" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::OK);
+
+        let listed = client
+            .get(format!("http://{addr}/api/v1/teams/team-a/keys"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(body["providers"], json!(["openai"]));
+        assert_eq!(body["keys"].as_array().unwrap().len(), 1);
+        assert_eq!(body["keys"][0]["label"], "New key");
+        assert!(!listed.contains("sk-"), "the list holds a value: {listed}");
+        assert_eq!(
+            state.store.provider_key("openai").await.unwrap().as_deref(),
+            Some("sk-second-value")
+        );
+
+        let deleted = client.delete(&url).send().await.unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let deleted = client.delete(&url).send().await.unwrap();
+        assert_eq!(
+            (deleted.status(), error_code(deleted).await),
+            (StatusCode::NOT_FOUND, "provider_key_not_found".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_who_is_not_an_admin_reads_the_keys_but_cannot_change_them() {
+        let state = state_with_an_openai_model().await;
+        state
+            .store
+            .set_provider_key("openai", "Team key", "sk-value", TEST_USER, 100)
+            .await
+            .unwrap();
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        state
+            .test_store
+            .database
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO members (team_id, user_id, role) VALUES ('team-a', 'user-2', 'member')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let member = session_cookie("token-b");
+
+        for method in ["PUT", "DELETE"] {
+            let response = reqwest::Client::new()
+                .request(
+                    method.parse().unwrap(),
+                    format!("http://{addr}/api/v1/teams/team-a/keys/openai"),
+                )
+                .header(header::COOKIE, &member)
+                .json(&json!({ "label": "Mine", "value": "sk-member-value" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::FORBIDDEN, "forbidden".to_string()),
+                "{method}"
+            );
+        }
+        let listed = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/teams/team-a/keys"))
+            .header(header::COOKIE, &member)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert_eq!(
+            state.store.provider_key("openai").await.unwrap().as_deref(),
+            Some("sk-value")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_provider_or_an_invalid_key_is_refused_before_writing() {
+        let state = state_with_an_openai_model().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
+        let long_value = "k".repeat(MAX_PROVIDER_KEY_BYTES + 1);
+        let long_label = "l".repeat(MAX_PROVIDER_KEY_LABEL_CHARS + 1);
+
+        for (provider, label, value, code) in [
+            ("anthropic", "Key", "sk-value", "provider_unknown"),
+            ("openai", "Key", "", "provider_key_invalid"),
+            ("openai", "Key", "   ", "provider_key_invalid"),
+            ("openai", "Key", long_value.as_str(), "provider_key_invalid"),
+            (
+                "openai",
+                long_label.as_str(),
+                "sk-value",
+                "provider_key_invalid",
+            ),
+        ] {
+            let response = client
+                .put(format!("http://{addr}/api/v1/teams/team-a/keys/{provider}"))
+                .json(&json!({ "label": label, "value": value }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::BAD_REQUEST, code.to_string()),
+                "{provider} {value:.10}"
+            );
+        }
+        assert!(state.store.list_provider_keys().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn the_mcp_servers_endpoint_lists_an_empty_store() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap();
@@ -12282,12 +14560,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_and_listing_an_mcp_server_returns_the_public_shape_without_secret_keys() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12311,7 +14588,7 @@ pub(crate) mod tests {
         assert!(created.get("oauth_refresh_token").is_none());
 
         let listed: Value = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -12325,12 +14602,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_an_oauth_mcp_server_stores_its_client_credentials() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12350,10 +14626,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_a_duplicate_mcp_server_is_a_conflict() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
-        let url = format!("http://{addr}/api/v1/mcp/servers");
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
+        let url = format!("http://{addr}/api/v1/teams/team-a/mcp/servers");
         let body = json!({
             "name": "srv",
             "url": "https://srv.example",
@@ -12369,11 +14645,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_an_mcp_server_with_a_malformed_url_is_bad_request_before_writing() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "not a url",
@@ -12385,7 +14661,7 @@ pub(crate) mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         // A non-http scheme parses but is still refused, also before writing.
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "ftp",
                 "url": "ftp://srv.example",
@@ -12396,7 +14672,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let listed: Value = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -12408,11 +14684,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn updating_an_mcp_server_with_a_malformed_url_is_bad_request_and_leaves_the_row() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12423,7 +14699,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({
                 "url": "not a url",
                 "auth": "none",
@@ -12433,7 +14709,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let listed: Value = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -12445,11 +14721,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unknown_mcp_server_update_delete_and_enabled_are_not_found() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let update = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/ghost"))
+            .patch(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/ghost"
+            ))
             .json(&json!({
                 "url": "https://ghost.example",
                 "auth": "none",
@@ -12461,7 +14739,9 @@ pub(crate) mod tests {
         // An unknown name is 404 even when the body would otherwise be a 400:
         // the name check runs before the URL validation.
         let update = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/ghost"))
+            .patch(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/ghost"
+            ))
             .json(&json!({
                 "url": "not a url",
                 "auth": "none",
@@ -12471,13 +14751,17 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(update.status(), StatusCode::NOT_FOUND);
         let remove = client
-            .delete(format!("http://{addr}/api/v1/mcp/servers/ghost"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/ghost"
+            ))
             .send()
             .await
             .unwrap();
         assert_eq!(remove.status(), StatusCode::NOT_FOUND);
         let toggle = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/ghost"))
+            .patch(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/ghost"
+            ))
             .json(&json!({ "enabled": false }))
             .send()
             .await
@@ -12487,11 +14771,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_mcp_server_enabled_toggle_round_trips() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let created: Value = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12504,7 +14788,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(created["enabled"], true);
-        let url = format!("http://{addr}/api/v1/mcp/servers/srv");
+        let url = format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv");
         let response = client
             .patch(&url)
             .json(&json!({ "enabled": false }))
@@ -12513,7 +14797,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let listed: Value = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -12533,7 +14817,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let listed: Value = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -12545,7 +14829,7 @@ pub(crate) mod tests {
 
     async fn add_bearer_mcp_server(client: &reqwest::Client, addr: SocketAddr) {
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12560,13 +14844,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_mcp_patch_naming_only_the_url_keeps_the_auth_and_enabled() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         add_bearer_mcp_server(&client, addr).await;
         let row: Value = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({ "url": "https://other.example" }))
             .send()
             .await
@@ -12579,19 +14862,18 @@ pub(crate) mod tests {
         assert_eq!(row["enabled"], true);
         let stored = state.store.load_mcp_server("srv").await.unwrap().unwrap();
         assert_eq!(stored.bearer_token.as_deref(), Some("secret"));
-        assert!(state.mcp.is_running("srv"));
+        assert!(state.mcp.for_team(&team_store(&state)).is_running("srv"));
     }
 
     #[tokio::test]
     async fn an_mcp_patch_naming_the_url_and_disabled_stops_the_server() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         add_bearer_mcp_server(&client, addr).await;
-        assert!(state.mcp.is_running("srv"));
+        assert!(state.mcp.for_team(&team_store(&state)).is_running("srv"));
         let row: Value = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({ "url": "https://other.example", "enabled": false }))
             .send()
             .await
@@ -12601,42 +14883,42 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(row["url"], "https://other.example");
         assert_eq!(row["enabled"], false);
-        assert!(!state.mcp.is_running("srv"));
+        assert!(!state.mcp.for_team(&team_store(&state)).is_running("srv"));
     }
 
     #[tokio::test]
     async fn an_mcp_patch_naming_no_fields_leaves_the_connection_alone() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         add_bearer_mcp_server(&client, addr).await;
-        state.mcp.stop("srv");
+        state.mcp.for_team(&team_store(&state)).stop("srv");
         let response = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({}))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
-            !state.mcp.is_running("srv"),
+            !state.mcp.for_team(&team_store(&state)).is_running("srv"),
             "an empty patch does not connect the server"
         );
     }
 
     #[tokio::test]
     async fn a_skill_repo_patch_naming_no_fields_changes_nothing() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         state
             .store
             .insert_skill_repo("owner/acme", "github.com", None)
             .await
             .unwrap();
         let addr = serve(state.clone()).await;
-        let response = reqwest::Client::new()
-            .patch(format!("http://{addr}/api/v1/skills/repos/owner%2Facme"))
+        let response = client()
+            .patch(format!(
+                "http://{addr}/api/v1/teams/team-a/skills/repos/owner%2Facme"
+            ))
             .json(&json!({}))
             .send()
             .await
@@ -12653,12 +14935,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn updating_an_mcp_server_preserves_a_missing_bearer_token() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12670,7 +14951,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let updated = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({
                 "url": "https://srv.example/v2",
                 "auth": "bearer",
@@ -12685,13 +14966,91 @@ pub(crate) mod tests {
         assert_eq!(loaded.bearer_token.as_deref(), Some("keep-me"));
     }
 
+    /// The MCP credential fields a team enters.
+    const MCP_CREDENTIAL_FIELDS: [&str; 3] =
+        ["bearer_token", "oauth_client_id", "oauth_client_secret"];
+
+    #[tokio::test]
+    async fn adding_an_mcp_server_with_an_env_credential_is_refused_and_stores_nothing() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
+        for field in MCP_CREDENTIAL_FIELDS {
+            let mut body = json!({
+                "name": "srv",
+                "url": "https://srv.example",
+                "auth": "bearer",
+            });
+            body[field] = json!("env:BOSUN_MASTER_KEY");
+            let response = client
+                .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "credential_env_not_allowed".to_string()
+                ),
+                "{field}"
+            );
+        }
+        assert!(state.store.list_mcp_servers().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn updating_an_mcp_server_with_an_env_credential_is_refused_and_changes_nothing() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
+        let response = client
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
+            .json(&json!({
+                "name": "srv",
+                "url": "https://srv.example",
+                "auth": "oauth",
+                "bearer_token": "token",
+                "oauth_client_id": "client",
+                "oauth_client_secret": "secret",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for field in MCP_CREDENTIAL_FIELDS {
+            let mut body = json!({ "url": "https://srv.example/v2" });
+            body[field] = json!("env:BOSUN_MASTER_KEY");
+            let response = client
+                .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "credential_env_not_allowed".to_string()
+                ),
+                "{field}"
+            );
+        }
+        let loaded = state.store.load_mcp_server("srv").await.unwrap().unwrap();
+        assert_eq!(loaded.url, "https://srv.example");
+        assert_eq!(loaded.bearer_token.as_deref(), Some("token"));
+        assert_eq!(loaded.oauth_client_id.as_deref(), Some("client"));
+        assert_eq!(loaded.oauth_client_secret.as_deref(), Some("secret"));
+    }
+
     #[tokio::test]
     async fn updating_an_mcp_server_replaces_editable_fields_and_returns_the_public_shape() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -12703,7 +15062,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let updated: Value = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({
                 "url": "https://srv.example/v2",
                 "auth": "oauth",
@@ -12726,12 +15085,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn retrying_an_unknown_mcp_server_is_not_found() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/ghost/retry"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/ghost/retry"
+            ))
             .send()
             .await
             .unwrap();
@@ -12741,8 +15102,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn retrying_a_known_mcp_server_attempts_a_connection() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         // The row is written without the add route, so no task has run yet
         // and only the retry route can start one. A port nothing listens on
         // fails the attempt at once without touching the network.
@@ -12767,10 +15127,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let retry = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/srv/retry"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/srv/retry"
+            ))
             .send()
             .await
             .unwrap();
@@ -12795,12 +15157,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn retrying_a_disabled_mcp_server_is_bad_request() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "http://127.0.0.1:1/mcp",
@@ -12811,7 +15172,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let disabled = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({ "enabled": false }))
             .send()
             .await
@@ -12819,7 +15180,9 @@ pub(crate) mod tests {
         assert_eq!(disabled.status(), StatusCode::OK);
 
         let retry = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/srv/retry"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/srv/retry"
+            ))
             .send()
             .await
             .unwrap();
@@ -12852,11 +15215,22 @@ pub(crate) mod tests {
         .await
     }
 
+    /// The store of the team `TestState` signs its user in to, for code
+    /// that holds only the state.
+    fn team_store(state: &AppState) -> TeamStore {
+        TeamStore::for_team(
+            state.directory.pool().clone(),
+            &test_master_key(),
+            TeamId::trusted(TEST_TEAM.to_string()).unwrap(),
+        )
+    }
+
     /// The tool names the control plane's manager holds for one server, empty
     /// while it is not connected.
     fn connected_tools(state: &AppState, name: &str) -> Vec<String> {
         state
             .mcp
+            .for_team(&team_store(state))
             .servers(&[name.to_string()])
             .servers
             .first()
@@ -12866,8 +15240,8 @@ pub(crate) mod tests {
 
     /// Creates one server through the route and waits until it is connected.
     async fn create_connected_mcp_server(addr: SocketAddr, state: &Arc<AppState>, url: &str) {
-        let created = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+        let created = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({ "name": "srv", "url": url, "auth": "none" }))
             .send()
             .await
@@ -12882,8 +15256,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn adding_an_mcp_server_connects_it() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
         let url = mcp_stub("added").await;
 
@@ -12896,9 +15269,8 @@ pub(crate) mod tests {
     /// registry rows carry, which is what the pane navigates to.
     #[tokio::test]
     async fn the_mcp_server_rows_carry_the_step_up_url_the_manager_holds() {
-        let dir = tempdir().unwrap();
         let state =
-            test_state_with_redirect_uri(&dir, Some("https://control.example/mcp/oauth/callback"));
+            test_state_with_redirect_uri(Some("https://control.example/mcp/oauth/callback")).await;
         let addr = serve(state.clone()).await;
         let (url, _refreshes) = oauth_stub(
             |request| match request.message().as_str() {
@@ -12933,17 +15305,31 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        state.mcp.connect("srv").await;
+        state.mcp.for_team(&team_store(&state)).connect("srv").await;
         wait_for("the manager's step-up URL", || {
             let state = state.clone();
-            async move { state.mcp.reauthorize_url("srv").await.is_some() }
+            async move {
+                state
+                    .mcp
+                    .for_team(&team_store(&state))
+                    .reauthorize_url("srv")
+                    .await
+                    .is_some()
+            }
         })
         .await;
 
-        let expected = json!(state.mcp.reauthorize_url("srv").await.unwrap());
-        let client = reqwest::Client::new();
+        let expected = json!(
+            state
+                .mcp
+                .for_team(&team_store(&state))
+                .reauthorize_url("srv")
+                .await
+                .unwrap()
+        );
+        let client = client();
         let listed: Value = client
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -12954,7 +15340,7 @@ pub(crate) mod tests {
         // An update answers with the same row shape, so the edit path in the
         // pane sees the step-up too.
         let updated: Value = client
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({ "url": url, "auth": "oauth" }))
             .send()
             .await
@@ -12970,9 +15356,8 @@ pub(crate) mod tests {
     /// after that.
     #[tokio::test]
     async fn a_listing_that_drops_a_step_up_carries_no_step_up_reason() {
-        let dir = tempdir().unwrap();
         let state =
-            test_state_with_redirect_uri(&dir, Some("https://control.example/mcp/oauth/callback"));
+            test_state_with_redirect_uri(Some("https://control.example/mcp/oauth/callback")).await;
         let addr = serve(state.clone()).await;
         let (url, _refreshes) = oauth_stub(
             |request| match request.message().as_str() {
@@ -13020,7 +15405,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        state.mcp.connect("srv").await;
+        state.mcp.for_team(&team_store(&state)).connect("srv").await;
         wait_for("the server to connect", || {
             let state = state.clone();
             async move { !connected_tools(&state, "srv").is_empty() }
@@ -13031,6 +15416,7 @@ pub(crate) mod tests {
         let (delta, _deltas) = mpsc::unbounded_channel();
         let _ = state
             .mcp
+            .for_team(&team_store(&state))
             .call("srv".to_string(), "echo".to_string(), json!({}), delta)
             .await;
         wait_for("the server to serve its tools again", || {
@@ -13040,6 +15426,7 @@ pub(crate) mod tests {
         .await;
         let offered = state
             .mcp
+            .for_team(&team_store(&state))
             .reauthorize_url("srv")
             .await
             .expect("a step-up URL");
@@ -13061,14 +15448,14 @@ pub(crate) mod tests {
         assert!(
             state
                 .mcp_oauth
-                .complete_authorization(&query)
+                .callback(&state.directory, &query)
                 .await
                 .is_err()
         );
 
         // The URL goes and the reason goes with it, in the response itself.
-        let listed: Value = reqwest::Client::new()
-            .get(format!("http://{addr}/api/v1/mcp/servers"))
+        let listed: Value = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .send()
             .await
             .unwrap()
@@ -13081,13 +15468,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn disabling_an_mcp_server_stops_it_and_enabling_it_connects_again() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
         let url = mcp_stub("served").await;
         create_connected_mcp_server(addr, &state, &url).await;
-        let client = reqwest::Client::new();
-        let enabled_url = format!("http://{addr}/api/v1/mcp/servers/srv");
+        let client = client();
+        let enabled_url = format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv");
 
         let disabled = client
             .patch(&enabled_url)
@@ -13099,7 +15485,10 @@ pub(crate) mod tests {
 
         // The route stops the server before it answers, so it is unavailable
         // to every session from here.
-        let availability = state.mcp.servers(&["srv".to_string()]);
+        let availability = state
+            .mcp
+            .for_team(&team_store(&state))
+            .servers(&["srv".to_string()]);
         assert!(availability.servers.is_empty());
         assert_eq!(availability.unavailable, vec!["srv".to_string()]);
 
@@ -13121,29 +15510,30 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn deleting_an_mcp_server_stops_it() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
         let url = mcp_stub("served").await;
         create_connected_mcp_server(addr, &state, &url).await;
 
-        let deleted = reqwest::Client::new()
-            .delete(format!("http://{addr}/api/v1/mcp/servers/srv"))
+        let deleted = client()
+            .delete(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .send()
             .await
             .unwrap();
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 
         // A deleted server keeps no connection behind.
-        let availability = state.mcp.servers(&["srv".to_string()]);
+        let availability = state
+            .mcp
+            .for_team(&team_store(&state))
+            .servers(&["srv".to_string()]);
         assert!(availability.servers.is_empty());
         assert_eq!(availability.unavailable, vec!["srv".to_string()]);
     }
 
     #[tokio::test]
     async fn updating_an_mcp_server_reconnects_it() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
         let url = mcp_stub("before").await;
         create_connected_mcp_server(addr, &state, &url).await;
@@ -13152,8 +15542,8 @@ pub(crate) mod tests {
         // The edited URL serves a different tool, so a connection that was
         // not rebuilt still reports the old one.
         let moved_url = mcp_stub("after").await;
-        let updated = reqwest::Client::new()
-            .patch(format!("http://{addr}/api/v1/mcp/servers/srv"))
+        let updated = client()
+            .patch(format!("http://{addr}/api/v1/teams/team-a/mcp/servers/srv"))
             .json(&json!({ "url": moved_url, "auth": "none" }))
             .send()
             .await
@@ -13169,11 +15559,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn authorizing_a_non_oauth_server_is_bad_request() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/mcp/servers"))
             .json(&json!({
                 "name": "srv",
                 "url": "https://srv.example",
@@ -13184,7 +15574,9 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let authorize = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/srv/authorize"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/srv/authorize"
+            ))
             .send()
             .await
             .unwrap();
@@ -13193,11 +15585,13 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn authorizing_an_unknown_server_is_not_found() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/ghost/authorize"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/ghost/authorize"
+            ))
             .send()
             .await
             .unwrap();
@@ -13206,8 +15600,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn authorizing_without_a_redirect_uri_is_bad_request() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         state
             .store
             .insert_mcp_server(&McpServerSecret {
@@ -13228,10 +15621,12 @@ pub(crate) mod tests {
             })
             .await
             .unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/srv/authorize"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/srv/authorize"
+            ))
             .send()
             .await
             .unwrap();
@@ -13243,10 +15638,9 @@ pub(crate) mod tests {
         // The callback success path is covered against the context directly in
         // mcp_oauth.rs; here the route layer only confirms the callback is
         // served at the configured path and rejects a state it never issued.
-        let dir = tempdir().unwrap();
-        let state = test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090/hooks/oauth"));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = test_state_with_redirect_uri(Some("http://127.0.0.1:8090/hooks/oauth")).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         // No pending flow: the callback must fail cleanly rather than panic.
         let callback = client
             .get(format!("http://{addr}/hooks/oauth?code=x&state=missing"))
@@ -13271,10 +15665,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_completed_oauth_callback_sends_the_browser_to_setup() {
+    async fn a_completed_oauth_callback_sends_the_browser_to_setup_of_its_team() {
         let (stub, issuer, ..) = crate::mcp_oauth::tests::oauth_stub().await;
-        let dir = tempdir().unwrap();
-        let state = test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090/hooks/oauth"));
+        let state = test_state_with_redirect_uri(Some("http://127.0.0.1:8090/hooks/oauth")).await;
         state
             .store
             .insert_mcp_server(&crate::mcp_oauth::tests::test_server(&format!(
@@ -13282,14 +15675,16 @@ pub(crate) mod tests {
             )))
             .await
             .unwrap();
-        let addr = serve(state).await;
-        let client = reqwest::Client::builder()
+        let addr = serve(state.clone()).await;
+        let client = client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
 
         let authorization: Value = client
-            .post(format!("http://{addr}/api/v1/mcp/servers/srv/authorize"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/servers/srv/authorize"
+            ))
             .send()
             .await
             .unwrap()
@@ -13311,30 +15706,111 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(callback.status(), StatusCode::SEE_OTHER);
-        assert_eq!(callback.headers()[header::LOCATION], "/setup");
+        // Back to Setup of the team the flow was started for.
+        assert_eq!(callback.headers()[header::LOCATION], "/t/team-a/setup");
+        let stored = state.store.load_mcp_server("srv").await.unwrap().unwrap();
+        assert!(stored.oauth_access_token.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_oauth_callback_from_someone_outside_the_flows_team_stores_nothing_and_uses_up_the_state()
+     {
+        let (stub, issuer, ..) = crate::mcp_oauth::tests::oauth_stub().await;
+        let state = test_state_with_redirect_uri(Some("http://127.0.0.1:8090/hooks/oauth")).await;
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        state
+            .store
+            .insert_mcp_server(&crate::mcp_oauth::tests::test_server(&format!(
+                "http://{stub}/mcp"
+            )))
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let other_user = session_cookie("token-b");
+
+        for (cookie, refused) in [
+            (None, (StatusCode::UNAUTHORIZED, "unauthenticated")),
+            (
+                Some(other_user.as_str()),
+                (StatusCode::NOT_FOUND, "team_not_found"),
+            ),
+        ] {
+            let authorization: Value = client()
+                .post(format!(
+                    "http://{addr}/api/v1/teams/team-a/mcp/servers/srv/authorize"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let authorize_url =
+                reqwest::Url::parse(authorization["authorize_url"].as_str().unwrap()).unwrap();
+            let flow = authorize_url
+                .query_pairs()
+                .find(|(key, _)| key == "state")
+                .map(|(_, value)| value.to_string())
+                .unwrap();
+            let query = [("code", "stub-code"), ("state", &flow), ("iss", &issuer)];
+
+            let mut callback = reqwest::Client::new()
+                .get(format!("http://{addr}/hooks/oauth"))
+                .query(&query);
+            if let Some(cookie) = cookie {
+                callback = callback.header(header::COOKIE, cookie);
+            }
+            let response = callback.send().await.unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (refused.0, refused.1.to_string()),
+                "{cookie:?}"
+            );
+            let stored = state.store.load_mcp_server("srv").await.unwrap().unwrap();
+            assert_eq!(stored.oauth_access_token, None, "{cookie:?}");
+
+            let member = client()
+                .get(format!("http://{addr}/hooks/oauth"))
+                .query(&query)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                member.status(),
+                StatusCode::BAD_REQUEST,
+                "the refused callback used up the state"
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_colliding_oauth_redirect_uri_leaves_the_router_working() {
         // A bare origin resolves to "/", which is reserved, so the callback is
         // not registered there and the router still builds.
-        let dir = tempdir().unwrap();
-        let state = test_state_with_redirect_uri(&dir, Some("http://127.0.0.1:8090"));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let state = test_state_with_redirect_uri(Some("http://127.0.0.1:8090")).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
 
         let root = client.get(format!("http://{addr}/")).send().await.unwrap();
         assert_eq!(root.status(), StatusCode::OK);
         assert_eq!(root.headers()[header::CACHE_CONTROL], "no-store");
         let sessions = client
-            .get(format!("http://{addr}/api/v1/sessions"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .send()
             .await
             .unwrap();
         assert_eq!(sessions.status(), StatusCode::OK);
         // The colliding callback was not registered.
         let callback = client
-            .get(format!("http://{addr}/api/v1/mcp/oauth/callback"))
+            .get(format!(
+                "http://{addr}/api/v1/teams/team-a/mcp/oauth/callback"
+            ))
             .send()
             .await
             .unwrap();
@@ -13346,10 +15822,10 @@ pub(crate) mod tests {
         for redirect_uri in [
             "http://127.0.0.1:8090/",
             "http://127.0.0.1:8090",
-            "http://127.0.0.1:8090/api/v1/sessions",
-            "http://127.0.0.1:8090/api/v1/sessions/abc/crew",
-            "http://127.0.0.1:8090/api/v1/mcp/servers",
-            "http://127.0.0.1:8090/api/v1/push/subscriptions",
+            "http://127.0.0.1:8090/api/v1/teams/team-a/sessions",
+            "http://127.0.0.1:8090/api/v1/teams/team-a/sessions/abc/crew",
+            "http://127.0.0.1:8090/api/v1/teams/team-a/mcp/servers",
+            "http://127.0.0.1:8090/api/v1/teams/team-a/push/subscriptions",
             "http://127.0.0.1:8090/api/v2/anything",
             "http://127.0.0.1:8090/node/v1/poll",
             "http://127.0.0.1:8090/node/v1/tunnel/n1",
@@ -13414,13 +15890,12 @@ pub(crate) mod tests {
         ])));
         let hits = Arc::new(Mutex::new(Vec::<StubHit>::new()));
         let stub = github_stub(routes, hits.clone()).await;
-        let dir = tempdir().unwrap();
-        let resolved = resolve_api_key(&format!("env:{var}")).unwrap();
-        let state = state_with_github(&dir, client_at(stub, Some(resolved)));
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let resolved = bosun_common::config::resolve_secret_value(&format!("env:{var}")).unwrap();
+        let state = state_with_github(client_at(stub, Some(resolved))).await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/skills/repos"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/skills/repos"))
             .json(&json!({ "repo": "owner/acme", "ref": "main" }))
             .send()
             .await
@@ -13457,11 +15932,35 @@ pub(crate) mod tests {
         addr: SocketAddr,
         name: &'static str,
     ) -> Arc<Mutex<Vec<NodeCommand>>> {
+        start_fake_node_in(state, addr, TEST_TEAM, name).await
+    }
+
+    /// [`start_fake_node`] for a node enrolled in `team`.
+    async fn start_fake_node_in(
+        state: &Arc<AppState>,
+        addr: SocketAddr,
+        team: &'static str,
+        name: &'static str,
+    ) -> Arc<Mutex<Vec<NodeCommand>>> {
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        fake_node(addr, name, seen.clone());
+        fake_node_in(
+            state,
+            addr,
+            team,
+            name,
+            seen.clone(),
+            Arc::new(|| Box::pin(async {})),
+        );
+        let team_id = TeamId::trusted(team.to_string()).unwrap();
         wait_for("the fake node to register", || {
             let state = state.clone();
-            async move { state.registry.node(name, SystemTime::now()).is_some() }
+            let team_id = team_id.clone();
+            async move {
+                state
+                    .registry
+                    .node(&team_id, name, SystemTime::now())
+                    .is_some()
+            }
         })
         .await;
         seen
@@ -13469,13 +15968,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_a_session_on_a_directory_opens_it_on_the_node_and_starts_the_loop() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         let addr = serve(state.clone()).await;
         let seen = start_fake_node(&state, addr, "node-1").await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions"))
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "dir": { "path": "/work/repo" } },
@@ -13502,14 +16000,113 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn no_log_line_holds_the_prompt_a_message_a_tool_output_or_a_model_reply() {
+        let logs = capture_logs();
+        let marker = format!("marker-{}", uuid::Uuid::new_v4());
+        let scripts = Arc::new(Mutex::new(VecDeque::from(vec![
+            vec![tool_call_fragment(
+                "call-1",
+                "file_read",
+                &json!({ "path": format!("{marker}.txt") }).to_string(),
+            )],
+            vec![text_chunk(&format!("the file says {marker}"))],
+            vec![text_chunk(&format!("again {marker}"))],
+        ])));
+        let (state, requests, _) = state_with_provider(scripts).await;
+        let addr = serve(state.clone()).await;
+        start_fake_node(&state, addr, "node-1").await;
+        let token = enrol_test_node(state.directory.pool(), TEST_TEAM, "node-1").await;
+        answering_node_tunnel_with(
+            addr,
+            "node-1",
+            &token,
+            json!({ "content": format!("output {marker}") }),
+        )
+        .await;
+        wait_for("the node's tunnel to register", || async {
+            state.tunnels.has_tunnel(&state.team, "node-1")
+        })
+        .await;
+        let client = client();
+
+        let response = client
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .json(&json!({
+                "node": "node-1",
+                "source": { "dir": { "path": "/work/repo" } },
+                "prompt": format!("read the file {marker}"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Session = response.json().await.unwrap();
+        let waits_after = |calls: usize| {
+            let store = state.store.clone();
+            let requests = requests.clone();
+            let id = session.id.clone();
+            move || {
+                let store = store.clone();
+                let requests = requests.clone();
+                let id = id.clone();
+                async move {
+                    requests.load(Ordering::Relaxed) == calls
+                        && store.get_session(&id).await.unwrap().unwrap().state
+                            == SessionState::WaitingForInput
+                }
+            }
+        };
+        wait_for("the tool call and the answer", waits_after(2)).await;
+        let response = client
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/{}/messages",
+                session.id
+            ))
+            .json(&json!({ "content": format!("say it again {marker}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        wait_for("the second answer", waits_after(3)).await;
+
+        let thread = thread_texts(&state.store.messages(&session.id, true).await.unwrap());
+        assert!(
+            thread.iter().filter(|text| text.contains(&marker)).count() >= 4,
+            "the marker went through the session: {thread:?}"
+        );
+        let output = state
+            .store
+            .tool_calls(&session.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|call| call.call_id == "call-1")
+            .and_then(|call| call.result)
+            .expect("the tool call recorded a result");
+        assert_eq!(output["content"], format!("output {marker}"));
+        let text = logs.text();
+        assert!(
+            text.contains("create_session{team_id=team-a user_id=user-1}"),
+            "the handler span records the caller's ids: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "agent_loop{{team_id=team-a session_id={}}}",
+                session.id
+            )),
+            "the loop span records the team and the session: {text}"
+        );
+        assert!(!text.contains(&marker), "a log line holds content: {text}");
+    }
+
+    #[tokio::test]
     async fn creating_a_session_from_a_clone_clones_on_the_node_and_runs_the_prompt() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         let addr = serve(state.clone()).await;
         let seen = start_fake_node(&state, addr, "node-1").await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions"))
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "clone": { "repo_url": "https://example.com/repo", "ref": "main" } },
@@ -13542,12 +16139,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_a_session_on_a_node_that_is_not_up_writes_nothing() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "node-1").await;
         let addr = serve(state.clone()).await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions"))
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "dir": { "path": "/work/repo" } },
@@ -13556,29 +16153,32 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(!state.commands.pending("node-1"));
+        assert!(!state.commands.pending(&state.team, "node-1"));
         assert!(state.store.list_sessions().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_session_without_a_node_runs_on_the_up_node_with_the_fewest_sessions() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         for (id, node) in [("a-1", "node-a"), ("a-2", "node-a")] {
             let mut busy = session(id);
             busy.node = node.into();
-            state.store.create_session(&busy).await.unwrap();
+            state.store.create_session(&busy, TEST_USER).await.unwrap();
         }
         let mut stopped = session("b-stopped");
         stopped.node = "node-b".into();
         stopped.state = SessionState::Stopped;
-        state.store.create_session(&stopped).await.unwrap();
+        state
+            .store
+            .create_session(&stopped, TEST_USER)
+            .await
+            .unwrap();
         let addr = serve(state.clone()).await;
         let seen_a = start_fake_node(&state, addr, "node-a").await;
         let seen_b = start_fake_node(&state, addr, "node-b").await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions"))
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "source": { "clone": { "repo_url": "https://example.com/repo" } },
             }))
@@ -13594,12 +16194,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_without_a_node_fails_when_no_node_is_up() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         let addr = serve(state.clone()).await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions"))
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "source": { "clone": { "repo_url": "https://example.com/repo" } },
             }))
@@ -13613,13 +16212,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_folder_session_without_a_node_is_refused() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         let addr = serve(state.clone()).await;
         let _seen = start_fake_node(&state, addr, "node-1").await;
 
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/api/v1/sessions"))
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "source": { "dir": { "path": "/work/repo" } },
             }))
@@ -13628,14 +16226,13 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "folder_needs_node");
-        assert!(!state.commands.pending("node-1"));
+        assert!(!state.commands.pending(&state.team, "node-1"));
         assert!(state.store.list_sessions().await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn creating_a_session_with_an_enabled_mcp_server_stores_its_name() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         state
             .store
             .insert_mcp_server(&McpServerSecret {
@@ -13658,9 +16255,9 @@ pub(crate) mod tests {
             .unwrap();
         let addr = serve(state.clone()).await;
         start_fake_node(&state, addr, "node-1").await;
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "dir": { "path": "/tmp/x" } },
@@ -13679,13 +16276,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_a_session_with_no_mcp_servers_stores_an_empty_selection() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
         let addr = serve(state.clone()).await;
         start_fake_node(&state, addr, "node-1").await;
-        let client = reqwest::Client::new();
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "dir": { "path": "/tmp/x" } },
@@ -13703,18 +16299,19 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_a_session_with_an_unknown_mcp_server_is_bad_request() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "node-1").await;
         state.registry.upsert(
+            &state.team,
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
             SystemTime::now(),
         );
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "dir": { "path": "/tmp/x" } },
@@ -13729,8 +16326,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn creating_a_session_with_a_disabled_mcp_server_is_bad_request() {
-        let dir = tempdir().unwrap();
-        let state = state_with_personas(&dir, &["test"], &[("coder", "test")], Some("coder"));
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "node-1").await;
         state
             .store
             .insert_mcp_server(&McpServerSecret {
@@ -13752,15 +16349,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         state.registry.upsert(
+            &state.team,
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
             SystemTime::now(),
         );
-        let addr = serve(state).await;
-        let client = reqwest::Client::new();
+        let addr = serve(state.clone()).await;
+        let client = client();
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .json(&json!({
                 "node": "node-1",
                 "source": { "dir": { "path": "/tmp/x" } },
@@ -13775,8 +16373,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn resolve_mcp_servers_trims_deduplicates_and_preserves_order() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         for (name, enabled) in [("srv-a", true), ("srv-b", true)] {
             state
                 .store
@@ -13800,7 +16397,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let resolved = resolve_mcp_servers(
-            &state,
+            &state.store,
             &[
                 " srv-b ".to_string(),
                 "".to_string(),
@@ -13817,10 +16414,9 @@ pub(crate) mod tests {
     async fn a_browser_subscribes_to_push_with_the_served_key_and_unsubscribes() {
         use base64::Engine as _;
         let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let addr = serve(state.clone()).await;
-        let client = reqwest::Client::new();
+        let client = client();
 
         let key: Value = client
             .get(format!("http://{addr}/api/v1/push/key"))
@@ -13847,7 +16443,9 @@ pub(crate) mod tests {
             "keys": { "p256dh": b64(&[[4u8].as_slice(), &[9u8; 64]].concat()), "auth": b64(&[1u8; 16]) },
         });
         let added = client
-            .post(format!("http://{addr}/api/v1/push/subscriptions"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/push/subscriptions"
+            ))
             .header("Origin", "https://pane.example")
             .json(&subscription)
             .send()
@@ -13856,12 +16454,14 @@ pub(crate) mod tests {
         assert_eq!(added.status(), StatusCode::NO_CONTENT);
         let stored = state.store.push_subscriptions().await.unwrap();
         assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].origin, "https://pane.example");
+        assert_eq!(stored[0].subscription.origin, "https://pane.example");
 
         let mut plain = subscription.clone();
         plain["endpoint"] = json!("http://push.example/send/abc");
         let refused = client
-            .post(format!("http://{addr}/api/v1/push/subscriptions"))
+            .post(format!(
+                "http://{addr}/api/v1/teams/team-a/push/subscriptions"
+            ))
             .json(&plain)
             .send()
             .await
@@ -13869,7 +16469,9 @@ pub(crate) mod tests {
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
 
         let removed = client
-            .delete(format!("http://{addr}/api/v1/push/subscriptions"))
+            .delete(format!(
+                "http://{addr}/api/v1/teams/team-a/push/subscriptions"
+            ))
             .json(&json!({ "endpoint": "https://push.example/send/abc" }))
             .send()
             .await
@@ -13878,11 +16480,107 @@ pub(crate) mod tests {
         assert!(state.store.push_subscriptions().await.unwrap().is_empty());
     }
 
+    /// Makes `user_id` a member of `TEST_TEAM` as well as of a personal team
+    /// of its own, signed in with `token`.
+    async fn second_member_of_the_test_team(state: &TestState, user_id: &str, token: &str) {
+        let pool = &state.test_store.database.pool;
+        signed_in_user(pool, user_id, &format!("{user_id}-team"), token).await;
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO members (team_id, user_id, role) VALUES ($1, $2, 'member')",
+                &[&TEST_TEAM, &user_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_member_cannot_remove_another_members_push_subscription() {
+        let state = test_state().await;
+        second_member_of_the_test_team(&state, "user-2", "token-2").await;
+        let addr = serve(state.clone()).await;
+        use base64::Engine as _;
+        let url = format!("http://{addr}/api/v1/teams/team-a/push/subscriptions");
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let added = client()
+            .post(&url)
+            .header("Origin", "https://pane.example")
+            .json(&json!({
+                "endpoint": "https://push.example/send/abc",
+                "keys": { "p256dh": b64(&[[4u8].as_slice(), &[9u8; 64]].concat()), "auth": b64(&[1u8; 16]) },
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(added.status(), StatusCode::NO_CONTENT);
+        let endpoint = json!({ "endpoint": "https://push.example/send/abc" });
+
+        let other = reqwest::Client::new()
+            .delete(&url)
+            .header(header::COOKIE, session_cookie("token-2"))
+            .json(&endpoint)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.store.push_subscriptions().await.unwrap().len(),
+            1,
+            "another member's removal leaves the subscription"
+        );
+
+        let own = client().delete(&url).json(&endpoint).send().await.unwrap();
+        assert_eq!(own.status(), StatusCode::NO_CONTENT);
+        assert!(state.store.push_subscriptions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_members_of_one_team_keep_separate_reader_times() {
+        let state = test_state().await;
+        second_member_of_the_test_team(&state, "user-2", "token-2").await;
+        let addr = serve(state.clone()).await;
+        let reader = format!("http://{addr}/api/v1/teams/team-a/reader");
+        let since = |cookie: String| {
+            let url = format!("{reader}/since");
+            async move {
+                reqwest::Client::new()
+                    .get(url)
+                    .header(header::COOKIE, cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()["seen_at_ms"]
+                    .clone()
+            }
+        };
+
+        let seen = client()
+            .put(&reader)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["seen_at_ms"]
+            .clone();
+        assert!(seen.is_u64(), "{seen}");
+        assert_eq!(since(session_cookie(TEST_SESSION_TOKEN)).await, seen);
+        assert_eq!(
+            since(session_cookie("token-2")).await,
+            Value::Null,
+            "the other member has never left the Work list"
+        );
+    }
+
     #[tokio::test]
     async fn the_project_map_routes_are_gone() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         for path in [
             "/api/v1/projects",
             "/api/v1/projects/p1",
@@ -13967,6 +16665,9 @@ pub(crate) mod tests {
             ApiError::McpServerNotOAuth { name: id() },
             ApiError::McpOAuth(McpOAuthError::StateMismatch),
             ApiError::McpServerUrlInvalid,
+            ApiError::CredentialEnvNotAllowed {
+                field: "bearer_token",
+            },
             ApiError::SecretNameInvalid { name: id() },
             ApiError::SecretValueInvalid,
             ApiError::SecretNotFound { name: id() },
@@ -13990,6 +16691,21 @@ pub(crate) mod tests {
             ApiError::InvalidPath(path),
             ApiError::InvalidQuery(query),
             ApiError::TunnelUpgradeRequired { node: id() },
+            ApiError::Unauthenticated,
+            ApiError::EnrolmentTokenInvalid,
+            ApiError::NodeNameInvalid { node: id() },
+            ApiError::NodeNameTaken { node: id() },
+            ApiError::NodeNotFound { node: id() },
+            ApiError::Forbidden,
+            ApiError::ProviderUnknown { provider: id() },
+            ApiError::ProviderKeyInvalid,
+            ApiError::ProviderKeyNotFound { provider: id() },
+            ApiError::ProviderKeyMissing { provider: id() },
+            ApiError::TeamNotFound { team: id() },
+            ApiError::InvitationRequired,
+            ApiError::InvitationInvalid,
+            ApiError::ProviderNotFound { provider: id() },
+            ApiError::SignInFailed { step: id() },
             ApiError::NotFound { path: id() },
             ApiError::MethodNotAllowed {
                 method: id(),
@@ -14039,6 +16755,7 @@ pub(crate) mod tests {
             | ApiError::McpServerNotOAuth { .. }
             | ApiError::McpOAuth(_)
             | ApiError::McpServerUrlInvalid
+            | ApiError::CredentialEnvNotAllowed { .. }
             | ApiError::SecretNameInvalid { .. }
             | ApiError::SecretValueInvalid
             | ApiError::SecretNotFound { .. }
@@ -14058,6 +16775,21 @@ pub(crate) mod tests {
             | ApiError::InvalidPath(_)
             | ApiError::InvalidQuery(_)
             | ApiError::TunnelUpgradeRequired { .. }
+            | ApiError::Unauthenticated
+            | ApiError::EnrolmentTokenInvalid
+            | ApiError::NodeNameInvalid { .. }
+            | ApiError::NodeNameTaken { .. }
+            | ApiError::NodeNotFound { .. }
+            | ApiError::Forbidden
+            | ApiError::ProviderUnknown { .. }
+            | ApiError::ProviderKeyInvalid
+            | ApiError::ProviderKeyNotFound { .. }
+            | ApiError::ProviderKeyMissing { .. }
+            | ApiError::TeamNotFound { .. }
+            | ApiError::InvitationRequired
+            | ApiError::InvitationInvalid
+            | ApiError::ProviderNotFound { .. }
+            | ApiError::SignInFailed { .. }
             | ApiError::NotFound { .. }
             | ApiError::MethodNotAllowed { .. }
             | ApiError::Internal(_) => true,
@@ -14129,16 +16861,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_bad_body_path_or_query_answers_in_the_error_format() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         let code = |response: reqwest::Response| async move {
             let status = response.status();
             let body: ErrorBody = response.json().await.unwrap();
             (status, body.error.code)
         };
         let response = client
-            .post(format!("http://{addr}/api/v1/sessions"))
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
             .header(header::CONTENT_TYPE, "application/json")
             .body("{")
             .send()
@@ -14150,7 +16882,7 @@ pub(crate) mod tests {
         );
         let response = client
             .get(format!(
-                "http://{addr}/api/v1/sessions/s1/events/history?before=x"
+                "http://{addr}/api/v1/teams/team-a/sessions/s1/events/history?before=x"
             ))
             .send()
             .await
@@ -14161,7 +16893,7 @@ pub(crate) mod tests {
         );
         // A path parameter that is not valid UTF-8 cannot be read.
         let response = client
-            .get(format!("http://{addr}/api/v1/sessions/%FF"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/sessions/%FF"))
             .send()
             .await
             .unwrap();
@@ -14171,11 +16903,293 @@ pub(crate) mod tests {
         );
     }
 
+    /// Every route below `/api/v1/teams/{team}`, with its method, and `{team}`
+    /// left in the path.
+    const TEAM_ROUTES: &[(&str, &str)] = &[
+        ("POST", "/push/subscriptions"),
+        ("DELETE", "/push/subscriptions"),
+        ("GET", "/nodes"),
+        ("POST", "/nodes/enrolment"),
+        ("DELETE", "/nodes/n1"),
+        ("GET", "/nodes/n1/dirs"),
+        ("POST", "/nodes/n1/update"),
+        ("GET", "/sessions"),
+        ("POST", "/sessions"),
+        ("GET", "/sessions/s1"),
+        ("PATCH", "/sessions/s1"),
+        ("DELETE", "/sessions/s1"),
+        ("POST", "/sessions/s1/messages"),
+        ("POST", "/sessions/s1/reject"),
+        ("POST", "/sessions/s1/fork"),
+        ("POST", "/sessions/s1/clear"),
+        ("POST", "/sessions/s1/interrupt"),
+        ("GET", "/sessions/s1/model-calls"),
+        ("GET", "/sessions/s1/events"),
+        ("GET", "/sessions/s1/events/history?before=1"),
+        ("GET", "/sessions/s1/crew"),
+        ("GET", "/sessions/s1/crew/stream"),
+        ("GET", "/trees"),
+        ("PUT", "/reader"),
+        ("GET", "/reader/since"),
+        ("GET", "/sessions/s1/decisions"),
+        ("PATCH", "/decisions/1"),
+        ("POST", "/decisions/1/change"),
+        ("POST", "/decisions/1/messages"),
+        ("GET", "/sessions/s1/changes"),
+        ("GET", "/sessions/s1/changes/diff?path=a"),
+        ("POST", "/sessions/s1/changes/messages"),
+        ("GET", "/sessions/s1/pull-request"),
+        ("POST", "/sessions/s1/pull-request"),
+        ("POST", "/sessions/s1/push"),
+        ("GET", "/skills/repos"),
+        ("POST", "/skills/repos"),
+        ("PATCH", "/skills/repos/o%2Fr"),
+        ("DELETE", "/skills/repos/o%2Fr"),
+        ("POST", "/skills/repos/o%2Fr/update"),
+        ("GET", "/mcp/servers"),
+        ("POST", "/mcp/servers"),
+        ("PATCH", "/mcp/servers/srv"),
+        ("DELETE", "/mcp/servers/srv"),
+        ("POST", "/mcp/servers/srv/authorize"),
+        ("POST", "/mcp/servers/srv/retry"),
+        ("GET", "/secrets"),
+        ("PUT", "/secrets/NAME"),
+        ("DELETE", "/secrets/NAME"),
+        ("GET", "/keys"),
+        ("PUT", "/keys/openai"),
+        ("DELETE", "/keys/openai"),
+    ];
+
+    /// Sends `method` to `/api/v1/teams/{team}{path}` with `cookie`, if any,
+    /// and returns the status and the error code.
+    async fn team_route(
+        addr: SocketAddr,
+        method: &str,
+        team: &str,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> (StatusCode, String) {
+        let url = format!("http://{addr}/api/v1/teams/{team}{path}");
+        let mut request = reqwest::Client::new().request(method.parse().unwrap(), url);
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let response = request.send().await.unwrap();
+        (response.status(), error_code(response).await)
+    }
+
+    #[tokio::test]
+    async fn every_team_route_refuses_a_request_without_a_valid_sign_in() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let unknown = session_cookie("no-such-token");
+        for (method, path) in TEAM_ROUTES {
+            for cookie in [None, Some(unknown.as_str())] {
+                assert_eq!(
+                    team_route(addr, method, TEST_TEAM, path, cookie).await,
+                    (StatusCode::UNAUTHORIZED, "unauthenticated".to_string()),
+                    "{method} {path} with {cookie:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_team_route_answers_team_not_found_for_a_team_the_caller_is_not_in() {
+        let state = test_state().await;
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        let addr = serve(state.clone()).await;
+        let other_user = session_cookie("token-b");
+        let test_user = session_cookie(TEST_SESSION_TOKEN);
+        for (method, path) in TEAM_ROUTES {
+            for (team, cookie) in [
+                (TEST_TEAM, &other_user),
+                ("team-b", &test_user),
+                ("no-such-team", &test_user),
+            ] {
+                assert_eq!(
+                    team_route(addr, method, team, path, Some(cookie)).await,
+                    (StatusCode::NOT_FOUND, "team_not_found".to_string()),
+                    "{method} {path} in {team}"
+                );
+            }
+        }
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/teams/team-b/sessions"))
+            .header(header::COOKIE, &other_user)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a member reads their team"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_team_route_whose_handler_does_not_take_caller_is_still_checked() {
+        let state = test_state().await;
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        let probe = Router::new().route("/probe", get(|| async { StatusCode::NO_CONTENT }));
+        let app = Router::new()
+            .nest("/api/v1/teams/{team}", members_only(probe, state.clone()))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let other_user = session_cookie("token-b");
+        let test_user = session_cookie(TEST_SESSION_TOKEN);
+        assert_eq!(
+            team_route(addr, "GET", TEST_TEAM, "/probe", None).await,
+            (StatusCode::UNAUTHORIZED, "unauthenticated".to_string())
+        );
+        assert_eq!(
+            team_route(addr, "GET", TEST_TEAM, "/probe", Some(&other_user)).await,
+            (StatusCode::NOT_FOUND, "team_not_found".to_string())
+        );
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/teams/{TEST_TEAM}/probe"))
+            .header(header::COOKIE, &test_user)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "a member");
+    }
+
+    #[tokio::test]
+    async fn the_personas_and_the_push_key_need_a_sign_in() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        for path in ["/api/v1/personas", "/api/v1/push/key"] {
+            let response = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(error_code(response).await, "unauthenticated", "{path}");
+            let response = signed_get(format!("http://{addr}{path}")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_team_route_reads_only_the_team_in_its_path() {
+        let state = test_state().await;
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        let team_b = TeamStore::for_team(
+            state.directory.pool().clone(),
+            &test_master_key(),
+            TeamId::trusted("team-b".to_string()).unwrap(),
+        );
+        state
+            .store
+            .create_session(&session("s1"), TEST_USER)
+            .await
+            .unwrap();
+        let mut theirs = session("s1");
+        theirs.dir = "/theirs".into();
+        team_b.create_session(&theirs, "user-2").await.unwrap();
+        let addr = serve(state.clone()).await;
+
+        for (team, cookie, dir) in [
+            (TEST_TEAM, session_cookie(TEST_SESSION_TOKEN), "/tmp/x"),
+            ("team-b", session_cookie("token-b"), "/theirs"),
+        ] {
+            let view: Value = reqwest::Client::new()
+                .get(format!("http://{addr}/api/v1/teams/{team}/sessions/s1"))
+                .header(header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(view["dir"], dir, "{team}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_token_use_sets_the_session_cookie_again() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let earlier = bosun_common::time::unix_secs(SystemTime::now()) - 120;
+        state
+            .test_store
+            .database
+            .app
+            .execute("UPDATE auth_tokens SET last_used_at_secs = $1", &[&earlier])
+            .await
+            .unwrap();
+        let session_set_cookie = |response: &reqwest::Response| {
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .find(|value| value.starts_with(crate::sign_in::SESSION_COOKIE))
+        };
+
+        let response = signed_get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            session_set_cookie(&response).as_deref(),
+            Some(
+                "bosun_session=test-session-token; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000"
+            ),
+            "the use was recorded, so the cookie lasts 30 days from now"
+        );
+        let response = signed_get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .await
+            .unwrap();
+        assert_eq!(
+            session_set_cookie(&response),
+            None,
+            "a use within the minute is not recorded"
+        );
+
+        state
+            .test_store
+            .database
+            .app
+            .execute("UPDATE auth_tokens SET last_used_at_secs = $1", &[&earlier])
+            .await
+            .unwrap();
+        let response = signed_get(format!("http://{addr}/api/v1/me"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            session_set_cookie(&response).is_some(),
+            "/me records a use too"
+        );
+    }
+
     #[tokio::test]
     async fn an_unknown_api_path_or_method_answers_in_the_error_format() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let client = reqwest::Client::new();
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let client = client();
         for path in [
             "/api",
             "/node",
@@ -14193,7 +17207,7 @@ pub(crate) mod tests {
             assert_eq!(body.error.code, "not_found", "{path}");
         }
         let response = client
-            .put(format!("http://{addr}/api/v1/trees"))
+            .put(format!("http://{addr}/api/v1/teams/team-a/trees"))
             .send()
             .await
             .unwrap();
@@ -14211,9 +17225,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_schema_route_serves_the_client_api_schema() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let response = reqwest::get(format!("http://{addr}/api/v1/schema.json"))
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let response = signed_get(format!("http://{addr}/api/v1/schema.json"))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -14223,9 +17237,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_tunnel_request_that_is_no_upgrade_answers_in_the_error_format() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
-        let response = reqwest::get(format!("http://{addr}/node/v1/tunnel/n1"))
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let response = enrolled_node_client(&state, "n1")
+            .await
+            .get(format!("http://{addr}/node/v1/tunnel/n1"))
+            .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

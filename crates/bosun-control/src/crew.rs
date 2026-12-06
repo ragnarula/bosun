@@ -27,6 +27,7 @@ use bosun_common::session::Block;
 use bosun_common::session::Event;
 use bosun_common::session::SessionView;
 use bosun_store::store::EventScope;
+use bosun_store::team_store::TeamStore;
 use futures_util::Stream;
 use futures_util::StreamExt;
 use futures_util::stream;
@@ -43,8 +44,10 @@ use crate::api::ApiError;
 use crate::api::AppState;
 use crate::api::EVENTS_POLL_INTERVAL;
 use crate::api::HISTORY_PAGE_MAX;
+use crate::api::IdPath;
 use crate::api::session_view;
 use crate::extract::ApiPath;
+use crate::extract::Caller;
 use crate::loops::live_output;
 
 /// How often a crew stream reads the tree's events, and its session rows.
@@ -60,13 +63,14 @@ const CREW_POLLS: CrewPolls = CrewPolls {
 };
 
 /// The crew of the tree session `id` belongs to.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub async fn crew(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Json<CrewView>, ApiError> {
-    let root = tree_root(&state, &id).await?;
-    let (crew, _) = build_crew(&state, &id, &root).await?;
+    let root = tree_root(&caller.store, &id).await?;
+    let (crew, _) = build_crew(&state, &caller.store, &id, &root).await?;
     Ok(Json(crew.view()))
 }
 
@@ -74,23 +78,25 @@ pub async fn crew(
 /// one frame for each change. Every frame holds the complete current value
 /// of what it names. Frames carry no SSE id: each connection starts with a
 /// snapshot.
-#[instrument(skip(state))]
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub async fn crew_stream(
     State(state): State<Arc<AppState>>,
-    ApiPath(id): ApiPath<String>,
+    caller: Caller,
+    ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    follow_crew(state, &id, CREW_POLLS).await
+    follow_crew(state, caller.store, &id, CREW_POLLS).await
 }
 
 async fn follow_crew(
     state: Arc<AppState>,
+    store: TeamStore,
     id: &str,
     polls: CrewPolls,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
-    let root = tree_root(&state, id).await?;
-    let (crew, last_seq) = build_crew(&state, id, &root).await?;
+    let root = tree_root(&store, id).await?;
+    let (crew, last_seq) = build_crew(&state, &store, id, &root).await?;
     let snapshot = frame(CrewFrame::Snapshot(Cow::Owned(crew.view())));
-    let follower = CrewFollower::new(state, crew, last_seq, polls);
+    let follower = CrewFollower::new(state, store, crew, last_seq, polls);
     let changes = stream::unfold(follower, |mut follower| async move {
         let frames = follower.next_frames().await?;
         Some((stream::iter(frames), follower))
@@ -100,26 +106,30 @@ async fn follow_crew(
     Ok(Sse::new(frames).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
-async fn tree_root(state: &AppState, id: &str) -> Result<String, ApiError> {
-    match state.store.get_session(id).await? {
+async fn tree_root(store: &TeamStore, id: &str) -> Result<String, ApiError> {
+    match store.get_session(id).await? {
         Some(session) => Ok(session.owner_id),
         None => Err(ApiError::SessionNotFound { id: id.to_string() }),
     }
 }
 
 /// The sessions of tree `root` with their overviews.
-async fn tree_views(state: &AppState, root: &str) -> Result<Vec<SessionView>, ApiError> {
+async fn tree_views(store: &TeamStore, root: &str) -> Result<Vec<SessionView>, ApiError> {
     let mut views = Vec::new();
-    for session in state.store.tree_sessions(root).await? {
-        views.push(session_view(state, session).await?);
+    for session in store.tree_sessions(root).await? {
+        views.push(session_view(store, session).await?);
     }
     Ok(views)
 }
 
 /// Reads the tree's session rows into the crew's members. Returns false, and
 /// leaves the crew as it was, when the root's row is gone.
-async fn refresh_sessions(state: &AppState, crew: &mut Crew) -> Result<bool, ApiError> {
-    let views = tree_views(state, &crew.root_id).await?;
+async fn refresh_sessions(
+    state: &AppState,
+    store: &TeamStore,
+    crew: &mut Crew,
+) -> Result<bool, ApiError> {
+    let views = tree_views(store, &crew.root_id).await?;
     if !views.iter().any(|view| view.session.id == crew.root_id) {
         return Ok(false);
     }
@@ -132,18 +142,22 @@ async fn refresh_sessions(state: &AppState, crew: &mut Crew) -> Result<bool, Api
 /// its task list and its files. Returns the crew and the seq of the newest
 /// event read. The rows are read before the events, so each event read
 /// applies on top of a row at least as old.
-async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64), ApiError> {
+async fn build_crew(
+    state: &AppState,
+    store: &TeamStore,
+    id: &str,
+    root: &str,
+) -> Result<(Crew, i64), ApiError> {
     let mut crew = Crew::new(root);
-    if !refresh_sessions(state, &mut crew).await? {
+    if !refresh_sessions(state, store, &mut crew).await? {
         return Err(ApiError::SessionNotFound { id: id.to_string() });
     }
-    let page = state
-        .store
+    let page = store
         .scoped_events_page(EventScope::Tree(root.to_string()), None, HISTORY_PAGE_MAX)
         .await?;
     // The root's open question is its newest message, and the rest of the
     // tree can write a whole page after it.
-    if let Some(newest) = state.store.newest_message_event(root).await?
+    if let Some(newest) = store.newest_message_event(root).await?
         && open_question(&newest.event, root).is_some()
         && page
             .events
@@ -155,9 +169,9 @@ async fn build_crew(state: &AppState, id: &str, root: &str) -> Result<(Crew, i64
     for event in &page.events {
         crew.apply(event.seq, &event.session_id, &event.event);
     }
-    crew.set_tasks(&state.store.todos(root).await?);
-    crew.set_files(state.store.tree_files(root).await?);
-    crew.set_decisions(state.store.tree_decisions(root).await?);
+    crew.set_tasks(&store.todos(root).await?);
+    crew.set_files(store.tree_files(root).await?);
+    crew.set_decisions(store.tree_decisions(root).await?);
     Ok((crew, page.last_seq.unwrap_or(0)))
 }
 
@@ -238,6 +252,7 @@ enum Wake {
 /// One connection's crew, and what it has sent of it.
 struct CrewFollower {
     state: Arc<AppState>,
+    store: TeamStore,
     crew: Crew,
     last_seq: i64,
     /// The member list as the last `members` frame sent it.
@@ -253,7 +268,13 @@ struct CrewFollower {
 impl CrewFollower {
     /// Follows `crew` from the event after `last_seq`, subscribed to every
     /// member's live output.
-    fn new(state: Arc<AppState>, crew: Crew, last_seq: i64, polls: CrewPolls) -> Self {
+    fn new(
+        state: Arc<AppState>,
+        store: TeamStore,
+        crew: Crew,
+        last_seq: i64,
+        polls: CrewPolls,
+    ) -> Self {
         let mut follower = CrewFollower {
             sent_members: crew.members.clone(),
             crew,
@@ -264,6 +285,7 @@ impl CrewFollower {
             sessions_tick: ticks(polls.sessions),
             ended: false,
             state,
+            store,
         };
         follower.subscribe_missing(Vec::new());
         follower
@@ -295,7 +317,6 @@ impl CrewFollower {
     async fn poll_events(&mut self) -> Vec<SseEvent> {
         let root = self.crew.root_id.clone();
         let read = match self
-            .state
             .store
             .scoped_events_after(EventScope::Tree(root.clone()), self.last_seq)
             .await
@@ -359,7 +380,7 @@ impl CrewFollower {
     /// One `file` frame for each path whose entry differs from the one held,
     /// oldest change first.
     async fn file_frames(&mut self) -> Vec<SseEvent> {
-        let files = match self.state.store.tree_files(&self.crew.root_id).await {
+        let files = match self.store.tree_files(&self.crew.root_id).await {
             Ok(files) => files,
             Err(error) => {
                 warn!(root_id = %self.crew.root_id, error = %error.display_chain(), "failed to read the crew's files");
@@ -378,7 +399,7 @@ impl CrewFollower {
 
     async fn poll_sessions(&mut self) -> Vec<SseEvent> {
         let root = self.crew.root_id.clone();
-        match refresh_sessions(&self.state, &mut self.crew).await {
+        match refresh_sessions(&self.state, &self.store, &mut self.crew).await {
             Ok(true) => {}
             Ok(false) => {
                 self.ended = true;
@@ -424,7 +445,7 @@ impl CrewFollower {
             if self.live_members.contains(&id) {
                 continue;
             }
-            if let Some(receiver) = self.state.loops.subscribe(&id) {
+            if let Some(receiver) = self.state.loops.subscribe(self.store.team_id(), &id) {
                 self.live.push(member_output(id.clone(), receiver));
                 self.live_members.insert(id);
             }
@@ -434,10 +455,12 @@ impl CrewFollower {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::collections::VecDeque;
     use std::net::SocketAddr;
     use std::sync::Mutex;
 
+    use bosun_agent::adapters::Models;
     use bosun_common::ask::Ask;
     use bosun_common::ask::Question;
     use bosun_common::crew::FileChange;
@@ -447,21 +470,24 @@ mod tests {
     use bosun_common::session::Message;
     use bosun_common::session::Role;
     use bosun_common::session::Session;
-    use bosun_store::store::Store;
+    use bosun_store::team_store::TeamStore;
+    use bosun_store::testing::TEST_USER;
     use bytes::Bytes;
     use reqwest::StatusCode;
     use serde_json::Value;
     use serde_json::json;
-    use tempfile::TempDir;
-    use tempfile::tempdir;
 
     use super::*;
+    use crate::api::tests::TestState;
     use crate::api::tests::child_session;
+    use crate::api::tests::client;
     use crate::api::tests::delayed_scripted_provider;
     use crate::api::tests::openai_provider;
     use crate::api::tests::serve;
     use crate::api::tests::session;
+    use crate::api::tests::signed_get;
     use crate::api::tests::test_state;
+    use crate::api::tests::test_state_with_models;
     use crate::api::tests::text_chunk;
 
     /// One crew stream frame: its `event:` type and its JSON body.
@@ -480,8 +506,10 @@ mod tests {
 
     impl Frames {
         async fn open(addr: SocketAddr, id: &str) -> Frames {
-            let response = reqwest::Client::new()
-                .get(format!("http://{addr}/api/v1/sessions/{id}/crew/stream"))
+            let response = client()
+                .get(format!(
+                    "http://{addr}/api/v1/teams/team-a/sessions/{id}/crew/stream"
+                ))
                 .header("last-event-id", "999")
                 .send()
                 .await
@@ -554,19 +582,21 @@ mod tests {
     };
 
     /// Serves the crew stream with `polls`.
-    async fn serve_polls(state: Arc<AppState>, polls: CrewPolls) -> SocketAddr {
-        let app =
-            axum::Router::new()
-                .route(
-                    "/api/v1/sessions/{id}/crew/stream",
-                    axum::routing::get(
-                        move |State(state): State<Arc<AppState>>,
-                              ApiPath(id): ApiPath<String>| async move {
-                            follow_crew(state, &id, polls).await
-                        },
-                    ),
-                )
-                .with_state(state);
+    async fn serve_polls(state: &TestState, polls: CrewPolls) -> SocketAddr {
+        let store = state.store.clone();
+        let state: Arc<AppState> = (*state).clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/teams/team-a/sessions/{id}/crew/stream",
+                axum::routing::get(
+                    move |State(state): State<Arc<AppState>>,
+                          ApiPath(IdPath { id }): ApiPath<IdPath<String>>| {
+                        let store = store.clone();
+                        async move { follow_crew(state, store, &id, polls).await }
+                    },
+                ),
+            )
+            .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -590,21 +620,20 @@ mod tests {
 
     /// Writes `payloads` to the events table in one transaction, so one poll
     /// reads all of them or none.
-    fn write_events(dir: &TempDir, session_id: &str, payloads: &[String]) {
-        let mut conn = rusqlite::Connection::open(dir.path().join("sessions.db")).unwrap();
-        conn.busy_timeout(Duration::from_secs(5)).unwrap();
-        let tx = conn.transaction().unwrap();
-        for payload in payloads {
-            tx.execute(
-                "INSERT INTO events (session_id, payload) VALUES (?1, ?2)",
-                [session_id, payload],
+    async fn write_events(state: &TestState, session_id: &str, payloads: &[String]) {
+        state
+            .test_store
+            .execute(
+                "INSERT INTO events (team_id, session_id, payload)
+                 SELECT current_setting('app.team_id'), $1, payload
+                 FROM unnest($2::text[]) WITH ORDINALITY AS rows (payload, n)
+                 ORDER BY n",
+                &[&session_id, &payloads],
             )
-            .unwrap();
-        }
-        tx.commit().unwrap();
+            .await;
     }
 
-    async fn say(store: &Store, id: &str, role: Role, block: Block) {
+    async fn say(store: &TeamStore, id: &str, role: Role, block: Block) {
         store.append_message(id, role, &block).await.unwrap();
     }
 
@@ -636,24 +665,26 @@ mod tests {
     }
 
     /// A lead `root`, its reviewer `kid`, and the kid's reviewer `grandkid`.
-    async fn three_deep(store: &Store) {
-        store.create_session(&session("root")).await.unwrap();
+    async fn three_deep(store: &TeamStore) {
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
         let mut grandkid: Session = child_session("grandkid", "root");
         grandkid.parent_id = Some("kid".into());
         grandkid.created_at_secs += 1;
-        store.create_session(&grandkid).await.unwrap();
+        store.create_session(&grandkid, TEST_USER).await.unwrap();
     }
 
     #[tokio::test]
     async fn the_crew_holds_its_members_items_question_tasks_and_files() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         three_deep(&store).await;
         let spawn = Block::ToolCall {
             id: "c1".into(),
@@ -696,12 +727,14 @@ mod tests {
             .unwrap();
 
         // Asked for from the grandchild, the crew is still the whole tree's.
-        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/grandkid/crew"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let crew: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/grandkid/crew"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(crew["root_id"], "root");
         assert_eq!(ids(&crew["members"]), ["root", "kid", "grandkid"]);
         let words: Vec<&str> = crew["members"]
@@ -739,10 +772,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_decision_and_its_new_state_are_one_item_of_the_member_that_made_it() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         three_deep(&store).await;
         let decision = store
             .record_decision(
@@ -763,12 +795,14 @@ mod tests {
             .await
             .unwrap();
 
-        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let crew: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/root/crew"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         let items = crew["items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0]["type"], "decision");
@@ -783,24 +817,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_loop_error_is_an_item_in_the_crew_and_its_stream() {
+        let state = test_state().await;
+        let store = state.store.clone();
+        let addr = serve_polls(&state, EVENTS_ONLY).await;
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        let mut frames = Frames::open(addr, "root").await;
+        frames.until(|f| !f.is_empty()).await;
+        let error = Event::Error {
+            at_ms: Some(1),
+            code: "provider_key_missing".into(),
+            text: "This team has no key for openai.".into(),
+        };
+
+        store.append_event("root", &error).await.unwrap();
+
+        let read = frames.until(|f| !f.is_empty()).await;
+        assert_eq!(kinds(&read), ["item"]);
+        assert_eq!(read[0].data["type"], "error");
+        assert_eq!(read[0].data["code"], "provider_key_missing");
+        let routes = serve(state.clone()).await;
+        let crew: Value = signed_get(format!(
+            "http://{routes}/api/v1/teams/team-a/sessions/root/crew"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(crew["items"][0]["type"], "error");
+        assert_eq!(crew["items"][0]["author"], "root");
+    }
+
+    #[tokio::test]
     async fn an_unknown_session_has_no_crew() {
-        let dir = tempdir().unwrap();
-        let addr = serve(test_state(&dir)).await;
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
         for path in ["crew", "crew/stream"] {
-            let response = reqwest::get(format!("http://{addr}/api/v1/sessions/nope/{path}"))
-                .await
-                .unwrap();
+            let response = signed_get(format!(
+                "http://{addr}/api/v1/teams/team-a/sessions/nope/{path}"
+            ))
+            .await
+            .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
 
     #[tokio::test]
     async fn each_change_gives_one_frame() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve_polls(state, EVENTS_ONLY).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve_polls(&state, EVENTS_ONLY).await;
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
         let mut frames = Frames::open(addr, "root").await;
         assert_eq!(kinds(&frames.until(|f| !f.is_empty()).await), ["snapshot"]);
 
@@ -857,11 +931,13 @@ mod tests {
 
     #[tokio::test]
     async fn activity_reaches_the_members_before_the_session_poll_in_one_frame() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
         let mut frames = Frames::open(addr, "root").await;
         frames.until(|f| !f.is_empty()).await;
         let opened = Instant::now();
@@ -877,14 +953,15 @@ mod tests {
             .unwrap()
         };
         write_events(
-            &dir,
+            &state,
             "root",
             &[
                 activity(1, "a.rs"),
                 activity(2, "b.rs"),
                 activity(3, "c.rs"),
             ],
-        );
+        )
+        .await;
 
         let read = frames.until(|f| !f.is_empty()).await;
         assert!(opened.elapsed() < CREW_POLLS.sessions);
@@ -898,21 +975,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_reconnect_starts_with_a_new_snapshot() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
         say(&store, "root", Role::User, text("go")).await;
 
         let mut first = Frames::open(addr, "root").await;
         let snapshot = first.until(|f| !f.is_empty()).await.remove(0);
-        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let crew: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/root/crew"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(snapshot.data, crew);
         drop(first);
 
@@ -931,25 +1012,27 @@ mod tests {
             text_chunk("two"),
         ]])));
         let (provider, _, _) = delayed_scripted_provider(scripts, Duration::ZERO).await;
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state_with_models(Models::fixed(
+            HashMap::from([("test".to_string(), openai_provider(provider))]),
+            None,
+        ))
+        .await;
         let store = state.store.clone();
-        let addr = serve_polls(state.clone(), EVENTS_ONLY).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve_polls(&state, EVENTS_ONLY).await;
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
         let mut frames = Frames::open(addr, "root").await;
         frames.until(|f| !f.is_empty()).await;
 
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
-        state.loops.start(
-            "kid",
-            store.clone(),
-            openai_provider(provider),
-            state.tunnels.clone(),
-            "test",
-        );
+        state
+            .loops
+            .start("kid", store.clone(), state.tunnels.clone(), "test");
         let spawn = Block::ToolCall {
             id: "c1".into(),
             name: "spawn".into(),
@@ -971,7 +1054,7 @@ mod tests {
             })
             .await;
         say(&store, "kid", Role::User, text("check")).await;
-        state.loops.wake("kid");
+        state.loops.wake(&state.team, "kid");
 
         let deltas = |frames: &[Frame]| -> String {
             frames
@@ -982,15 +1065,14 @@ mod tests {
         };
         let read = frames.until(|f| deltas(f) == "onetwo").await;
         assert_eq!(deltas(&read), "onetwo");
-        state.loops.stop("kid");
+        state.loops.stop(&state.team, "kid");
     }
 
     #[tokio::test]
     async fn a_members_new_cost_sends_the_trees_cost_after_the_members() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         three_deep(&store).await;
         let mut frames = Frames::open(addr, "root").await;
         let snapshot = frames.until(|f| !f.is_empty()).await.remove(0);
@@ -1012,10 +1094,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_stopped_subtree_leaves_the_members_and_a_stopped_root_ends_the_stream() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
+        let addr = serve(state.clone()).await;
         three_deep(&store).await;
         let mut frames = Frames::open(addr, "kid").await;
         let snapshot = frames.until(|f| !f.is_empty()).await.remove(0);
@@ -1040,22 +1121,26 @@ mod tests {
 
     #[tokio::test]
     async fn an_event_that_does_not_parse_is_skipped() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
-        let bad = r#"{"kind":"nope"}"#.to_string();
-        let bad_activity = r#"{"kind":"activity","at_ms":"x"}"#.to_string();
-        write_events(&dir, "root", &[bad.clone(), bad_activity]);
-        let response = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
+        let addr = serve(state.clone()).await;
+        store
+            .create_session(&session("root"), TEST_USER)
             .await
             .unwrap();
+        let bad = r#"{"kind":"nope"}"#.to_string();
+        let bad_activity = r#"{"kind":"activity","at_ms":"x"}"#.to_string();
+        write_events(&state, "root", &[bad.clone(), bad_activity]).await;
+        let response = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/root/crew"
+        ))
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
         let mut frames = Frames::open(addr, "root").await;
         frames.until(|f| !f.is_empty()).await;
-        write_events(&dir, "root", &[bad]);
+        write_events(&state, "root", &[bad]).await;
         say(&store, "root", Role::Assistant, text("after")).await;
         let read = frames.until(|f| !f.is_empty()).await;
         assert_eq!(kinds(&read), ["item"]);
@@ -1064,13 +1149,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_roots_open_question_is_complete_behind_a_full_page() {
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state().await;
         let store = state.store.clone();
-        let addr = serve(state).await;
-        store.create_session(&session("root")).await.unwrap();
+        let addr = serve(state.clone()).await;
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
         let ask = Block::Ask(Ask {
@@ -1084,12 +1171,14 @@ mod tests {
             say(&store, "kid", Role::Assistant, text(&format!("m{index}"))).await;
         }
 
-        let crew: Value = reqwest::get(format!("http://{addr}/api/v1/sessions/root/crew"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let crew: Value = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/root/crew"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
         assert_eq!(
             (&crew["question"]["item_id"], &crew["question"]["caption"]),
             (&json!("1"), &json!("which db?"))
@@ -1105,26 +1194,29 @@ mod tests {
     async fn a_spawn_result_subscribes_to_the_child_it_names() {
         let scripts = Arc::new(Mutex::new(VecDeque::new()));
         let (provider, _, _) = delayed_scripted_provider(scripts, Duration::ZERO).await;
-        let dir = tempdir().unwrap();
-        let state = test_state(&dir);
+        let state = test_state_with_models(Models::fixed(
+            HashMap::from([("test".to_string(), openai_provider(provider))]),
+            None,
+        ))
+        .await;
         let store = state.store.clone();
-        store.create_session(&session("root")).await.unwrap();
-        let (crew, last_seq) = build_crew(&state, "root", "root").await.unwrap();
-        let mut follower = CrewFollower::new(state.clone(), crew, last_seq, EVENTS_ONLY);
+        store
+            .create_session(&session("root"), TEST_USER)
+            .await
+            .unwrap();
+        let (crew, last_seq) = build_crew(&state, &store, "root", "root").await.unwrap();
+        let mut follower =
+            CrewFollower::new((*state).clone(), store.clone(), crew, last_seq, EVENTS_ONLY);
 
         // The kid is no member of the crew and writes no event: only the
         // spawn result names it.
         store
-            .create_session(&child_session("kid", "root"))
+            .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
-        state.loops.start(
-            "kid",
-            store.clone(),
-            openai_provider(provider),
-            state.tunnels.clone(),
-            "test",
-        );
+        state
+            .loops
+            .start("kid", store.clone(), state.tunnels.clone(), "test");
         let spawn = Block::ToolCall {
             id: "c1".into(),
             name: "spawn".into(),
@@ -1141,6 +1233,6 @@ mod tests {
         say(&store, "root", Role::User, spawned).await;
         follower.poll_events().await;
         assert!(follower.live_members.contains("kid"));
-        state.loops.stop("kid");
+        state.loops.stop(&state.team, "kid");
     }
 }

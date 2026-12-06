@@ -1,4 +1,4 @@
-# A control plane and one node for local testing. Usage: deploy/dev/README.md.
+# A control plane, one node and Postgres for local testing. Usage: deploy/dev/README.md.
 services:
   control:
     build:
@@ -7,7 +7,11 @@ services:
     image: bosun-dev
     command: ["serve", "--config", "/etc/bosun/serve.toml"]
     environment:
-      AI_GATEWAY_API_KEY: ${AI_GATEWAY_API_KEY}
+      # A fixed master key for local testing only. Set BOSUN_MASTER_KEY in
+      # .env to use another; a changed key cannot open the stored secrets.
+      BOSUN_MASTER_KEY: ${BOSUN_MASTER_KEY:-ZGV2LW9ubHktbWFzdGVyLWtleS0zMi1ieXRlcy1vayE=}
+      # The secret of the GitHub OAuth app in serve.toml, from .env.
+      BOSUN_GITHUB_CLIENT_SECRET: ${BOSUN_GITHUB_CLIENT_SECRET:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./serve.toml:/etc/bosun/serve.toml:ro
@@ -15,10 +19,17 @@ services:
       - control-data:/data
     ports:
       - "127.0.0.1:8091:8090"
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   node:
     image: bosun-dev
     command: ["node", "--config", "/etc/bosun/node.toml"]
+    # The node shares the control plane's network, so it reaches it on
+    # 127.0.0.1, where plain http is allowed. It exits until it has joined:
+    # see README.md.
+    network_mode: "service:control"
     environment:
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
@@ -27,6 +38,25 @@ services:
     depends_on:
       - control
 
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/postgres-init.sql:ro
+    ports:
+      # 5433 leaves 5432 free for a Postgres already running on the host.
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      # Over TCP: the server that runs the init file listens on a socket only,
+      # so the check passes after the init file has run.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
 volumes:
   control-data:
   node-work:
+  postgres-data:

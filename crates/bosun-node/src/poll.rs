@@ -19,6 +19,7 @@ use tracing::warn;
 use crate::command::execute;
 use crate::command::handle_update_command;
 use crate::manager::NodeManager;
+use crate::node_token::Unauthenticated;
 use crate::update::apply;
 use crate::update::should_update;
 use crate::update::status_from_error;
@@ -34,16 +35,19 @@ const RETRY_DELAY: Duration = Duration::from_millis(500);
 pub const UPDATE_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// The node's one outbound control loop: heartbeats, command delivery, and
-/// command results all ride this request.
+/// command results all ride this request. Every poll carries `node_token`.
+/// Returns only when the control plane does not accept the token.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_poll_loop(
     cp_url: String,
     node_name: String,
+    node_token: String,
     manager: Arc<NodeManager>,
     tls_config: Option<Arc<ClientConfig>>,
     update_enabled: bool,
     update_base_url: Option<String>,
     update_retry_delay: Duration,
-) {
+) -> Unauthenticated {
     let client = bosun_common::tls::reqwest_client_with_tls(tls_config.clone())
         .expect("failed to build the polling HTTP client");
     let url = format!("{}/node/v1/poll", cp_url.trim_end_matches('/'));
@@ -87,11 +91,15 @@ pub async fn run_poll_loop(
 
         let response: PollResponse = match client
             .post(&url)
+            .bearer_auth(&node_token)
             .json(&request)
             .timeout(POLL_TIMEOUT)
             .send()
             .await
         {
+            Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                return Unauthenticated;
+            }
             Ok(response) => match response.json().await {
                 Ok(response) => response,
                 Err(error) => {
@@ -197,6 +205,7 @@ pub async fn run_poll_loop(
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -205,17 +214,25 @@ mod tests {
     use axum::Json;
     use axum::Router;
     use axum::extract::State;
+    use axum::http::HeaderMap;
+    use axum::http::StatusCode;
+    use axum::http::header::AUTHORIZATION;
+    use axum::response::IntoResponse;
+    use axum::response::Response;
     use axum::routing::post;
     use bosun_common::types::CommandResult;
     use bosun_common::types::NodeCommand;
     use bosun_common::types::PollRequest;
     use bosun_common::types::PollResponse;
     use bosun_common::types::UpdateStatus;
+    use serde_json::json;
     use tempfile::tempdir;
 
     use super::*;
     use crate::test_feed::ArchiveBehavior;
     use crate::test_feed::serve as serve_feed;
+
+    const TEST_NODE_TOKEN: &str = "test-node-token";
 
     /// Waits until `condition` holds, polling every 10ms. The poll loop's
     /// progress is real time, so a tight fixed deadline flakes under heavy
@@ -243,6 +260,10 @@ mod tests {
     struct FakeControlPlane {
         addr: SocketAddr,
         polls: Arc<AtomicUsize>,
+        /// The `Authorization` header of the last poll.
+        last_authorization: Arc<Mutex<Option<String>>>,
+        /// Whether polls are answered `unauthenticated`.
+        refuse: Arc<AtomicBool>,
         last_status: Arc<Mutex<Option<UpdateStatus>>>,
         last_result: Arc<Mutex<Option<CommandResult>>>,
         version: Arc<Mutex<String>>,
@@ -265,6 +286,8 @@ mod tests {
 
     async fn fake_control_plane() -> FakeControlPlane {
         let polls = Arc::new(AtomicUsize::new(0));
+        let last_authorization = Arc::new(Mutex::new(None));
+        let refuse = Arc::new(AtomicBool::new(false));
         let last_status = Arc::new(Mutex::new(None));
         let last_result = Arc::new(Mutex::new(None));
         let version = Arc::new(Mutex::new(bosun_test_support::newer_than(
@@ -275,6 +298,8 @@ mod tests {
         #[derive(Clone)]
         struct ServerState {
             polls: Arc<AtomicUsize>,
+            last_authorization: Arc<Mutex<Option<String>>>,
+            refuse: Arc<AtomicBool>,
             last_status: Arc<Mutex<Option<UpdateStatus>>>,
             last_result: Arc<Mutex<Option<CommandResult>>>,
             version: Arc<Mutex<String>>,
@@ -283,9 +308,21 @@ mod tests {
 
         async fn serve_poll(
             State(state): State<ServerState>,
+            headers: HeaderMap,
             Json(poll): Json<PollRequest>,
-        ) -> Json<PollResponse> {
+        ) -> Response {
             state.polls.fetch_add(1, Ordering::Relaxed);
+            *state.last_authorization.lock().unwrap() = headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            if state.refuse.load(Ordering::Relaxed) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": { "code": "unauthenticated", "message": "sign in first" } })),
+                )
+                    .into_response();
+            }
             *state.last_status.lock().unwrap() = Some(poll.update_status);
             // A command result is delivered once; later polls carry None, so
             // the first result must be latched for the test to see.
@@ -294,13 +331,15 @@ mod tests {
             }
             let version = state.version.lock().unwrap().clone();
             let command = state.command.lock().unwrap().take();
-            Json(PollResponse { command, version })
+            Json(PollResponse { command, version }).into_response()
         }
 
         let app = Router::new()
             .route("/node/v1/poll", post(serve_poll))
             .with_state(ServerState {
                 polls: polls.clone(),
+                last_authorization: last_authorization.clone(),
+                refuse: refuse.clone(),
                 last_status: last_status.clone(),
                 last_result: last_result.clone(),
                 version: version.clone(),
@@ -315,11 +354,49 @@ mod tests {
         FakeControlPlane {
             addr,
             polls,
+            last_authorization,
+            refuse,
             last_status,
             last_result,
             version,
             command,
         }
+    }
+
+    #[tokio::test]
+    async fn every_poll_carries_the_node_token_and_unauthenticated_ends_the_loop() {
+        let cp = fake_control_plane().await;
+        cp.set_version(bosun_common::version::VERSION);
+        let dir = tempdir().unwrap();
+        let manager = Arc::new(NodeManager::new(
+            dir.path().to_path_buf(),
+            vec![],
+            cp.base_url(),
+            None,
+        ));
+        let poll_loop = tokio::spawn(run_poll_loop(
+            cp.base_url(),
+            "test-node".into(),
+            TEST_NODE_TOKEN.into(),
+            manager,
+            None,
+            false,
+            None,
+            Duration::from_secs(5),
+        ));
+        wait_until("a poll to arrive", || cp.polls.load(Ordering::Relaxed) > 0).await;
+        assert_eq!(
+            cp.last_authorization.lock().unwrap().as_deref(),
+            Some(format!("Bearer {TEST_NODE_TOKEN}").as_str())
+        );
+
+        cp.refuse.store(true, Ordering::Relaxed);
+
+        let ended = tokio::time::timeout(Duration::from_secs(30), poll_loop)
+            .await
+            .expect("the loop must end once the control plane refuses the token")
+            .unwrap();
+        assert_eq!(ended, Unauthenticated);
     }
 
     #[tokio::test]
@@ -338,6 +415,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,
@@ -392,6 +470,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,
@@ -428,6 +507,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,
@@ -468,6 +548,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             false,
@@ -509,6 +590,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,
@@ -550,6 +632,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,
@@ -599,6 +682,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,
@@ -652,6 +736,7 @@ mod tests {
         let poll_loop = tokio::spawn(run_poll_loop(
             cp.base_url(),
             "test-node".into(),
+            TEST_NODE_TOKEN.into(),
             manager,
             None,
             true,

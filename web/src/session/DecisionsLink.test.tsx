@@ -1,16 +1,24 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TreeDecisions } from "../api/types";
-import { decision, keptMoves, noDecisions } from "../testing/fixtures";
+import {
+  testAccount,
+  decision,
+  keptMoves,
+  noDecisions,
+} from "../testing/fixtures";
 import { DecisionsLink } from "./DecisionsLink";
 
 function renderLink(decisions: TreeDecisions) {
   return render(
-    <MemoryRouter>
-      <DecisionsLink rootId="root" decisions={decisions} />
-    </MemoryRouter>,
+    <AccountContext value={testAccount}>
+      <MemoryRouter>
+        <DecisionsLink rootId="root" decisions={decisions} />
+      </MemoryRouter>
+    </AccountContext>,
   );
 }
 
@@ -26,7 +34,7 @@ describe("DecisionsLink", () => {
     });
 
     const link = screen.getByRole("link");
-    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+    expect(link.getAttribute("href")).toBe("/t/team-1/work/s/root/decisions");
     expect(link.textContent).toBe(
       "2 decisions need you · 1 settled All decisions ›",
     );

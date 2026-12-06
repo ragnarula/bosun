@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AccountContext } from "../account/account";
 import type { CrewView, Item } from "../api/types";
-import { member, noDecisions } from "../testing/fixtures";
+import { member, noDecisions, testAccount } from "../testing/fixtures";
 import { Thread } from "./Thread";
 
 vi.mock("mermaid", () => ({
@@ -53,6 +55,44 @@ afterEach(() => {
 });
 
 describe("Thread", () => {
+  it("shows a missing key error with a link to Setup, Keys", () => {
+    render(
+      <AccountContext value={testAccount}>
+        <MemoryRouter>
+          <Thread
+            crew={crewOf([
+              item("1", "root", {
+                type: "error",
+                code: "provider_key_missing",
+                text: "This team has no key for anthropic.",
+              }),
+            ])}
+            live={{}}
+            memberId="root"
+          />
+        </MemoryRouter>
+      </AccountContext>,
+    );
+
+    expect(screen.getByRole("alert").textContent).toContain(
+      "This team has no key for anthropic.",
+    );
+    expect(
+      screen
+        .getByRole("link", { name: "Open Setup, Keys" })
+        .getAttribute("href"),
+    ).toBe("/t/team-1/setup#setup-keys");
+  });
+
+  it("shows another error without the Setup link", () => {
+    renderThread([
+      item("1", "root", { type: "error", code: "other", text: "It failed." }),
+    ]);
+
+    expect(screen.getByRole("alert").textContent).toBe("It failed.");
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
   it("shows the reader's message and the lead's Markdown", () => {
     renderThread([
       item("1", "root", { type: "received", text: "Fix #188." }),

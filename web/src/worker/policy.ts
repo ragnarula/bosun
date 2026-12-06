@@ -14,8 +14,12 @@ export interface Notice {
 // The same paths as `uses_path` in `crates/bosun-control/src/ui.rs`. Any
 // other path, such as the API, a stream or the MCP OAuth callback, behaves
 // as if no worker existed.
+// The API, `/api/v1/me` and the sign-in routes `/api/v1/auth/*` included, is
+// never answered from a kept copy.
 const BUILT_FILES = ["/assets/", "/icons/"];
 const ROUTES = Object.values(roots);
+// The page sends a path with no team to the user's first team.
+const HOME = "/";
 
 /** Whether the worker answers a request: a read of the front end's page, a
  * file of its build, or a client-side route, on its own origin. `shell` is
@@ -43,15 +47,16 @@ export function keptCopyAnswers(answer: { status: number } | null): boolean {
   return answer === null || answer.status >= 500;
 }
 
-/** `url` as a path on `origin`, or Work when it names another origin. */
+/** `url` as a path on `origin`, or the home page when it names another
+ * origin. */
 export function openPath(url: string, origin: string): string {
   let resolved: URL;
   try {
     resolved = new URL(url, origin);
   } catch {
-    return roots.work;
+    return HOME;
   }
-  if (resolved.origin !== origin) return roots.work;
+  if (resolved.origin !== origin) return HOME;
   return resolved.pathname + resolved.search + resolved.hash;
 }
 
@@ -62,7 +67,7 @@ export function noticeOf(text: string | undefined, origin: string): Notice {
     title: "Bosun",
     body: text ?? "",
     tag: "bosun",
-    url: roots.work,
+    url: HOME,
   };
   let read: unknown;
   try {
@@ -78,6 +83,6 @@ export function noticeOf(text: string | undefined, origin: string): Notice {
     title: field(title, fallback.title),
     body: field(body, ""),
     tag: field(tag, fallback.tag),
-    url: openPath(field(url, roots.work), origin),
+    url: openPath(field(url, HOME), origin),
   };
 }

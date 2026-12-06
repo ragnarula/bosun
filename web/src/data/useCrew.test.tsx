@@ -1,15 +1,23 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CrewView } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { FakeEventSource } from "../testing/fakeEventSource";
-import { member, testPlatform, noDecisions } from "../testing/fixtures";
+import {
+  testAccount,
+  member,
+  testPlatform,
+  noDecisions,
+} from "../testing/fixtures";
 import { useCrew } from "./useCrew";
 
 const wrapper = ({ children }: { children: ReactNode }) => (
-  <PlatformContext value={testPlatform}>{children}</PlatformContext>
+  <PlatformContext value={testPlatform}>
+    <AccountContext value={testAccount}>{children}</AccountContext>
+  </PlatformContext>
 );
 
 const view: CrewView = {
@@ -36,7 +44,9 @@ describe("useCrew", () => {
   it("opens the crew stream of the session and applies its frames", () => {
     const { result } = renderHook(() => useCrew("s 1"), { wrapper });
     const source = FakeEventSource.last();
-    expect(source.url).toBe("http://cp.test/api/v1/sessions/s%201/crew/stream");
+    expect(source.url).toBe(
+      "http://cp.test/api/v1/teams/team-1/sessions/s%201/crew/stream",
+    );
 
     act(() => source.emit("snapshot", JSON.stringify(view)));
     act(() => source.emit("delta", '{"member":"root","text":"Hi"}'));

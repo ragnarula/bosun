@@ -27,7 +27,8 @@ export default defineConfig({
         name: "Bosun",
         short_name: "Bosun",
         description: "Send software work to AI agents on machines you own.",
-        start_url: "/work",
+        // The page opens the user's first team.
+        start_url: "/",
         scope: "/",
         display: "standalone",
         background_color: BACKGROUND,

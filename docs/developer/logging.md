@@ -38,11 +38,11 @@ Put `#[instrument]` on **boundaries**:
 
 Do not put it on internal helpers already running inside an instrumented span, on trivial utilities, or on getters and formatters.
 
-Skip arguments that are large or sensitive, since every field appears in the span:
+Use `skip_all` and record ids only, such as `team_id`, `user_id` and `session_id`. Any argument not skipped is recorded with `Debug`, and a request body or a path can hold a prompt, a message or a secret:
 
 ```rust
-#[instrument(skip(template))]
-async fn spawn_session(node: &str, repo: &str, template: &ConfigTemplate) -> Result<Session, Error> { }
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
+async fn add_message(caller: Caller, ApiPath(IdPath { id }): ApiPath<IdPath<String>>, ApiJson(req): ApiJson<AddMessageRequest>) -> Result<StatusCode, ApiError> { }
 
 #[instrument(skip_all)]
 async fn forward_bytes(stream: TcpStream, target: SocketAddr) -> Result<(), Error> { }
@@ -66,6 +66,10 @@ Call `bosun_common::telemetry::setup_logging` once at startup:
 setup_logging(cli.log_filter.as_deref())?;
 ```
 
+Logs go to stderr, so a command's output on stdout stays apart from them.
+
 Three sources set the filter, and the first one present wins: the `--log-filter` value passed above, then `RUST_LOG`, then `info`. A filter replaces the configured default rather than extending it.
+
+`tokio_postgres` stays at `info` unless the filter names it, because at `debug` it logs each statement's parameters, which hold prompts, messages and sealed values.
 
 To set a filter when running a binary, see [workflows/local-development.md](./workflows/local-development.md).

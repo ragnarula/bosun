@@ -1,7 +1,7 @@
+import { usePaths } from "../account/account";
 import { Link } from "react-router";
 import type { SinceYouLeft, TreeCard } from "../api/types";
 import { ago } from "../data/duration";
-import { paths } from "../routes";
 import styles from "./SinceYouLeft.module.css";
 
 /** What changed since the reader last left the Work list, with a link to the
@@ -16,6 +16,7 @@ export function SinceYouLeftCard({
   trees: TreeCard[] | undefined;
   now: number;
 }) {
+  const paths = usePaths();
   if (since?.seen_at_ms == null) return null;
   const { finished, need_you, decisions_alone, cost } = since;
   if (finished + need_you + decisions_alone === 0 && cost === 0) return null;

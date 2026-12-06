@@ -1,3 +1,5 @@
+import type { ApiClient } from "../api/client";
+
 /** Strings the front end keeps on this device between visits. A value that
  * cannot be read is `null`, and a write that cannot be made is dropped. */
 export interface PlatformStorage {
@@ -30,7 +32,9 @@ export interface Platform {
   /** The control plane's origin, with no trailing path. */
   apiBase(): string;
   storage: PlatformStorage;
-  notifications: PlatformNotifications;
+  /** Push notifications on this device, sent through `api`, a team's
+   * routes, and `outsideTeam`, the routes outside a team. */
+  notifications(api: ApiClient, outsideTeam: ApiClient): PlatformNotifications;
   /** Asks the reader to confirm `text`, and says whether they did. */
   confirm(text: string): boolean;
   /** Shows the page at `url`, such as a server's sign-in page. */

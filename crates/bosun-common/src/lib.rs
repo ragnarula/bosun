@@ -6,6 +6,7 @@ pub mod edits;
 pub mod error;
 pub mod git_state;
 pub mod mcp;
+pub mod seal;
 pub mod secrets;
 pub mod session;
 pub mod skills;

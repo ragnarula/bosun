@@ -14,7 +14,7 @@ import type { SinceYouLeft } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { FakeEventSource } from "../testing/fakeEventSource";
 import { json, stubFetch, type Call } from "../testing/fakeFetch";
-import { member, testPlatform, tree } from "../testing/fixtures";
+import { member, testMe, testPlatform, tree } from "../testing/fixtures";
 
 const asks = tree(
   member("asks", {
@@ -43,6 +43,7 @@ const since: SinceYouLeft = {
 let calls: Call[];
 
 function answer(call: Call) {
+  if (call.path === "/me") return json(testMe);
   if (call.method === "PUT") return json({ seen_at_ms: Date.now() });
   if (call.path === "/trees") {
     // A body that never ends keeps this search loading.
@@ -53,14 +54,16 @@ function answer(call: Call) {
   return json([]);
 }
 
-function renderWork() {
+/** Renders Work and waits for the shell, which shows once `/me` answers. */
+async function renderWork() {
   render(
     <PlatformContext value={testPlatform}>
-      <MemoryRouter initialEntries={["/work"]}>
+      <MemoryRouter initialEntries={["/t/team-1/work"]}>
         <App />
       </MemoryRouter>
     </PlatformContext>,
   );
+  await screen.findByRole("main");
 }
 
 function inMain() {
@@ -85,7 +88,7 @@ afterEach(() => {
 
 describe("WorkScreen", () => {
   it("counts each group on its chip and shows only the chosen group", async () => {
-    renderWork();
+    await renderWork();
 
     const chips = await screen.findByRole("group", { name: "Filter work" });
     expect(
@@ -112,7 +115,7 @@ describe("WorkScreen", () => {
   });
 
   it("asks the control plane for the trees that match the search", async () => {
-    renderWork();
+    await renderWork();
     await inMain().findByRole("link", { name: /Upgrade axum/ });
 
     fireEvent.change(
@@ -131,7 +134,7 @@ describe("WorkScreen", () => {
   });
 
   it("says when no work matches", async () => {
-    renderWork();
+    await renderWork();
     await screen.findByRole("group", { name: "Filter work" });
 
     fireEvent.change(
@@ -144,14 +147,14 @@ describe("WorkScreen", () => {
   });
 
   it("shows the Since you left card", async () => {
-    renderWork();
+    await renderWork();
 
     const card = await screen.findByRole("region", { name: "Since you left" });
     expect(within(card).getByText("$0.50")).toBeTruthy();
   });
 
   it("tells the control plane when the reader leaves the Work list", async () => {
-    renderWork();
+    await renderWork();
 
     fireEvent.click(
       await inMain().findByRole("link", { name: /Upgrade axum/ }),
@@ -165,7 +168,7 @@ describe("WorkScreen", () => {
   });
 
   it("names the rule that parks a tree", async () => {
-    renderWork();
+    await renderWork();
 
     expect(
       await inMain().findByRole("heading", {
@@ -175,7 +178,7 @@ describe("WorkScreen", () => {
   });
 
   it("keeps the previous result while a new search loads", async () => {
-    renderWork();
+    await renderWork();
     await inMain().findByRole("link", { name: /Upgrade axum/ });
     const searchbox = screen.getByRole("searchbox", {
       name: "Search all work",
@@ -197,7 +200,7 @@ describe("WorkScreen", () => {
   });
 
   it("tells the control plane when the page is hidden while the Work list shows", async () => {
-    renderWork();
+    await renderWork();
     await inMain().findByRole("link", { name: /Upgrade axum/ });
 
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");

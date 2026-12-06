@@ -53,3 +53,7 @@ The control plane is the single distributor of updates. It serves only its own v
 - The control plane must distribute a version other than its own — for example a fleet operating on a mixed-version rollout.
 - Artifacts must be signed end to end rather than verified by sha256 plus a `--version` match.
 - Multiple users or untrusted nodes require the control plane to authenticate update commands.
+
+## Notes
+
+- 2026-12-05: The CLI no longer demands node updates; `bosun update` updates only the CLI. Setup, Machines in the web front end sends a node update through `POST /api/v1/teams/{team}/nodes/{name}/update`, which also takes `force`. The CLI reads the control plane's version from `GET /api/v1/schema.json`, which needs no sign-in.

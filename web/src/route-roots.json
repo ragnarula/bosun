@@ -1,1 +1,7 @@
-{ "work": "/work", "setup": "/setup" }
+{
+  "team": "/t",
+  "work": "/work",
+  "setup": "/setup",
+  "signin": "/signin",
+  "invite": "/invite"
+}

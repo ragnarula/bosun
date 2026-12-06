@@ -1,11 +1,12 @@
+import { usePaths } from "../account/account";
 import { NavLink } from "react-router";
 import type { TreeCard } from "../api/types";
-import { paths } from "../routes";
 import { SetupIcon, WorkIcon } from "./icons";
 import styles from "./TabBar.module.css";
 
 /** The phone's two places, with how many trees need the reader on Work. */
 export function TabBar({ trees }: { trees: TreeCard[] | undefined }) {
+  const paths = usePaths();
   const needYou =
     trees?.filter((tree) => tree.group === "needs_you").length ?? 0;
   return (

@@ -33,6 +33,7 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::rt::TokioIo;
 use rustls::ClientConfig;
 use serde_json::Value;
+use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tower_service::Service as _;
@@ -41,6 +42,7 @@ use tracing::error;
 use tracing::warn;
 
 use crate::manager::NodeManager;
+use crate::node_token::Unauthenticated;
 
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
@@ -54,19 +56,22 @@ static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// failure the connection is re-established after a short delay; the node's
 /// sessions keep their executors, so a reconnect restores every session's
 /// tool calls at once. Runs until the node exits, independent of how many
-/// sessions the node hosts.
+/// sessions the node hosts, or until the control plane does not accept
+/// `node_token`.
 pub async fn run_node_tunnel(
     cp_url: String,
     node_name: String,
+    node_token: String,
     manager: Arc<NodeManager>,
     tls_config: Option<Arc<ClientConfig>>,
-) {
+) -> Unauthenticated {
     loop {
-        match connect_tunnel(&cp_url, &node_name, tls_config.clone()).await {
+        match connect_tunnel(&cp_url, &node_name, &node_token, tls_config.clone()).await {
             Ok(stream) => {
                 let (tunnel, opens) = Tunnel::new(stream);
                 relay_tunnel(tunnel, opens, manager.clone()).await;
             }
+            Err(TunnelConnectError::Unauthenticated) => return Unauthenticated,
             Err(error) => {
                 warn!(
                     node = %node_name,
@@ -445,11 +450,20 @@ fn preview(text: &str) -> String {
     out
 }
 
+#[derive(Debug, Error)]
+enum TunnelConnectError {
+    #[error("the control plane does not accept the node token")]
+    Unauthenticated,
+    #[error("internal error")]
+    Internal(#[from] anyhow::Error),
+}
+
 async fn connect_tunnel(
     cp_url: &str,
     node_name: &str,
+    node_token: &str,
     tls_config: Option<Arc<ClientConfig>>,
-) -> anyhow::Result<TokioIo<Upgraded>> {
+) -> Result<TokioIo<Upgraded>, TunnelConnectError> {
     let mut connector = match tls_config {
         Some(config) => HttpsConnectorBuilder::new()
             .with_tls_config((*config).clone())
@@ -490,6 +504,7 @@ async fn connect_tunnel(
         .method("GET")
         .uri(format!("/node/v1/tunnel/{node_name}"))
         .header(header::HOST, authority.as_str())
+        .header(header::AUTHORIZATION, format!("Bearer {node_token}"))
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, "bosun-tunnel")
         .body(Empty::<Bytes>::new())
@@ -498,11 +513,15 @@ async fn connect_tunnel(
         .send_request(request)
         .await
         .context("failed to request the node tunnel")?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(TunnelConnectError::Unauthenticated);
+    }
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        anyhow::bail!(
+        return Err(anyhow::anyhow!(
             "the control plane refused the node tunnel: {}",
             response.status()
-        );
+        )
+        .into());
     }
     let upgraded = hyper::upgrade::on(response)
         .await
@@ -1287,6 +1306,54 @@ mod tests {
             && upgrade.eq_ignore_ascii_case("bosun-tunnel")
     }
 
+    /// The tunnel request carries the node token, and a control plane that
+    /// does not accept it ends the tunnel task instead of a reconnect.
+    #[tokio::test]
+    async fn an_unauthenticated_answer_ends_the_tunnel_task() {
+        let authorization: Arc<Mutex<Option<String>>> = Arc::default();
+        let seen = authorization.clone();
+        let app = Router::new().route(
+            "/node/v1/tunnel/{node}",
+            get(move |request: Request<Body>| {
+                let seen = seen.clone();
+                async move {
+                    *seen.lock().unwrap() = request
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let root = tempdir().unwrap();
+        let manager = manager_with(root.path(), &[]).await;
+
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_node_tunnel(
+                format!("http://{addr}"),
+                "node-1".into(),
+                "node-token".into(),
+                manager,
+                None,
+            ),
+        )
+        .await
+        .expect("the tunnel task must end on unauthenticated");
+
+        assert_eq!(ended, Unauthenticated);
+        assert_eq!(
+            authorization.lock().unwrap().as_deref(),
+            Some("Bearer node-token")
+        );
+    }
+
     /// A dropped tunnel does not touch the sessions' executors: the node
     /// reconnects its one tunnel and tool calls reach the sessions again over
     /// it.
@@ -1299,7 +1366,13 @@ mod tests {
             .unwrap();
         let (state, addr) = fake_control_plane(FirstTunnelAction::Drop).await;
         let base = format!("http://127.0.0.1:{}", addr.port());
-        let task = tokio::spawn(run_node_tunnel(base, "node-1".into(), manager, None));
+        let task = tokio::spawn(run_node_tunnel(
+            base,
+            "node-1".into(),
+            "node-token".into(),
+            manager,
+            None,
+        ));
 
         wait_until("the node to reconnect after the drop", || {
             state.connections.load(Ordering::SeqCst) >= 2 && state.latest.lock().unwrap().is_some()
@@ -1339,7 +1412,13 @@ mod tests {
             .unwrap();
         let (state, addr) = fake_control_plane(FirstTunnelAction::Violate).await;
         let base = format!("http://127.0.0.1:{}", addr.port());
-        let task = tokio::spawn(run_node_tunnel(base, "node-1".into(), manager, None));
+        let task = tokio::spawn(run_node_tunnel(
+            base,
+            "node-1".into(),
+            "node-token".into(),
+            manager,
+            None,
+        ));
 
         wait_until("the node to reconnect after the violation", || {
             state.connections.load(Ordering::SeqCst) >= 2 && state.latest.lock().unwrap().is_some()

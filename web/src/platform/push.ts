@@ -30,14 +30,17 @@ export interface PushDevice {
 
 const SUBSCRIPTIONS = "/push/subscriptions";
 
-/** Push notifications through the control plane's push routes. `device` is
+/** Push notifications through the control plane's push routes: the
+ * subscriptions of `api`'s team, and the key outside a team. A subscription
+ * belongs to the user, so any of the user's teams keeps it. `device` is
  * `null` where the device cannot receive push. */
 export function createNotifications(
   api: ApiClient,
+  outsideTeam: ApiClient,
   device: PushDevice | null,
 ): PlatformNotifications {
   async function key(): Promise<Uint8Array<ArrayBuffer>> {
-    const { public_key } = await api.get<PushPublicKey>("/push/key");
+    const { public_key } = await outsideTeam.get<PushPublicKey>("/push/key");
     return bytesOf(public_key);
   }
 

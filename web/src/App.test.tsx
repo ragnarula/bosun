@@ -8,7 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { PlatformContext } from "./platform/context";
@@ -21,27 +21,49 @@ import {
   member,
   noDecisions,
   sessionChanges,
+  testMe,
   testPlatform,
   tree,
 } from "./testing/fixtures";
+
+function ShownLocation() {
+  return <output data-testid="location">{useLocation().pathname}</output>;
+}
+
+/** The path the router shows. */
+function location(): string | null {
+  return screen.getByTestId("location").textContent;
+}
 
 function renderAt(path: string, platform: Platform = testPlatform) {
   render(
     <PlatformContext value={platform}>
       <MemoryRouter initialEntries={[path]}>
         <App />
+        <ShownLocation />
       </MemoryRouter>
     </PlatformContext>,
   );
 }
 
+/** Answers `/me` with the test user, and every other route with `body`. */
+function signedIn(body: (path: string) => unknown = emptyLists) {
+  return vi.fn(async (url: string) => {
+    const path = new URL(url).pathname;
+    return Response.json(path === "/api/v1/me" ? testMe : body(path));
+  });
+}
+
+/** No rows for each route: the keys route answers an object, the others a
+ * list. */
+function emptyLists(path: string): unknown {
+  return path.endsWith("/keys") ? { providers: [], keys: [] } : [];
+}
+
 beforeEach(() => {
   FakeEventSource.created = [];
   vi.stubGlobal("EventSource", FakeEventSource);
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => new Response("[]", { status: 200 })),
-  );
+  vi.stubGlobal("fetch", signedIn());
 });
 
 afterEach(() => {
@@ -51,16 +73,47 @@ afterEach(() => {
 
 describe("App", () => {
   it.each([
-    ["/", "Work"],
-    ["/work", "Work"],
-    ["/work/s/abc", "Session"],
-    ["/work/s/abc/decisions", "Decisions"],
-    ["/work/s/abc/edits", "Edits"],
-    ["/setup", "Setup"],
-    ["/elsewhere", "Work"],
-  ])("shows the screen of %s", (path, title) => {
+    ["/t/team-1/work", "Work"],
+    ["/t/team-1/work/s/abc", "Session"],
+    ["/t/team-1/work/s/abc/decisions", "Decisions"],
+    ["/t/team-1/work/s/abc/edits", "Edits"],
+    ["/t/team-1/setup", "Setup"],
+  ])("shows the screen of %s", async (path, title) => {
     renderAt(path);
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(title);
+    expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe(
+      title,
+    );
+  });
+
+  it.each([
+    ["/", "/t/team-1/work"],
+    ["/elsewhere", "/t/team-1/work"],
+    ["/t/team-1/elsewhere", "/t/team-1/work"],
+    ["/work", "/t/team-1/work"],
+    ["/work/s/abc/edits", "/t/team-1/work/s/abc/edits"],
+    ["/setup", "/t/team-1/setup"],
+  ])("opens %s in the personal team at %s", async (path, opened) => {
+    renderAt(path);
+    await screen.findByRole("heading", { level: 1 });
+    expect(location()).toBe(opened);
+  });
+
+  it("calls the routes of the team the URL names", async () => {
+    renderAt("/t/team-2/work");
+    await screen.findByRole("heading", { level: 1, name: "Work" });
+    const urls = vi.mocked(fetch).mock.calls.map(([url]) => String(url));
+    expect(urls).toContain("http://cp.test/api/v1/teams/team-2/trees");
+    expect(urls.some((url) => url.includes("/teams/team-1/"))).toBe(false);
+  });
+
+  it("says when the URL names a team the user is not in", async () => {
+    renderAt("/t/team-9/work");
+    expect(
+      await screen.findByRole("heading", { name: "Team not found" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("link", { name: "Open Ada" }).getAttribute("href"),
+    ).toBe("/t/team-1/work");
   });
 });
 
@@ -81,14 +134,10 @@ describe("the app badge", () => {
     ];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) =>
-        new URL(url).pathname === "/api/v1/trees"
-          ? new Response(JSON.stringify(trees), { status: 200 })
-          : new Response("[]", { status: 200 }),
-      ),
+      signedIn((path) => (path === "/api/v1/teams/team-1/trees" ? trees : [])),
     );
     const badges: number[] = [];
-    renderAt("/work", {
+    renderAt("/t/team-1/work", {
       ...testPlatform,
       setBadge: (count) => void badges.push(count),
     });
@@ -125,6 +174,7 @@ describe("the open tree's changes", () => {
 
   function stubServer() {
     return stubFetch((call) => {
+      if (call.path === "/me") return json(testMe);
       if (call.path === "/trees") return json([tree(a), tree(b)]);
       if (call.path === "/sessions/a/changes") return json(changes.a);
       if (call.path === "/sessions/b/changes") return json(changes.b);
@@ -139,7 +189,7 @@ describe("the open tree's changes", () => {
 
   it("are read once for the header, the sidebar and Edits, which asks for a fresh read", async () => {
     const calls = stubServer();
-    renderAt("/work/s/a/edits");
+    renderAt("/t/team-1/work/s/a/edits");
     // The trees answer before the crew's snapshot, as on a direct load.
     await sidebarRow(/Build the service/);
     act(() => FakeEventSource.last().emit("snapshot", crewOf(a)));
@@ -147,7 +197,7 @@ describe("the open tree's changes", () => {
     const header = await screen.findByRole("link", {
       name: "+694 −0 in 2 files",
     });
-    expect(header.getAttribute("href")).toBe("/work/s/a/edits");
+    expect(header.getAttribute("href")).toBe("/t/team-1/work/s/a/edits");
     const sidebar = screen.getByRole("navigation", { name: "Sessions" });
     expect(
       within(sidebar).getByRole("button", { name: /Edits \+694 −0/ }),
@@ -165,7 +215,7 @@ describe("the open tree's changes", () => {
 
   it("are read once for each tree the reader moves between", async () => {
     const calls = stubServer();
-    renderAt("/work/s/a");
+    renderAt("/t/team-1/work/s/a");
     await sidebarRow(/Build the service/);
     act(() => FakeEventSource.last().emit("snapshot", crewOf(a)));
     await screen.findByRole("link", { name: "+694 −0 in 2 files" });

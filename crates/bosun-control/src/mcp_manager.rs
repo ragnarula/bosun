@@ -32,14 +32,14 @@ use anyhow::Context;
 use bosun_agent::agent_loop::McpAvailability;
 use bosun_agent::agent_loop::McpCallError;
 use bosun_agent::agent_loop::McpConnections;
-use bosun_agent::config::resolve_api_key;
 use bosun_common::error::ErrorExt;
 use bosun_common::mcp::McpAuth;
 use bosun_common::mcp::McpCallOutcome;
 use bosun_common::mcp::McpServerSecret;
 use bosun_common::mcp::McpTool;
 use bosun_common::tool::ToolDelta;
-use bosun_store::store::Store;
+use bosun_store::team_store::TeamId;
+use bosun_store::team_store::TeamStore;
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
@@ -56,6 +56,7 @@ use crate::mcp_client::McpClientError;
 use crate::mcp_client::McpToolList;
 use crate::mcp_client::ServerEra;
 use crate::mcp_oauth::McpOAuthContext;
+use crate::mcp_oauth::stored_credential;
 use crate::mcp_oauth::union_scopes;
 
 /// How long the manager waits after a failed connect before trying again; the
@@ -85,18 +86,60 @@ const LISTEN_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// that stops answering must fail the call with a reason rather than hold it.
 const STEP_UP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// One `McpManager` per team, so each team's servers connect with that
+/// team's stored credentials and a server name is unique only within its
+/// team. The loops and the routes ask it for their team's manager.
+pub struct McpManagers {
+    oauth: McpOAuthContext,
+    client: reqwest::Client,
+    teams: RwLock<HashMap<TeamId, McpManager>>,
+}
+
+impl McpManagers {
+    pub fn new(oauth: McpOAuthContext, client: reqwest::Client) -> Self {
+        Self {
+            oauth,
+            client,
+            teams: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// The manager of the store's team, made on first use. It shares its
+    /// connections with every other manager this returns for the team.
+    pub fn for_team(&self, store: &TeamStore) -> McpManager {
+        if let Some(manager) = self.teams.read().unwrap().get(store.team_id()) {
+            return manager.clone();
+        }
+        self.teams
+            .write()
+            .unwrap()
+            .entry(store.team_id().clone())
+            .or_insert_with(|| {
+                McpManager::new(store.clone(), self.oauth.clone(), self.client.clone())
+            })
+            .clone()
+    }
+
+    /// Starts the enabled servers of each team.
+    pub async fn start(&self, stores: &[TeamStore]) {
+        for store in stores {
+            self.for_team(store).start().await;
+        }
+    }
+}
+
 /// One connection per enabled server, plus the manual retry. Cloning shares
 /// the same connections.
 #[derive(Clone)]
 pub struct McpManager {
-    store: Store,
+    store: TeamStore,
     oauth: McpOAuthContext,
     client: reqwest::Client,
     slots: Arc<RwLock<HashMap<String, Arc<ServerSlot>>>>,
 }
 
 impl McpManager {
-    pub fn new(store: Store, oauth: McpOAuthContext, client: reqwest::Client) -> Self {
+    pub fn new(store: TeamStore, oauth: McpOAuthContext, client: reqwest::Client) -> Self {
         Self {
             store,
             oauth,
@@ -180,7 +223,11 @@ impl McpManager {
     pub async fn reauthorize_url(&self, name: &str) -> Option<String> {
         let slot = self.slot(name)?;
         let offered = slot.step_up()?;
-        match self.oauth.pending_authorize(name).await {
+        match self
+            .oauth
+            .pending_authorize(self.store.team_id(), name)
+            .await
+        {
             // Another flow replaced the one this URL names, which a fresh
             // authorize request does. The live flow's URL is the one the
             // operator must visit.
@@ -305,13 +352,13 @@ impl McpManager {
         let token = match server.auth {
             McpAuth::None => None,
             McpAuth::Bearer => match server.bearer_token.as_deref().filter(|t| !t.is_empty()) {
-                Some(token) => Some(resolve_api_key(token)?),
+                Some(token) => Some(stored_credential("bearer_token", token)?.to_string()),
                 None => None,
             },
             McpAuth::OAuth => {
                 if token_expired(expires_at_secs) {
                     self.oauth
-                        .refresh_mcp_token(name)
+                        .refresh_mcp_token(&self.store, name)
                         .await
                         .context("failed to refresh the OAuth token")?;
                     server = self.row(name).await?;
@@ -333,7 +380,7 @@ impl McpManager {
             anyhow::bail!("the server rejected the stored credential");
         }
         self.oauth
-            .refresh_mcp_token(name)
+            .refresh_mcp_token(&self.store, name)
             .await
             .context("failed to refresh the OAuth token")?;
         Ok(())
@@ -406,7 +453,11 @@ impl McpManager {
             server.oauth_scope.as_deref().unwrap_or(""),
             challenge_scope.unwrap_or(""),
         );
-        if let Some(live) = self.oauth.pending_authorize(name).await {
+        if let Some(live) = self
+            .oauth
+            .pending_authorize(self.store.team_id(), name)
+            .await
+        {
             // A live flow wins over the newer challenge's scope: dropping a
             // flow the operator is part-way through in the browser is worse
             // than answering the newer challenge with the older flow's
@@ -423,10 +474,14 @@ impl McpManager {
         // advertises.
         let started = tokio::time::timeout(STEP_UP_TIMEOUT, async {
             match union.is_empty() {
-                true => self.oauth.start_authorization(&server).await,
+                true => {
+                    self.oauth
+                        .start_authorization(self.store.team_id(), &server)
+                        .await
+                }
                 false => {
                     self.oauth
-                        .reauthorize_with_scopes(&server, challenge_scope)
+                        .reauthorize_with_scopes(self.store.team_id(), &server, challenge_scope)
                         .await
                 }
             }
@@ -437,7 +492,7 @@ impl McpManager {
                 slot.remember_step_up(url, from_call);
                 // The line names the scopes of the flow just started, which
                 // the advertised scopes can widen past the union computed here.
-                let scope = match self.oauth.pending_authorize(name).await {
+                let scope = match self.oauth.pending_authorize(self.store.team_id(), name).await {
                     Some(live) => live.scope,
                     None => union,
                 };
@@ -502,7 +557,7 @@ impl McpManager {
                 .mark_down(name, slot, "the server rejected the stored credential")
                 .await);
         }
-        if let Err(error) = self.oauth.refresh_mcp_token(name).await {
+        if let Err(error) = self.oauth.refresh_mcp_token(&self.store, name).await {
             return Err(self.mark_down(name, slot, &error.display_chain()).await);
         }
         self.reconnect(name, slot, rejected).await
@@ -982,7 +1037,11 @@ async fn serve_connection(
     // missing scope is still refused until the operator authorizes it. A
     // step-up a connect asked for is done, because the server answered.
     let call_step_up = slot.step_up().is_some_and(|step_up| step_up.from_call)
-        && manager.oauth.pending_authorize(name).await.is_some();
+        && manager
+            .oauth
+            .pending_authorize(manager.store.team_id(), name)
+            .await
+            .is_some();
     if !call_step_up {
         slot.clear_step_up();
         manager.clear_failure(name).await;
@@ -1082,9 +1141,11 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use bosun_store::testing::TestStore;
+    use bosun_store::testing::test_master_key;
+    use bosun_store::testing::test_store;
     use bosun_test_support::wait_for;
     use serde_json::json;
-    use tempfile::tempdir;
 
     use super::*;
     use crate::mcp_oauth::OAuthCallbackQuery;
@@ -1104,7 +1165,7 @@ mod tests {
     /// A manager over `store`. The HTTP client times out, so a stub that stops
     /// answering fails its test instead of hanging it. The OAuth context
     /// carries a redirect URI, which a step-up flow needs to start.
-    fn manager(store: &Store) -> McpManager {
+    fn manager(store: &TeamStore) -> McpManager {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -1113,7 +1174,6 @@ mod tests {
             store.clone(),
             McpOAuthContext::new(
                 client.clone(),
-                store.clone(),
                 Some("https://control.example/mcp/oauth/callback".to_string()),
             ),
             client,
@@ -1121,7 +1181,7 @@ mod tests {
     }
 
     /// One enabled, credential-free server row pointing at `url`.
-    async fn insert_server(store: &Store, name: &str, url: &str) {
+    async fn insert_server(store: &TeamStore, name: &str, url: &str) {
         let server = McpServerSecret {
             name: name.to_string(),
             url: url.to_string(),
@@ -1142,15 +1202,15 @@ mod tests {
     }
 
     /// A store with one enabled, credential-free server row pointing at `url`.
-    async fn store_with_server(dir: &tempfile::TempDir, name: &str, url: &str) -> Store {
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    async fn store_with_server(name: &str, url: &str) -> TestStore {
+        let store = test_store().await;
         insert_server(&store, name, url).await;
         store
     }
 
     /// One enabled OAuth server row: the stored token is not expired, so a
     /// connect uses it rather than refreshing first.
-    async fn insert_oauth_server(store: &Store, name: &str, url: &str) {
+    async fn insert_oauth_server(store: &TeamStore, name: &str, url: &str) {
         let server = McpServerSecret {
             name: name.to_string(),
             url: url.to_string(),
@@ -1171,8 +1231,8 @@ mod tests {
     }
 
     /// A store with one enabled OAuth server row pointing at `url`.
-    async fn store_with_oauth_server(dir: &tempfile::TempDir, name: &str, url: &str) -> Store {
-        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    async fn store_with_oauth_server(name: &str, url: &str) -> TestStore {
+        let store = test_store().await;
         insert_oauth_server(&store, name, url).await;
         store
     }
@@ -1234,15 +1294,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_teams_servers_with_one_name_connect_separately() {
+        let url_a = stub_endpoint(
+            |request| modern_reply(request, &["echo_a"], 60_000),
+            empty_log(),
+        )
+        .await;
+        let url_b = stub_endpoint(
+            |request| modern_reply(request, &["echo_b"], 60_000),
+            empty_log(),
+        )
+        .await;
+        let store_a = store_with_server("srv", &url_a).await;
+        let team_b = TeamId::trusted("team-b".to_string()).unwrap();
+        bosun_store::team_store::Directory::new(store_a.database.pool.clone())
+            .ensure_team(&team_b, "B")
+            .await
+            .unwrap();
+        let store_b =
+            TeamStore::for_team(store_a.database.pool.clone(), &test_master_key(), team_b);
+        insert_server(&store_b, "srv", &url_b).await;
+        let managers = McpManagers::new(
+            McpOAuthContext::new(reqwest::Client::new(), None),
+            reqwest::Client::new(),
+        );
+
+        managers
+            .start(&[store_a.store.clone(), store_b.clone()])
+            .await;
+
+        for (store, tool) in [(&store_a.store, "echo_a"), (&store_b, "echo_b")] {
+            wait_for("each team's own tools", || {
+                let manager = managers.for_team(store);
+                async move { cached_names(&manager, "srv") == [tool.to_string()] }
+            })
+            .await;
+        }
+        managers.for_team(&store_a).stop("srv");
+        assert!(!managers.for_team(&store_a).is_running("srv"));
+        assert!(
+            managers.for_team(&store_b).is_running("srv"),
+            "stopping team A's server leaves team B's"
+        );
+    }
+
+    #[tokio::test]
     async fn a_modern_server_connects_and_caches_its_tools() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -1263,7 +1367,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_tool_list_is_served_from_the_cache_while_its_ttl_holds() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         // A minute of TTL outlives the reads below, so the manager must not
         // list again.
@@ -1272,7 +1375,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         manager.connect("srv").await;
         wait_for("the server's tools", || {
@@ -1292,7 +1395,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_legacy_server_connects_through_the_initialize_handshake() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| match request.message().as_str() {
@@ -1322,7 +1424,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -1343,7 +1445,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_tools_list_changed_notification_re_lists_the_tools() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let listings = Arc::new(AtomicUsize::new(0));
         let url = stub_endpoint(
@@ -1371,7 +1472,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -1388,14 +1489,13 @@ mod tests {
 
     #[tokio::test]
     async fn one_server_failing_leaves_another_serving() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "healthy", &url).await;
+        let store = store_with_server("healthy", &url).await;
         // A second server on a port nothing listens on.
         insert_server(&store, "down", "http://127.0.0.1:1/mcp").await;
         let manager = manager(&store);
@@ -1430,14 +1530,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_server_is_not_connected() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         store.set_mcp_server_enabled("srv", false).await.unwrap();
         let manager = manager(&store);
 
@@ -1454,14 +1553,13 @@ mod tests {
 
     #[tokio::test]
     async fn start_connects_the_enabled_servers_only() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "on", &url).await;
+        let store = store_with_server("on", &url).await;
         let off_log = empty_log();
         let off_url = stub_endpoint(
             |request| modern_reply(request, &["off"], 60_000),
@@ -1486,7 +1584,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_connect_retries_with_backoff_without_a_retry() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         // The stub refuses every request until the test says it is ready, so
         // the first connect fails and only the task's own backoff can recover.
@@ -1502,7 +1599,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -1542,14 +1639,13 @@ mod tests {
 
     #[tokio::test]
     async fn connecting_a_connected_server_makes_a_new_connection() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         manager.connect("srv").await;
         wait_for("the server's tools", || {
@@ -1571,14 +1667,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_switched_off_oauth_ignores_the_stale_token_expiry() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         // The row keeps an expiry from an earlier OAuth configuration, which
         // a bearer connection must not read as its own.
         store
@@ -1596,8 +1691,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_literal_bearer_token_is_sent_as_entered() {
+        let log = empty_log();
+        let url = stub_endpoint(
+            |request| modern_reply(request, &["echo"], 60_000),
+            log.clone(),
+        )
+        .await;
+        let store = store_with_server("srv", &url).await;
+        store
+            .update_mcp_server("srv", &url, McpAuth::Bearer, Some("literal"), None, None)
+            .await
+            .unwrap();
+        let manager = manager(&store);
+
+        connected(&manager, "srv").await;
+
+        let authorizations: Vec<_> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.authorization.clone())
+            .collect();
+        assert!(!authorizations.is_empty());
+        assert!(
+            authorizations
+                .iter()
+                .all(|authorization| authorization.as_deref() == Some("Bearer literal"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_env_bearer_token_is_never_read_from_the_environment() {
+        let var = "BOSUN_TEST_MCP_STORED_ENV_BEARER";
+        unsafe {
+            std::env::set_var(var, "marker-from-env");
+        }
+        let log = empty_log();
+        let url = stub_endpoint(
+            |request| modern_reply(request, &["echo"], 60_000),
+            log.clone(),
+        )
+        .await;
+        let store = store_with_server("srv", &url).await;
+        // A row stored before the API refused the `env:` form.
+        store
+            .update_mcp_server(
+                "srv",
+                &url,
+                McpAuth::Bearer,
+                Some(&format!("env:{var}")),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let manager = manager(&store);
+
+        manager.connect("srv").await;
+
+        wait_for("the failure on the server row", || {
+            let store = store.clone();
+            async move {
+                store
+                    .get_mcp_server("srv")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last_error
+                    .is_some()
+            }
+        })
+        .await;
+        let row = store.get_mcp_server("srv").await.unwrap().unwrap();
+        let error = row.last_error.unwrap();
+        assert!(error.contains("bearer_token"), "{error}");
+        assert!(!error.contains("marker-from-env"), "{error}");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(cached_names(&manager, "srv").is_empty());
+    }
+
+    #[tokio::test]
     async fn a_tool_call_forwards_progress_to_the_session_view() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| match request.message().as_str() {
@@ -1634,7 +1809,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         manager.connect("srv").await;
         wait_for("the server's tools", || {
@@ -1662,9 +1837,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_down_server_records_its_error_and_a_retry_clears_it() {
-        let dir = tempdir().unwrap();
         // A port nothing listens on, so the first connect fails at once.
-        let store = store_with_server(&dir, "srv", "http://127.0.0.1:1/mcp").await;
+        let store = store_with_server("srv", "http://127.0.0.1:1/mcp").await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -1735,12 +1909,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_tool_list_is_listed_again() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         // A TTL far below the shortest wait between refreshes, so the cached
         // list is already due when the manager comes to look at it.
         let url = stub_endpoint(|request| modern_reply(request, &["echo"], 200), log.clone()).await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -1755,14 +1928,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_for_an_unknown_tool_is_unavailable() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let url = stub_endpoint(
             |request| modern_reply(request, &["echo"], 60_000),
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -1777,9 +1949,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_on_a_down_server_is_unavailable() {
-        let dir = tempdir().unwrap();
         // A port nothing listens on, so the server never connects.
-        let store = store_with_server(&dir, "srv", "http://127.0.0.1:1/mcp").await;
+        let store = store_with_server("srv", "http://127.0.0.1:1/mcp").await;
         let manager = manager(&store);
         manager.connect("srv").await;
         wait_for("the failure on the server row", || {
@@ -1807,7 +1978,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_connect_refreshes_a_token_the_server_rejects() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         // The stored token is "stale" and the server takes only "access", so
         // the first connect is refused and the retry needs the refresh.
@@ -1818,7 +1988,7 @@ mod tests {
             accepted,
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
 
         connected(&manager, "srv").await;
@@ -1834,7 +2004,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_refreshes_a_token_the_server_rejects_and_retries() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let accepted = Arc::new(Mutex::new("stale".to_string()));
         let (url, refreshes) = oauth_stub(
@@ -1861,7 +2030,7 @@ mod tests {
             accepted.clone(),
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -1891,7 +2060,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_reconnects_a_legacy_server_whose_session_expired() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let calls = Arc::new(AtomicUsize::new(0));
         let served = calls.clone();
@@ -1932,7 +2100,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -1949,7 +2117,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_change_stream_is_opened_again_after_it_ends() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         // The server ends the change stream at once, which is routine, and
         // names no TTL, so nothing else would re-list the tools.
@@ -1971,7 +2138,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -1988,7 +2155,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_re_list_refreshes_a_token_the_server_rejects() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let accepted = Arc::new(Mutex::new("stale".to_string()));
         let (url, refreshes) = oauth_stub(
@@ -2013,9 +2179,17 @@ mod tests {
             accepted.clone(),
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
+        // The tools are published before the change stream opens. A stream
+        // opened after the token changes is refused, and that refusal, not
+        // the listing, would make the connection again.
+        wait_for("the change stream to open", || {
+            let log = log.clone();
+            async move { method_count(&log, "subscriptions/listen") == 1 }
+        })
+        .await;
 
         // The server replaces the token while the connection is live, so the
         // next listing is refused.
@@ -2036,7 +2210,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_burst_of_list_changed_notifications_re_lists_once() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let streams = Arc::new(AtomicUsize::new(0));
         let served = streams.clone();
@@ -2074,7 +2247,7 @@ mod tests {
             log.clone(),
         )
         .await;
-        let store = store_with_server(&dir, "srv", &url).await;
+        let store = store_with_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -2127,7 +2300,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_stopped_server_is_not_waited_for_after_a_token_refresh() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let (url, _refreshes) = oauth_stub(
             |request| modern_reply(request, &["echo"], 60_000),
@@ -2135,7 +2307,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
         let slot = manager.slot("srv").unwrap();
@@ -2161,7 +2333,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_deleted_server_is_not_waited_for_after_a_token_refresh() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let (url, _refreshes) = oauth_stub(
             |request| modern_reply(request, &["echo"], 60_000),
@@ -2169,7 +2340,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
         let slot = manager.slot("srv").unwrap();
@@ -2195,7 +2366,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_change_stream_is_opened_again_on_the_connection_in_use() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let accepted = Arc::new(Mutex::new("stale".to_string()));
         let (url, _refreshes) = oauth_stub(
@@ -2221,7 +2391,7 @@ mod tests {
             accepted.clone(),
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
 
@@ -2284,8 +2454,8 @@ mod tests {
 
     /// An OAuth server row whose stored token was granted `files.read`, so a
     /// step-up has a granted set to union with the challenge's scope.
-    async fn scoped_oauth_store(dir: &tempfile::TempDir, url: &str) -> Store {
-        let store = store_with_oauth_server(dir, "srv", url).await;
+    async fn scoped_oauth_store(url: &str) -> TestStore {
+        let store = store_with_oauth_server("srv", url).await;
         store
             .set_mcp_oauth_tokens("srv", "stale", Some("refresh"), None, Some("files.read"))
             .await
@@ -2295,7 +2465,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_challenged_for_scopes_records_the_step_up_and_stops_serving_the_tools() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let challenging = Arc::new(AtomicBool::new(false));
         let challenged = challenging.clone();
@@ -2328,7 +2497,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
         challenging.store(true, Ordering::SeqCst);
@@ -2365,7 +2534,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_connect_challenged_for_scopes_clears_the_step_up_once_it_connects() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let challenging = Arc::new(AtomicBool::new(true));
         let challenged = challenging.clone();
@@ -2392,7 +2560,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -2441,7 +2609,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_change_stream_challenged_for_scopes_starts_the_step_up() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let (url, _refreshes) = oauth_stub(
             |request| match request.message().as_str() {
@@ -2467,7 +2634,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -2494,7 +2661,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_challenge_that_names_no_scope_asks_for_what_the_resource_advertises() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let (url, _refreshes) = oauth_stub(
             |request| match request.message().as_str() {
@@ -2508,7 +2674,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = store_with_oauth_server(&dir, "srv", &url).await;
+        let store = store_with_oauth_server("srv", &url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -2527,7 +2693,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_scope_less_challenge_asks_for_the_stored_and_the_advertised_scopes() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let (url, _refreshes) = oauth_stub(
             |request| match request.message().as_str() {
@@ -2543,7 +2708,7 @@ mod tests {
         // The row's token was granted `files.read`, which on its own is what
         // the operator would be asked for again, and the same challenge would
         // come back.
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -2564,7 +2729,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_step_up_a_call_started_stands_while_the_server_still_serves_its_list() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let challenging = Arc::new(AtomicBool::new(false));
         let challenged = challenging.clone();
@@ -2597,7 +2761,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
         challenging.store(true, Ordering::SeqCst);
@@ -2636,7 +2800,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_offering_follows_the_live_flow_and_is_dropped_when_the_flow_is_gone() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let (url, _refreshes) = oauth_stub(
             |request| match request.message().as_str() {
@@ -2653,7 +2816,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
 
         manager.connect("srv").await;
@@ -2670,7 +2833,11 @@ mod tests {
         // A fresh authorize request for the same server replaces the flow, and
         // the pane is offered the flow that is live.
         let server = store.load_mcp_server("srv").await.unwrap().unwrap();
-        let replacement = manager.oauth.start_authorization(&server).await.unwrap();
+        let replacement = manager
+            .oauth
+            .start_authorization(manager.store.team_id(), &server)
+            .await
+            .unwrap();
         assert_ne!(replacement, offered);
         assert_eq!(
             manager.reauthorize_url("srv").await.as_deref(),
@@ -2684,8 +2851,9 @@ mod tests {
             error: None,
             iss: None,
         };
+        let directory = bosun_store::team_store::Directory::new(store.database.pool.clone());
         assert_eq!(
-            manager.oauth.complete_authorization(&query).await.unwrap(),
+            manager.oauth.callback(&directory, &query).await.unwrap().1,
             "srv"
         );
         assert_eq!(manager.reauthorize_url("srv").await, None);
@@ -2693,7 +2861,6 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_the_offering_clears_the_step_up_reason_with_it() {
-        let dir = tempdir().unwrap();
         let log = empty_log();
         let challenging = Arc::new(AtomicBool::new(false));
         let challenged = challenging.clone();
@@ -2726,7 +2893,7 @@ mod tests {
             Arc::new(Mutex::new("stale".to_string())),
         )
         .await;
-        let store = scoped_oauth_store(&dir, &url).await;
+        let store = scoped_oauth_store(&url).await;
         let manager = manager(&store);
         connected(&manager, "srv").await;
         challenging.store(true, Ordering::SeqCst);
@@ -2763,7 +2930,8 @@ mod tests {
             error: None,
             iss: Some("http://elsewhere.example".to_string()),
         };
-        assert!(manager.oauth.complete_authorization(&query).await.is_err());
+        let directory = bosun_store::team_store::Directory::new(store.database.pool.clone());
+        assert!(manager.oauth.callback(&directory, &query).await.is_err());
 
         // The reason goes with the URL it belongs to: the server must not keep
         // showing a step-up the operator cannot act on.
@@ -2781,8 +2949,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_an_offering_leaves_a_failure_that_is_not_a_step_up_reason() {
-        let dir = tempdir().unwrap();
-        let store = store_with_oauth_server(&dir, "srv", "http://127.0.0.1:1/mcp").await;
+        let store = store_with_oauth_server("srv", "http://127.0.0.1:1/mcp").await;
         let manager = manager(&store);
 
         // A connect failure is the operator's to see, so it survives.

@@ -77,3 +77,7 @@ It needs an account and a config per operator, and it sends the text through ano
 - Readers want to choose which trees or which states notify.
 - The 3-second delay matters, or the overview reads show in the store's load with many sessions.
 - An endpoint other than the browser push services must be allowed or refused, such as a private push service on the operator's own network.
+
+## Notes
+
+- 2026-12-06: Each push subscription belongs to the user who added it, in one team, and the routes are under `/api/v1/teams/{team}/push/subscriptions`. `push::run` reads each team's trees and sends a tree's notifications to the subscriptions of that team. `GET /api/v1/push/key` needs a sign-in, and the push key stays one service-wide row in `push_key`. See `2026-12-06-shared-postgres-with-row-level-security.md`.

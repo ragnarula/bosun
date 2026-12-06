@@ -1,3 +1,4 @@
+import { useAccount, usePaths } from "../account/account";
 import {
   useEffect,
   useId,
@@ -8,10 +9,11 @@ import {
   type ReactNode,
 } from "react";
 import { useNavigate } from "react-router";
+import { ApiError } from "../api/client";
 import type { CreateSessionRequest, NodeHealth, Session } from "../api/types";
 import { useMcpServers, usePersonas } from "../data/queries";
 import { useApi, usePlatform } from "../platform/context";
-import { paths } from "../routes";
+import { SetupKeysLink } from "../setup/SetupKeysLink";
 import { FolderBrowser } from "./FolderBrowser";
 import styles from "./StartBox.module.css";
 import {
@@ -33,15 +35,17 @@ const FOLDER_NOTE = "A folder is on one machine. Choose a machine first.";
 /** The goal and the choices a new session starts with. The choices are kept
  * between visits, and a successful start opens the new session. */
 export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
+  const paths = usePaths();
+  const { team } = useAccount();
   const { storage } = usePlatform();
   const api = useApi();
   const navigate = useNavigate();
   const { data: personas } = usePersonas();
   const { data: servers } = useMcpServers();
-  const [choices, setChoices] = useState(() => loadChoices(storage));
+  const [choices, setChoices] = useState(() => loadChoices(storage, team.id));
   const [goal, setGoal] = useState("");
   const [panel, setPanel] = useState<Panel | null>(null);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<{ message: string; code?: string }>();
   const [starting, setStarting] = useState(false);
 
   // A stored choice counts only while the machine, agent or server it names
@@ -81,7 +85,7 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
   function choose(patch: Partial<StartChoices>) {
     const next = { ...choices, ...patch };
     setChoices(next);
-    saveChoices(storage, next);
+    saveChoices(storage, team.id, next);
   }
 
   function chooseSource(chosen: Source) {
@@ -139,7 +143,10 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
       });
       navigate(paths.session(session.id));
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      setError({
+        message: failure instanceof Error ? failure.message : String(failure),
+        code: failure instanceof ApiError ? failure.code : undefined,
+      });
       setStarting(false);
     }
   }
@@ -285,7 +292,13 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
 
       {error && (
         <p role="alert" className={styles.error}>
-          {error}
+          {error.message}
+          {error.code === "provider_key_missing" && (
+            <>
+              {" "}
+              <SetupKeysLink />
+            </>
+          )}
         </p>
       )}
     </form>

@@ -1,6 +1,8 @@
 //! What the Edits view reads and sends: a session's changes, its branch's
 //! pull request, and the messages about one file.
 
+use std::fmt;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -152,14 +154,14 @@ pub enum PrUnavailable {
     NoBranch,
 }
 
-/// The answer of `GET /api/v1/sessions/{id}/pull-request`.
+/// The answer of `GET /api/v1/teams/{team}/sessions/{id}/pull-request`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BranchPullRequest {
     /// Why nothing can be read. None when GitHub was asked.
     pub unavailable: Option<PrUnavailable>,
     /// The branch's newest pull request. None when it has none.
     pub pull_request: Option<PullRequest>,
-    /// Whether `POST /api/v1/sessions/{id}/pull-request` can open one: GitHub
+    /// Whether `POST /api/v1/teams/{team}/sessions/{id}/pull-request` can open one: GitHub
     /// was asked, the branch is on `origin`, and it has no open or draft
     /// pull request.
     pub can_open: bool,
@@ -187,21 +189,31 @@ impl BranchPullRequest {
     }
 }
 
-/// The body of `POST /api/v1/sessions/{id}/pull-request`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The body of `POST /api/v1/teams/{team}/sessions/{id}/pull-request`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OpenPullRequestRequest {
     pub title: String,
     pub body: String,
 }
 
-/// The answer of `POST /api/v1/sessions/{id}/push`.
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for OpenPullRequestRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenPullRequestRequest")
+            .field("title_len", &self.title.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+/// The answer of `POST /api/v1/teams/{team}/sessions/{id}/push`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PushResult {
     /// What `git push` printed, with every secret value replaced.
     pub output: String,
 }
 
-/// The query of `GET /api/v1/sessions/{id}/changes`.
+/// The query of `GET /api/v1/teams/{team}/sessions/{id}/changes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChangesQuery {
     /// Read the working copy now, or wait for the read already running,
@@ -210,19 +222,29 @@ pub struct ChangesQuery {
     pub refresh: bool,
 }
 
-/// The query of `GET /api/v1/sessions/{id}/changes/diff`.
+/// The query of `GET /api/v1/teams/{team}/sessions/{id}/changes/diff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffQuery {
     /// The file, relative to the top of the working copy.
     pub path: String,
 }
 
-/// The body of `POST /api/v1/sessions/{id}/changes/messages`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// The body of `POST /api/v1/teams/{team}/sessions/{id}/changes/messages`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EditMessageRequest {
     /// The file the message is about.
     pub path: String,
     pub content: String,
+}
+
+// Lengths, not text, so a log line cannot hold what the reader wrote.
+impl fmt::Debug for EditMessageRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditMessageRequest")
+            .field("path", &self.path)
+            .field("content_len", &self.content.len())
+            .finish()
+    }
 }
 
 /// The text the tree's root receives when the reader writes about the edit

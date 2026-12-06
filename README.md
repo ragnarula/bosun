@@ -13,30 +13,43 @@ another.
 Capacity grows with the machines you add: each one runs its own node and dials
 out to the control plane, so no machine needs an open inbound port.
 
-Bosun is written in Rust. Sessions run on your control plane, tool calls
-execute on the node the session works on, and you drive sessions through the
-client API. The React web front end, served by the control plane, has two
-places. Work starts sessions, lists every tree, and opens a session's chat
-with the lead, its crew, its questions, its decisions and its edits. Setup shows the machines, the
-agents, the skill repositories, the MCP servers, the secrets and this
-device's notifications. Over HTTPS it installs as an app that opens offline.
+Bosun is written in Rust. Sessions run on your control plane, tool calls execute
+on the node the session works on, and you drive sessions through the client API.
+People sign in through an identity provider, and each person works in their own
+team, with the team's own model keys and machines. The React web front end,
+served by the control plane, has two places. Work starts sessions, lists every
+tree, and opens a session's chat with the lead, its crew, its questions, its
+decisions and its edits. Setup shows the machines, the agents, the model keys,
+the skill repositories, the MCP servers, the secrets and this device's
+notifications. Over HTTPS it installs as an app that opens offline.
 
 ## Status
 
-Single-user MVP. One control plane holds every session: there is no security
-model, no scheduler, and no automatic placement yet, so run it on a network you
-trust and name the node each job runs on.
+One control plane serves several people. Each person has a personal team of
+one, and a team's sessions, keys, secrets and machines are hidden from every
+other team. Shared teams and shared sessions are not built yet. The operator
+can read every team's transcripts, which are not sealed at rest.
 
 Shipped so far:
 
+- **Teams and sign-in.** People sign in through OpenID Connect or GitHub, and
+  Bosun keeps no password. A first sign-in needs an invitation from the
+  operator. Every client route that reads or changes team data is under
+  `/api/v1/teams/{team}/`, and the store keeps every team's rows apart with
+  row-level security in one Postgres database.
+- **Model keys per team.** Each team adds its own key for each model provider
+  in Setup, Keys. Every model call uses the team's key, and no route returns
+  it. Keys and secrets are sealed at rest with a key for each team.
+- **Machines per team.** A team enrols a machine with a one-time token, and
+  the machine runs only that team's sessions.
 - **Sessions that outlive the client.** A session runs on the control plane and
   its node, so it keeps running when a client disconnects, and a client can
   reconnect to it through the client API.
 - **Sessions in a tree.** A session spawns children and names the node and
   directory each one runs on, and a child can spawn its own. A child reports to
-  its parent by ending its turn. The reader talks to the root only. The
-  control plane serves the tree as a crew at `/api/v1/sessions/{id}/crew`: the
-  chain of command and the orders, reports and questions between agents.
+  its parent by ending its turn. The reader talks to the root only. The control
+  plane serves the tree as a crew at `/api/v1/teams/{team}/sessions/{id}/crew`:
+  the chain of command and the orders, reports and questions between agents.
 - **Decisions as records.** An agent records a key decision it made alone with
   the `decide` tool, and an answered question is kept as a decision made with
   the reader. The reader keeps or changes each decision, or writes to the lead
@@ -48,38 +61,38 @@ Shipped so far:
 - **Machine choice.** A new session runs on the machine the reader names, or,
   when the reader names none, on the up machine with the fewest sessions. A
   session in an existing folder runs on the folder's machine.
-- **Forks.** `POST /api/v1/sessions/{id}/fork` forks a session's conversation
-  into a new root session. The fork keeps the same model, persona, permission,
-  MCP servers and thread, and gets its own clone of the same repository; the
-  original is left as it was.
+- **Forks.** `POST /api/v1/teams/{team}/sessions/{id}/fork` forks a session's
+  conversation into a new root session. The fork keeps the same model, persona,
+  permission, MCP servers and thread, and gets its own clone of the same
+  repository; the original is left as it was.
 - **Context control.** The transcript states the session's context size once a
   turn, from half the window up, so the session can see how close it is to
   compaction. A session can also clear its own context, giving a reason, and
   continue from a fresh prompt; the reader's transcript keeps everything. The
   reader can clear the session's context too, with
-  `POST /api/v1/sessions/{id}/clear`: the session waits for the reader's next
-  message, which starts the new thread.
+  `POST /api/v1/teams/{team}/sessions/{id}/clear`: the session waits for the
+  reader's next message, which starts the new thread.
 - **Remote skill packages.** Skills come from GitHub repositories the operator
-  manages through `/api/v1/skills/repos`, and reach sessions through the
-  `skill` tool.
-- **MCP support.** The control plane connects to external MCP servers over
-  HTTP. The operator manages the server list through `/api/v1/mcp/servers` and
-  chooses each session's servers when it is created, and the chosen servers'
+  manages through `/api/v1/teams/{team}/skills/repos`, and reach sessions
+  through the `skill` tool.
+- **MCP support.** The control plane connects to external MCP servers over HTTP.
+  The team manages the server list through `/api/v1/teams/{team}/mcp/servers`
+  and chooses each session's servers when it is created, and the chosen servers'
   tools reach the model beside the canonical tools.
-- **Secrets by name.** The reader stores secrets through `/api/v1/secrets` or
-  in Setup. A shell command names the secrets it needs and gets their values
-  as environment variables. Before a tool result is stored or sent to the
-  model, the control plane replaces each stored value with `[secret NAME]`.
-  Values are stored in plain text; see
+- **Secrets by name.** The reader stores secrets through
+  `/api/v1/teams/{team}/secrets` or in Setup. A shell command names the secrets
+  it needs and gets their values as environment variables. Before a tool result
+  is stored or sent to the model, the control plane replaces each stored value
+  with `[secret NAME]`. Values are sealed at rest; see
   [the secrets ADR](docs/adrs/2026-12-04-secrets-by-name.md) for the limits.
 - **Session summaries.** Each session's own model writes a one-line description
   of what the session is for and what it is doing now. The session's loop
   refreshes it once the session goes idle.
 - **Push notifications.** The control plane sends a Web Push notification to
-  every subscribed browser when a session tree asks a question or completes
-  its tasks. Turn them on in Setup, under "Notifications on this device". A
-  notification opens the tree, and the app's icon shows how many trees need
-  you.
+  every browser subscribed in a team when one of the team's session trees asks a
+  question or completes its tasks. Turn them on in Setup, under "Notifications
+  on this device". A notification opens the tree, and the app's icon shows how
+  many trees need you.
 - **Updates.** Nodes converge on the control plane's version, and a deployment
   re-issues the call each working session had in flight, once. The CLI
   self-updates from GitHub Releases.
@@ -90,9 +103,10 @@ The current sprint and the planned roadmap are tracked in
 ## How it works
 
 - **Control plane** (`bosun serve`) runs one agent loop per session, keeps the
-  session store, manages skill repositories and MCP servers, and holds one
-  shared connection per enabled MCP server.
+  session store in Postgres, signs people in, manages skill repositories and
+  MCP servers, and holds one shared connection per enabled MCP server.
 - **Nodes** (`bosun node`) dial out to the control plane, one node per machine.
+  Each node belongs to one team and sends its node token on every request.
   Each session runs its tools in-process on the node, scoped to the session's
   working copy and permission.
 - **The client API** is under `/api/v1/`, with errors as JSON codes and a JSON
@@ -159,27 +173,57 @@ the control plane's version. To run from source instead, see
 
 ## Run
 
-A working setup has a control plane and at least one node. Clients drive
-sessions through the client API. Config files are TOML; commented templates live in
-[`cmd/bosun/settings/`](cmd/bosun/settings/). A control plane also needs at
-least one model and one persona, as
-[`cmd/bosun/settings/serve.toml`](cmd/bosun/settings/serve.toml) describes.
+A working setup has a Postgres database, a control plane and at least one
+node. Config files are TOML; commented templates live in
+[`cmd/bosun/settings/`](cmd/bosun/settings/), and
+[docs/developer/config.md](docs/developer/config.md) describes every field.
+
+The control plane needs:
+
+- `database_url`: a Postgres database, reached as the `bosun_app` role, and
+  `database_owner_url` for the role that owns the tables, so boot applies the
+  migrations.
+- `master_key`: an environment variable that holds 32 random bytes in base64,
+  made with `openssl rand -base64 32`.
+- `public_url` and at least one `[[identity_providers]]` entry, OpenID
+  Connect or GitHub, so people can sign in.
+- At least one model and one persona. A model holds no API key: each team
+  adds its own in Setup, Keys.
 
 ```sh
-# 1. Control plane. Models and their API keys are configured here.
+# 1. Control plane.
+export BOSUN_DATABASE_URL=postgres://bosun_app:<password>@<host>/bosun
+# The first boot applies the migrations with database_owner_url: uncomment it
+# in serve.toml, and set the role that owns the tables.
+export BOSUN_DATABASE_OWNER_URL=postgres://<owner>:<password>@<host>/bosun
+# Make the master key once and keep it: a changed key cannot open the
+# stored keys and secrets.
+export BOSUN_MASTER_KEY=<the key from openssl rand -base64 32>
 bosun serve --config cmd/bosun/settings/serve.toml
 
-# 2. A node on the machine that does the work.
-bosun node --config cmd/bosun/settings/node.toml
+# 2. An invitation link for the first person. Their first sign-in with it
+#    creates their account and their personal team.
+bosun serve --config cmd/bosun/settings/serve.toml admin invite
 
-# 3. Update this binary to the control plane's version, or ask nodes to update.
+# 3. A node on the machine that does the work. The token comes from Setup,
+#    Machines, Add machine. Later starts need no --join.
+bosun node --config cmd/bosun/settings/node.toml --join <token>
+
+# 4. Update this binary to the control plane's version.
 bosun update
-bosun update node-1
 ```
+
+A node's `cp_url` must be `https`, or `http` only to `localhost`, `127.0.0.1`
+or `::1`. Nodes update themselves to the control plane's version. Setup,
+Machines in the web front end sends an update to a node.
 
 `bosun update` reads the control-plane URL from `--cp-url`, then
 `BOSUN_CP_URL`, then `cp_url` in `~/.config/bosun/config.toml`, then the default
 `http://127.0.0.1:8090`.
+
+To move a single-user release that kept its data in SQLite to this one, follow
+[Upgrading from a single-user release](docs/developer/config.md#upgrading-from-a-single-user-release).
+For a local setup in Docker, see [deploy/dev/README.md](deploy/dev/README.md).
 
 ## Repository layout
 
@@ -191,13 +235,14 @@ bosun update node-1
 | `crates/bosun-agent` | Agent loop and model-provider streaming |
 | `crates/bosun-executor` | Per-session executor and its tool set |
 | `crates/bosun-common` | Shared types, config, and protocol framing |
-| `crates/bosun-store` | SQLite session store |
+| `crates/bosun-store` | Postgres store: one team's rows, the service tables and the migrations |
 | `web` | The web front end: React, TypeScript and Vite |
 
 ## Build and test
 
 ```sh
 cargo build --release
+# Tests that use a store need Postgres: see deploy/dev/README.md.
 cargo test
 cargo clippy --workspace
 cargo +nightly fmt --check

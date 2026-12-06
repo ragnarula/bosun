@@ -931,6 +931,12 @@ pub enum ItemBody {
     Decision {
         decision: Decision,
     },
+    /// A failure the member's loop reported, such as a turn with no key for
+    /// its model's provider. `code` is the event's code.
+    Error {
+        code: String,
+        text: String,
+    },
 }
 
 /// One item of the crew's threads.
@@ -1542,6 +1548,17 @@ impl Crew {
             }
             Event::Decision { decision, at_ms } => {
                 self.apply_decision(&seq.to_string(), session_id, decision, *at_ms);
+            }
+            Event::Error { at_ms, code, text } => {
+                self.push(
+                    &seq.to_string(),
+                    session_id,
+                    *at_ms,
+                    ItemBody::Error {
+                        code: code.clone(),
+                        text: text.clone(),
+                    },
+                );
             }
             _ => {}
         }
@@ -3947,6 +3964,31 @@ mod tests {
                     reason: "fresh start".into()
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn an_error_event_is_an_item_of_its_members_thread() {
+        let mut crew = crew();
+        let change = crew.apply(
+            7,
+            "root",
+            &Event::Error {
+                at_ms: Some(5),
+                code: "provider_key_missing".into(),
+                text: "This team has no key for anthropic.".into(),
+            },
+        );
+
+        assert_eq!(change.items, ["7"]);
+        let item = crew.item("7").unwrap();
+        assert_eq!(item.threads, ["root"]);
+        assert_eq!(
+            item.body,
+            ItemBody::Error {
+                code: "provider_key_missing".into(),
+                text: "This team has no key for anthropic.".into(),
+            }
         );
     }
 

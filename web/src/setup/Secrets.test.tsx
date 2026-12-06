@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -11,7 +12,7 @@ import type { SecretInfo } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import type { Platform } from "../platform/platform";
 import { json, stubFetch } from "../testing/fakeFetch";
-import { testPlatform } from "../testing/fixtures";
+import { testAccount, testPlatform } from "../testing/fixtures";
 import { Secrets } from "./Secrets";
 
 afterEach(() => {
@@ -36,7 +37,9 @@ function renderSecrets(
 ) {
   render(
     <PlatformContext value={platform}>
-      <Secrets secrets={secrets} reload={reload} />
+      <AccountContext value={testAccount}>
+        <Secrets secrets={secrets} reload={reload} />
+      </AccountContext>
     </PlatformContext>,
   );
   return reload;

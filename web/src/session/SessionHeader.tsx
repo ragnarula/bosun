@@ -1,14 +1,16 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { usePaths } from "../account/account";
+import { useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import type { CrewView, Member, SessionChanges } from "../api/types";
 import { usePersonas } from "../data/queries";
 import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
 import { useApi, usePlatform } from "../platform/context";
-import { paths, type SessionView } from "../routes";
+import type { SessionView } from "../routes";
 import { lineCounts, memberTitle } from "../shell/sidebarGroups";
 import { StatusDot } from "../shell/StatusDot";
 import { TopBar } from "../shell/TopBar";
+import { useDismiss } from "../shell/useDismiss";
 import { failureText, sessionActions } from "./actions";
 import styles from "./SessionHeader.module.css";
 import { count } from "./threadBlocks";
@@ -33,6 +35,7 @@ export function SessionHeader({
   /** `undefined` until the working copy has been read once. */
   changes: SessionChanges | undefined;
 }) {
+  const paths = usePaths();
   const api = useApi();
   const { confirm } = usePlatform();
   const navigate = useNavigate();
@@ -47,32 +50,11 @@ export function SessionHeader({
 
   // The actions close on Escape and on a press outside them, and give the
   // focus back to the button that opened them.
-  useEffect(() => {
-    if (!menuOpen) return;
-    const close = () => {
-      setMenuOpen(false);
-      setChoosingAgent(false);
-      menuButton.current?.focus();
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    const onPointer = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (
-        !menu.current?.contains(target) &&
-        !menuButton.current?.contains(target)
-      ) {
-        close();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    document.addEventListener("pointerdown", onPointer);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("pointerdown", onPointer);
-    };
-  }, [menuOpen]);
+  useDismiss(menuOpen, () => {
+    setMenuOpen(false);
+    setChoosingAgent(false);
+    menuButton.current?.focus();
+  }, [menu, menuButton]);
 
   async function run(name: string, action: () => Promise<void>) {
     setBusy(name);
@@ -237,6 +219,7 @@ function Facts({
   root: Member;
   changes: SessionChanges | undefined;
 }) {
+  const paths = usePaths();
   const done = crew.tasks.filter((task) => task.status === "done").length;
   const now = useNow(MINUTE_MS);
   // A subagent that is idle or stopped has nothing in hand; one that waits
@@ -286,6 +269,7 @@ function Facts({
 
 /** The tree's decisions, marked when some need the reader. */
 function DecisionsFact({ crew, rootId }: { crew: CrewView; rootId: string }) {
+  const paths = usePaths();
   const { decisions, need_you } = crew.decisions;
   if (decisions.length === 0) return null;
   return (

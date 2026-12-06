@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
+use std::time::Duration;
 
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
@@ -38,6 +39,13 @@ const WRITER_CAPACITY: usize = 64;
 const MAX_FRAME_LEN: u32 = 64 * 1024;
 
 const HEADER_LEN: usize = 1 + 8 + 4;
+/// How long the writer may keep writing frames after the tunnel dies, so the
+/// frames queued before a close reach the peer. A peer that stops reading
+/// cannot hold the connection open longer than this.
+#[cfg(not(test))]
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CLOSE_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -56,10 +64,23 @@ enum Frame {
 }
 
 enum TunnelWrite {
-    Open { conn_id: u64, session_id: String },
-    Data { conn_id: u64, bytes: Vec<u8> },
-    Close { conn_id: u64 },
-    WindowUpdate { conn_id: u64, bytes: u32 },
+    Open {
+        conn_id: u64,
+        session_id: String,
+    },
+    Data {
+        conn_id: u64,
+        bytes: Vec<u8>,
+    },
+    Close {
+        conn_id: u64,
+    },
+    WindowUpdate {
+        conn_id: u64,
+        bytes: u32,
+    },
+    /// Ends the connection: the writer shuts the stream down and stops.
+    Shutdown,
 }
 
 /// An inbound event for one logical connection.
@@ -149,8 +170,25 @@ impl Tunnel {
             dead: AtomicBool::new(false),
             death: Notify::new(),
         });
-        tokio::spawn(writer_loop(write, writer_rx, inner.clone()));
-        tokio::spawn(reader_loop(read, inner.clone(), open_tx));
+        // Both tasks end once the tunnel dies, so the stream is dropped even
+        // when the peer never closes it.
+        let writer_inner = inner.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = writer_loop(write, writer_rx, writer_inner.clone()) => {}
+                () = async {
+                    wait_dead(&writer_inner).await;
+                    tokio::time::sleep(CLOSE_GRACE).await;
+                } => {}
+            }
+        });
+        let reader_inner = inner.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = reader_loop(read, reader_inner.clone(), open_tx) => {}
+                () = wait_dead(&reader_inner) => {}
+            }
+        });
         (Tunnel { inner }, open_rx)
     }
 
@@ -200,9 +238,19 @@ impl Tunnel {
     }
 
     /// Resolves once the tunnel has failed and will accept no more
-    /// connections. Idempotent: every caller is released at once.
+    /// connections. A caller after the death returns at once.
     pub async fn closed(&self) {
-        self.inner.death.notified().await;
+        wait_dead(&self.inner).await;
+    }
+
+    /// Ends the connection after the frames already queued, when the writer
+    /// queue has room for the end and the peer reads them within
+    /// [`CLOSE_GRACE`]; otherwise the connection is dropped. The peer reads
+    /// the end of the stream and its tunnel dies. This tunnel accepts no
+    /// more connections.
+    pub fn close(&self) {
+        mark_dead(&self.inner);
+        let _ = self.inner.writer.try_send(TunnelWrite::Shutdown);
     }
 
     /// Whether both handles refer to the same underlying connection. A
@@ -444,6 +492,10 @@ where
             TunnelWrite::Data { conn_id, bytes } => Frame::Data { conn_id, bytes },
             TunnelWrite::Close { conn_id } => Frame::Close { conn_id },
             TunnelWrite::WindowUpdate { conn_id, bytes } => Frame::WindowUpdate { conn_id, bytes },
+            TunnelWrite::Shutdown => {
+                let _ = write.shutdown().await;
+                break;
+            }
         };
         if let Err(error) = write_frame(&mut write, &frame).await {
             warn!(error = %error, "tunnel writer failed; closing tunnel");
@@ -534,6 +586,16 @@ async fn reader_loop<R>(
         }
     }
     mark_dead(&inner);
+}
+
+async fn wait_dead(inner: &TunnelInner) {
+    // The future is made before the check, so a death between the two still
+    // wakes it.
+    let death = inner.death.notified();
+    if inner.dead.load(Ordering::SeqCst) {
+        return;
+    }
+    death.await;
 }
 
 fn mark_dead(inner: &Arc<TunnelInner>) {
@@ -702,6 +764,46 @@ mod tests {
 
     async fn attach(event: OpenEvent, tunnel: &Tunnel) -> LogicalStream {
         tunnel.attach(event.conn_id, event.rx).expect("attach")
+    }
+
+    #[tokio::test]
+    async fn closing_one_side_ends_the_peer_tunnel() {
+        let (cp, node, _opens) = pair();
+
+        cp.close();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), node.closed())
+            .await
+            .expect("the peer's tunnel must die when the other side closes");
+        assert!(cp.open("s1").await.is_none());
+        assert!(node.open("s1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_drops_the_stream_when_the_peer_never_reads() {
+        let (cp_side, mut peer) = duplex(64);
+        let (cp, _opens) = Tunnel::new(cp_side);
+        // Opens fill the socket and then the writer queue: the writer is
+        // stuck on a frame the peer never reads.
+        for _ in 0..WRITER_CAPACITY * 2 {
+            let cp = cp.clone();
+            tokio::spawn(async move { cp.open("s1").await });
+        }
+        while cp.inner.writer.capacity() > 0 {
+            tokio::task::yield_now().await;
+        }
+
+        cp.close();
+
+        tokio::time::timeout(Duration::from_millis(1), cp.closed())
+            .await
+            .expect("the tunnel is dead once close returns");
+        // The peer's write fails only once the tunnel's tasks have dropped
+        // both halves of the stream.
+        let write = tokio::time::timeout(CLOSE_GRACE * 2, peer.write_all(&[0u8; 1024]))
+            .await
+            .expect("the tunnel's tasks must end and drop the stream");
+        assert!(write.is_err());
     }
 
     #[tokio::test]

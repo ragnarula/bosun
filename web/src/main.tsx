@@ -14,11 +14,6 @@ if (root === null) {
   throw new Error("index.html has no #root element");
 }
 const platform = createBrowserPlatform(window, registerServiceWorker());
-// Sends a subscription this device holds again on each load, so a control
-// plane that lost it sends to it again.
-platform.notifications.state().catch((error: unknown) => {
-  console.warn("notifications could not be checked", error);
-});
 createRoot(root).render(
   <StrictMode>
     <PlatformContext value={platform}>

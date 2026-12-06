@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import type { SessionView } from "../routes";
 import {
   cleanup,
@@ -15,6 +16,7 @@ import type { CrewView, Item, SessionChanges } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { FakeEventSource } from "../testing/fakeEventSource";
 import {
+  testAccount,
   changedFile,
   decision,
   member,
@@ -106,26 +108,32 @@ function renderPage(
 ) {
   render(
     <PlatformContext value={platform}>
-      <MemoryRouter initialEntries={[`/work/s/${id}`]}>
-        <Routes>
-          <Route
-            path="/work/s/:id"
-            element={
-              <Opened
-                page={
-                  <SessionPage
-                    id={id}
-                    view={view}
-                    state={{ crew, live: {}, ended: false, missing: false }}
-                    changes={{ data: changes, reload: () => {}, set: () => {} }}
-                  />
-                }
-              />
-            }
-          />
-          <Route path="/work" element={<p>Work list</p>} />
-        </Routes>
-      </MemoryRouter>
+      <AccountContext value={testAccount}>
+        <MemoryRouter initialEntries={[`/t/team-1/work/s/${id}`]}>
+          <Routes>
+            <Route
+              path="/t/team-1/work/s/:id"
+              element={
+                <Opened
+                  page={
+                    <SessionPage
+                      id={id}
+                      view={view}
+                      state={{ crew, live: {}, ended: false, missing: false }}
+                      changes={{
+                        data: changes,
+                        reload: () => {},
+                        set: () => {},
+                      }}
+                    />
+                  }
+                />
+              }
+            />
+            <Route path="/t/team-1/work" element={<p>Work list</p>} />
+          </Routes>
+        </MemoryRouter>
+      </AccountContext>
     </PlatformContext>,
   );
 }
@@ -137,7 +145,10 @@ beforeEach(() => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit = {}) => {
-      const path = new URL(url).pathname.replace("/api/v1", "");
+      const path = new URL(url).pathname.replace(
+        /^\/api\/v1(\/teams\/team-1)?/,
+        "",
+      );
       calls.push({
         method: init.method ?? "GET",
         path,
@@ -181,7 +192,7 @@ describe("SessionPage", () => {
     const link = within(header).getByRole("link", {
       name: "2 decisions need you",
     });
-    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+    expect(link.getAttribute("href")).toBe("/t/team-1/work/s/root/decisions");
   });
 
   it("links settled decisions from the header too", () => {
@@ -199,7 +210,7 @@ describe("SessionPage", () => {
 
     const header = screen.getByRole("banner");
     const link = within(header).getByRole("link", { name: "1 decision" });
-    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+    expect(link.getAttribute("href")).toBe("/t/team-1/work/s/root/decisions");
   });
 
   it("goes back to Work from the transcript", () => {
@@ -208,7 +219,7 @@ describe("SessionPage", () => {
     const back = within(screen.getByRole("banner")).getByRole("link", {
       name: "‹ Work",
     });
-    expect(back.getAttribute("href")).toBe("/work");
+    expect(back.getAttribute("href")).toBe("/t/team-1/work");
   });
 
   it("goes back to the transcript from the decisions", () => {
@@ -217,7 +228,7 @@ describe("SessionPage", () => {
     const back = within(screen.getByRole("banner")).getByRole("link", {
       name: "‹ Transcript",
     });
-    expect(back.getAttribute("href")).toBe("/work/s/root");
+    expect(back.getAttribute("href")).toBe("/t/team-1/work/s/root");
   });
 
   it("links all the decisions from the top of the lead's chat", () => {
@@ -235,7 +246,7 @@ describe("SessionPage", () => {
 
     const chat = screen.getByRole("region", { name: "Chat with the lead" });
     const link = within(chat).getByRole("link", { name: /All decisions/ });
-    expect(link.getAttribute("href")).toBe("/work/s/root/decisions");
+    expect(link.getAttribute("href")).toBe("/t/team-1/work/s/root/decisions");
   });
 
   it("shows the lead's goal and thread, and sends a message to the root", async () => {
@@ -298,7 +309,7 @@ describe("SessionPage", () => {
     );
 
     const fact = screen.getByRole("link", { name: "+694 −0 in 2 files" });
-    expect(fact.getAttribute("href")).toBe("/work/s/root/edits");
+    expect(fact.getAttribute("href")).toBe("/t/team-1/work/s/root/edits");
   });
 
   it("counts no edits in the header from the agents' own file edits", () => {
@@ -331,7 +342,7 @@ describe("SessionPage", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(
       screen.getByRole("link", { name: "‹ Lead" }).getAttribute("href"),
-    ).toBe("/work/s/root");
+    ).toBe("/t/team-1/work/s/root");
   });
 
   it("opens the Log over the session's events only while it is shown", () => {
@@ -341,7 +352,7 @@ describe("SessionPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Log" }));
     const source = FakeEventSource.last();
     expect(source.url).toBe(
-      "http://cp.test/api/v1/sessions/child/events?tail=50",
+      "http://cp.test/api/v1/teams/team-1/sessions/child/events?tail=50",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Thread" }));

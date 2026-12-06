@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use bosun_agent::adapters::Models;
 use bosun_common::ask::Ask;
 use bosun_common::ask::Question;
 use bosun_common::ask::QuestionOption;
@@ -36,13 +37,21 @@ use bosun_control::api::AppState;
 use bosun_control::api::router;
 use bosun_control::commands::CommandQueue;
 use bosun_control::loops::AgentRegistry;
-use bosun_control::mcp_manager::McpManager;
+use bosun_control::mcp_manager::McpManagers;
 use bosun_control::mcp_oauth::McpOAuthContext;
 use bosun_control::registry::NodeRegistry;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
 use bosun_store::store::RouteAnswer;
-use bosun_store::store::Store;
+use bosun_store::team_store::Directory;
+use bosun_store::team_store::TeamStore;
+use bosun_store::testing::TEST_TEAM;
+use bosun_store::testing::TEST_USER;
+use bosun_store::testing::TestStore;
+use bosun_store::testing::enrol_test_node;
+use bosun_store::testing::signed_in_user;
+use bosun_store::testing::test_master_key;
+use bosun_store::testing::test_store;
 use serde_json::json;
 
 /// The node every seeded session works on.
@@ -103,14 +112,18 @@ const FILLER_SESSIONS: usize = 40;
 /// How long the whole Playwright run may take. A hung browser must not hold
 /// the test forever.
 const PLAYWRIGHT_TIMEOUT: Duration = Duration::from_secs(300);
+/// The sign-in token the checks send in the `bosun_session` cookie.
+const SESSION_TOKEN: &str = "browser-checks-token";
 
 #[tokio::test]
 #[ignore = "needs playwright and its chromium"]
 async fn the_front_end_passes_its_browser_checks() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    let store = test_store().await;
+    signed_in_user(&store.database.pool, TEST_USER, TEST_TEAM, SESSION_TOKEN).await;
+    // The team lists and chooses only the nodes it has enrolled.
+    enrol_test_node(&store.database.pool, TEST_TEAM, NODE).await;
     seed(&store).await;
-    let addr = serve(store).await;
+    let addr = serve(&store).await;
 
     let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
     // The pinned binary runs directly, so `kill_on_drop` stops Playwright
@@ -125,6 +138,7 @@ async fn the_front_end_passes_its_browser_checks() {
         .arg("test")
         .current_dir(&web)
         .env("BOSUN_BASE_URL", format!("http://{addr}"))
+        .env("BOSUN_SESSION_TOKEN", SESSION_TOKEN)
         .kill_on_drop(true)
         .spawn()
         .expect("web/node_modules should hold Playwright: run `npm ci` in web/, and see docs/developer/workflows/running-tests.md");
@@ -141,34 +155,38 @@ async fn the_front_end_passes_its_browser_checks() {
 /// The real router over `store`, on a free port. The seeded sessions' node is
 /// up and two personas are configured, so the start box has choices, but no
 /// node answers commands, so the routes that start work never finish.
-async fn serve(store: Store) -> SocketAddr {
-    let oauth = McpOAuthContext::new(reqwest::Client::new(), store.clone(), None);
+async fn serve(store: &TestStore) -> SocketAddr {
+    let oauth = McpOAuthContext::new(reqwest::Client::new(), None);
     // No heartbeat follows, so the node stays up only for the timeout, which
     // outlasts the whole run.
     let registry = NodeRegistry::new(PLAYWRIGHT_TIMEOUT);
-    registry.upsert(NODE, "test", UpdateStatus::default(), SystemTime::now());
+    registry.upsert(
+        store.team_id(),
+        NODE,
+        "test",
+        UpdateStatus::default(),
+        SystemTime::now(),
+    );
     let state = Arc::new(AppState {
         registry: Arc::new(registry),
         commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
         tunnels: Arc::new(TunnelRegistry::new()),
-        store: store.clone(),
+        directory: Directory::new(store.database.pool.clone()),
+        master_key: test_master_key(),
         github: GitHubClient::new("http://127.0.0.1:1", "http://127.0.0.1:1", None),
         loops: Arc::new(AgentRegistry::new(
-            HashMap::new(),
+            Models::new(HashMap::new(), reqwest::Client::new()),
             HashMap::new(),
             HashMap::new(),
         )),
-        providers: HashMap::new(),
         personas: HashMap::from([persona("coder"), persona("reviewer")]),
         default_persona: Some("coder".into()),
         oauth_redirect_uri: None,
         cors_origins: Vec::new(),
         parked_after_days: 3,
-        mcp: Arc::new(McpManager::new(
-            store.clone(),
-            oauth.clone(),
-            reqwest::Client::new(),
-        )),
+        identity_providers: bosun_control::identity::IdentityProviders::default(),
+        sign_in: bosun_control::sign_in::SignIn::default(),
+        mcp: Arc::new(McpManagers::new(oauth.clone(), reqwest::Client::new())),
         mcp_oauth: oauth,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -190,7 +208,7 @@ fn persona(name: &str) -> (String, PersonaConfig) {
     (name.into(), config)
 }
 
-async fn seed(store: &Store) {
+async fn seed(store: &TeamStore) {
     seed_long_session(store).await;
     seed_child(store).await;
     seed_ask_session(store).await;
@@ -207,7 +225,7 @@ async fn seed(store: &Store) {
     seed_questions_session(store).await;
     seed_decisions_session(store).await;
     store
-        .set_reader_seen_at_ms(now_ms() - SEEN_AGO_MS)
+        .set_reader_seen_at_ms(TEST_USER, now_ms() - SEEN_AGO_MS)
         .await
         .unwrap();
     for i in 0..FILLER_SESSIONS {
@@ -228,7 +246,7 @@ async fn seed(store: &Store) {
 /// Every turn has the events a real turn records between its messages: an
 /// activity phase, a tool call and its result, a model call. The assistant's
 /// reply carries a code line, a table row and a link, each wider than a phone.
-async fn seed_long_session(store: &Store) {
+async fn seed_long_session(store: &TeamStore) {
     create(store, LONG, None, Some("the long session"), 2_000_000).await;
     let wide = format!(
         "\n\n```\n{}\n```\n\n| a | b |\n|---|---|\n| {} | y |\n\nhttps://example.com/{}",
@@ -319,7 +337,7 @@ async fn seed_long_session(store: &Store) {
     .await;
 }
 
-async fn seed_child(store: &Store) {
+async fn seed_child(store: &TeamStore) {
     create(store, CHILD, Some(LONG), None, 2_000_001).await;
     for i in 0..5 {
         text(store, CHILD, Role::User, &format!("child message {i}")).await;
@@ -334,7 +352,7 @@ async fn seed_child(store: &Store) {
 /// question and its copy are two message events. The session is seeded so the
 /// first page of its history opens with the copy and the question is the last
 /// message of the page before it.
-async fn seed_ask_session(store: &Store) {
+async fn seed_ask_session(store: &TeamStore) {
     create(store, ASK, None, Some("the ask session"), 1_999_999).await;
     create(store, ASK_CHILD, Some(ASK), None, 1_999_998).await;
     for i in 0..100 {
@@ -375,7 +393,7 @@ async fn seed_ask_session(store: &Store) {
 
 /// The state change is recorded before the first message, so the stream's tail
 /// does not replay it: a client learns the state from the session row only.
-async fn seed_running_session(store: &Store) {
+async fn seed_running_session(store: &TeamStore) {
     create(store, RUNNING, None, Some("the running session"), 1_999_993).await;
     store
         .set_state(RUNNING, SessionState::Running)
@@ -394,7 +412,7 @@ async fn seed_running_session(store: &Store) {
         .unwrap();
 }
 
-async fn seed_parked_session(store: &Store) {
+async fn seed_parked_session(store: &TeamStore) {
     create(store, PARKED, None, Some("the parked session"), 1_999_994).await;
     store
         .append_event(
@@ -408,7 +426,7 @@ async fn seed_parked_session(store: &Store) {
         .unwrap();
 }
 
-async fn seed_pending_ask_session(store: &Store) {
+async fn seed_pending_ask_session(store: &TeamStore) {
     create(
         store,
         PENDING_ASK,
@@ -436,7 +454,7 @@ async fn seed_pending_ask_session(store: &Store) {
     .await;
 }
 
-async fn seed_diagram_session(store: &Store) {
+async fn seed_diagram_session(store: &TeamStore) {
     // The reply is the session's first message, so a session opened after one
     // that was streaming draws it first.
     create(store, DIAGRAM, None, Some("the diagram session"), 1_999_991).await;
@@ -449,7 +467,7 @@ async fn seed_diagram_session(store: &Store) {
     .await;
 }
 
-async fn seed_kinds_session(store: &Store) {
+async fn seed_kinds_session(store: &TeamStore) {
     create(store, KINDS, None, Some("the kinds session"), 1_999_989).await;
     text(store, KINDS, Role::User, "kinds start").await;
     // A `message_child` call and its result: the result answers `ok`, so the
@@ -617,7 +635,7 @@ async fn seed_kinds_session(store: &Store) {
     text(store, KINDS, Role::Assistant, "kinds end").await;
 }
 
-async fn seed_reuse_session(store: &Store) {
+async fn seed_reuse_session(store: &TeamStore) {
     create(store, REUSE, None, Some("the reuse session"), 1_999_988).await;
     text(store, REUSE, Role::User, "reuse start").await;
     result(
@@ -631,7 +649,7 @@ async fn seed_reuse_session(store: &Store) {
     .await;
 }
 
-async fn seed_open_ask_session(store: &Store) {
+async fn seed_open_ask_session(store: &TeamStore) {
     create(
         store,
         OPEN_ASK,
@@ -655,7 +673,7 @@ async fn seed_open_ask_session(store: &Store) {
     .await;
 }
 
-async fn seed_questions_session(store: &Store) {
+async fn seed_questions_session(store: &TeamStore) {
     create(
         store,
         QUESTIONS,
@@ -694,7 +712,7 @@ async fn seed_questions_session(store: &Store) {
     .await;
 }
 
-async fn seed_decisions_session(store: &Store) {
+async fn seed_decisions_session(store: &TeamStore) {
     create(
         store,
         DECISIONS,
@@ -771,7 +789,7 @@ async fn seed_decisions_session(store: &Store) {
 }
 
 /// The written file has more lines than a card shows before a tap.
-async fn seed_files_session(store: &Store) {
+async fn seed_files_session(store: &TeamStore) {
     create(store, FILES, None, Some("the files session"), 1_999_985).await;
     text(store, FILES, Role::User, "write the notes").await;
     for (id, path) in [("read-1", "a.md"), ("read-2", "b.md")] {
@@ -828,7 +846,7 @@ async fn seed_files_session(store: &Store) {
 /// Written in the order a running tree records it, so the tree stream replays
 /// each order before the child's first message and each question before the
 /// parent passes it on.
-async fn seed_chain_session(store: &Store) {
+async fn seed_chain_session(store: &TeamStore) {
     member(
         store,
         CHAIN,
@@ -987,7 +1005,7 @@ async fn seed_chain_session(store: &Store) {
 /// A question `session` asks: its own when `origin` is the session itself,
 /// or one `child` passed up from the leaf `origin`.
 async fn ask(
-    store: &Store,
+    store: &TeamStore,
     session: &str,
     question: &str,
     child: Option<&str>,
@@ -1012,7 +1030,7 @@ async fn ask(
 }
 
 async fn child_event(
-    store: &Store,
+    store: &TeamStore,
     session: &str,
     child: &str,
     kind: ChildEventKind,
@@ -1028,7 +1046,7 @@ async fn child_event(
     message(store, session, Role::User, block).await;
 }
 
-async fn call(store: &Store, session: &str, id: &str, name: &str, args: serde_json::Value) {
+async fn call(store: &TeamStore, session: &str, id: &str, name: &str, args: serde_json::Value) {
     let block = Block::ToolCall {
         id: id.into(),
         name: name.into(),
@@ -1039,7 +1057,7 @@ async fn call(store: &Store, session: &str, id: &str, name: &str, args: serde_js
 }
 
 async fn result(
-    store: &Store,
+    store: &TeamStore,
     session: &str,
     id: &str,
     name: &str,
@@ -1058,7 +1076,7 @@ async fn result(
 /// A session of a tree with its persona: a child belongs to its parent's
 /// tree, whose root owns every member.
 async fn member(
-    store: &Store,
+    store: &TeamStore,
     id: &str,
     parent: Option<&str>,
     persona: &str,
@@ -1077,65 +1095,71 @@ async fn member(
         None => id.to_string(),
     };
     store
-        .create_session(&Session {
-            id: id.into(),
-            node: NODE.into(),
-            repo_url: None,
-            git_ref: None,
-            dir: "/work/repo".into(),
-            model: "test-model".into(),
-            persona: Some(persona.into()),
-            parent_id: parent.map(str::to_string),
-            owner_id: owner,
-            permission: Permission::ReadWrite,
-            allowed_tools: "*".into(),
-            mcp_servers: "".into(),
-            state: SessionState::WaitingForInput,
-            interrupt_cause: None,
-            created_at_secs,
-            prompt: None,
-            summary: summary.map(str::to_string),
-        })
+        .create_session(
+            &Session {
+                id: id.into(),
+                node: NODE.into(),
+                repo_url: None,
+                git_ref: None,
+                dir: "/work/repo".into(),
+                model: "test-model".into(),
+                persona: Some(persona.into()),
+                parent_id: parent.map(str::to_string),
+                owner_id: owner,
+                permission: Permission::ReadWrite,
+                allowed_tools: "*".into(),
+                mcp_servers: "".into(),
+                state: SessionState::WaitingForInput,
+                interrupt_cause: None,
+                created_at_secs,
+                prompt: None,
+                summary: summary.map(str::to_string),
+            },
+            TEST_USER,
+        )
         .await
         .unwrap();
 }
 
 async fn create(
-    store: &Store,
+    store: &TeamStore,
     id: &str,
     parent: Option<&str>,
     summary: Option<&str>,
     created_at_secs: i64,
 ) {
     store
-        .create_session(&Session {
-            id: id.into(),
-            node: NODE.into(),
-            repo_url: None,
-            git_ref: None,
-            dir: "/work/repo".into(),
-            model: "test-model".into(),
-            persona: None,
-            parent_id: parent.map(str::to_string),
-            owner_id: parent.unwrap_or(id).into(),
-            permission: Permission::ReadWrite,
-            allowed_tools: "*".into(),
-            mcp_servers: "".into(),
-            state: SessionState::WaitingForInput,
-            interrupt_cause: None,
-            created_at_secs,
-            prompt: Some("look around".into()),
-            summary: summary.map(str::to_string),
-        })
+        .create_session(
+            &Session {
+                id: id.into(),
+                node: NODE.into(),
+                repo_url: None,
+                git_ref: None,
+                dir: "/work/repo".into(),
+                model: "test-model".into(),
+                persona: None,
+                parent_id: parent.map(str::to_string),
+                owner_id: parent.unwrap_or(id).into(),
+                permission: Permission::ReadWrite,
+                allowed_tools: "*".into(),
+                mcp_servers: "".into(),
+                state: SessionState::WaitingForInput,
+                interrupt_cause: None,
+                created_at_secs,
+                prompt: Some("look around".into()),
+                summary: summary.map(str::to_string),
+            },
+            TEST_USER,
+        )
         .await
         .unwrap();
 }
 
-async fn text(store: &Store, session: &str, role: Role, text: &str) {
+async fn text(store: &TeamStore, session: &str, role: Role, text: &str) {
     message(store, session, role, Block::Text { text: text.into() }).await;
 }
 
-async fn message(store: &Store, session: &str, role: Role, block: Block) {
+async fn message(store: &TeamStore, session: &str, role: Role, block: Block) {
     store.append_message(session, role, &block).await.unwrap();
 }
 

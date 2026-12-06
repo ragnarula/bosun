@@ -1,22 +1,34 @@
 import { useState } from "react";
-import type { NodeHealth, UpdateStatus } from "../api/types";
+import { useAccount } from "../account/account";
+import type { NodeEnrolment, NodeHealth, UpdateStatus } from "../api/types";
 import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
-import { useApi } from "../platform/context";
+import { useApi, usePlatform } from "../platform/context";
 import { count } from "../session/threadBlocks";
 import { StatusDot } from "../shell/StatusDot";
+import { RowActions } from "./RowActions";
 import styles from "./Setup.module.css";
 import { useAction } from "./useAction";
 
 const MINUTE_MS = 60_000;
 
-/** Every machine with its health, its sessions and its version against the
- * control plane's, with an update when the two differ. */
+/** Every machine enrolled in the team, up or down, with its health, its
+ * sessions and its version against the control plane's, with an update when
+ * the two differ. An administrator adds a machine with a one-time enrolment
+ * command and removes one. */
 export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
   const api = useApi();
+  const { team } = useAccount();
+  const { confirm } = usePlatform();
   const { busy, error, run } = useAction();
   const [sent, setSent] = useState<string[]>([]);
+  // The list is polled, so a removed machine is hidden until the next poll
+  // no longer has it.
+  const [removed, setRemoved] = useState<string[]>([]);
+  const [enrolment, setEnrolment] = useState<NodeEnrolment>();
   const now = useNow(MINUTE_MS);
+  const admin = team.role === "admin";
+  const shown = nodes?.filter((node) => !removed.includes(node.name));
 
   async function update(name: string) {
     const done = await run(`Update ${name}`, () =>
@@ -25,25 +37,65 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
     if (done) setSent((old) => [...old, name]);
   }
 
+  async function add() {
+    await run("Add machine", async () =>
+      setEnrolment(await api.post<NodeEnrolment>("/nodes/enrolment")),
+    );
+  }
+
+  async function remove(name: string) {
+    if (!confirm(`Remove ${name}? It stops running the team's work.`)) return;
+    const done = await run(`Remove ${name}`, () =>
+      api.delete(`/nodes/${encodeURIComponent(name)}`),
+    );
+    if (done) setRemoved((old) => [...old, name]);
+  }
+
   return (
     <section aria-labelledby="setup-machines" className={styles.section}>
       <div className={styles.head}>
         <h2 id="setup-machines" className={styles.heading}>
           Machines
         </h2>
+        {admin && enrolment === undefined && (
+          <button
+            type="button"
+            className={styles.button}
+            disabled={busy !== undefined}
+            onClick={() => void add()}
+          >
+            Add machine
+          </button>
+        )}
       </div>
       {error && (
         <p role="alert" className={styles.error}>
           {error}
         </p>
       )}
+      {enrolment && (
+        <div role="region" aria-label="New machine" className={styles.form}>
+          <span className={styles.lead}>
+            Run this on the new machine. It works once, and is shown only now.
+          </span>
+          <code className={styles.mono}>{enrolment.command}</code>
+          <span className={styles.note}>
+            {expiryText(now, enrolment.expires_at_secs)}
+          </span>
+          <button
+            type="button"
+            className={styles.button}
+            onClick={() => setEnrolment(undefined)}
+          >
+            Done
+          </button>
+        </div>
+      )}
       <ul className={styles.list} aria-label="Machines">
-        {nodes?.length === 0 && (
-          <li className={styles.empty}>
-            No machine has connected. Run <code>bosun node</code> on one.
-          </li>
+        {shown?.length === 0 && (
+          <li className={styles.empty}>No machine has been added.</li>
         )}
-        {nodes?.map((node) => {
+        {shown?.map((node) => {
           const differs = node.version !== node.control_plane_version;
           // A node ahead of the control plane refuses an update that does
           // not force a downgrade.
@@ -59,7 +111,7 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
               <span className={styles.detail}>
                 {node.up
                   ? `Up · ${node.sessions > 0 ? count(node.sessions, "session") : "idle"}`
-                  : `Down · last seen ${lastSeen(now, node.last_seen_at_secs)}`}
+                  : `Down · ${lastSeen(now, node.last_seen_at_secs)}`}
               </span>
               <span className={styles.note}>{versionText(node, differs)}</span>
               {canUpdate && (
@@ -72,6 +124,18 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
                   {sent.includes(node.name) ? "Update sent" : "Update"}
                 </button>
               )}
+              {admin && (
+                <RowActions name={node.name}>
+                  <button
+                    type="button"
+                    className={styles.danger}
+                    disabled={busy !== undefined}
+                    onClick={() => void remove(node.name)}
+                  >
+                    Remove
+                  </button>
+                </RowActions>
+              )}
             </li>
           );
         })}
@@ -80,9 +144,17 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
   );
 }
 
-function lastSeen(nowMs: number, secs: number): string {
+function expiryText(nowMs: number, secs: number): string {
+  const minutes = Math.ceil((secs * 1000 - nowMs) / MINUTE_MS);
+  return minutes > 0 ? `Expires in ${duration(minutes)}` : "Expired";
+}
+
+/** An enrolled machine that has not connected since the control plane
+ * started has no last seen time. */
+function lastSeen(nowMs: number, secs: number | null | undefined): string {
+  if (secs == null) return "not seen since the control plane started";
   const minutes = Math.max(0, Math.floor((nowMs - secs * 1000) / MINUTE_MS));
-  return `${duration(minutes)} ago`;
+  return `last seen ${duration(minutes)} ago`;
 }
 
 function versionText(node: NodeHealth, differs: boolean): string {

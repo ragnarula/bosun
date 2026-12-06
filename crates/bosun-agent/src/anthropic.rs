@@ -33,6 +33,7 @@ pub struct Anthropic {
 
 impl Anthropic {
     pub fn new(
+        client: reqwest::Client,
         model: &str,
         api_key: &str,
         base_url: Option<&str>,
@@ -40,7 +41,7 @@ impl Anthropic {
         thinking_budget_tokens: Option<u32>,
     ) -> Self {
         Self {
-            inner: ProviderAdapter::new(model, api_key, base_url, DEFAULT_BASE_URL),
+            inner: ProviderAdapter::new(client, model, api_key, base_url, DEFAULT_BASE_URL),
             max_output_tokens,
             thinking_budget_tokens,
         }
@@ -368,6 +369,7 @@ mod tests {
     async fn request_headers_and_body_match_the_provider_shape() {
         let server = FakeProvider::start(|_| sse_response(&[])).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -397,6 +399,7 @@ mod tests {
     #[test]
     fn thinking_budget_is_sent_and_clamped_below_max_tokens() {
         let fitted = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             None,
@@ -409,7 +412,14 @@ mod tests {
 
         // The call's max_tokens is 100, so a larger budget leaves room for a
         // reply by being clamped below it, as Anthropic requires.
-        let capped = Anthropic::new("claude-test", "sk-test", None, 100, Some(10_000));
+        let capped = Anthropic::new(
+            reqwest::Client::new(),
+            "claude-test",
+            "sk-test",
+            None,
+            100,
+            Some(10_000),
+        );
         let body = capped.request_body(&provider_call("claude-test"));
         assert_eq!(body["thinking"]["budget_tokens"].as_u64(), Some(99));
     }
@@ -494,6 +504,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -568,6 +579,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -634,6 +646,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -701,6 +714,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -768,6 +782,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -817,6 +832,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -858,6 +874,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -916,6 +933,7 @@ mod tests {
         })
         .await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),
@@ -946,6 +964,7 @@ mod tests {
         ];
         let server = FakeProvider::start(move |_| sse_response(&server_events)).await;
         let provider = Anthropic::new(
+            reqwest::Client::new(),
             "claude-test",
             "sk-test",
             Some(&server.url()),

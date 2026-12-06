@@ -16,12 +16,14 @@ use bosun_common::types::NodeStartRequest;
 use bosun_common::types::SessionInfo;
 use bosun_executor::ExecutorState;
 use thiserror::Error;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::node_token::Unauthenticated;
 use crate::state::PersistedSession;
 use crate::state::state_path;
 
@@ -292,15 +294,20 @@ impl NodeManager {
 
     /// Starts the node's one outbound tunnel to the control plane. The task
     /// reconnects on its own until the node exits, so sessions never nudge
-    /// it, and a control-plane restart needs no per-session nudge either.
-    pub fn start_node_tunnel(self: &Arc<Self>, node_name: &str) {
-        let cp_url = self.cp_url.clone();
-        let node_name = node_name.to_string();
-        let tls_config = self.tls_config.clone();
-        let manager = self.clone();
+    /// it, and a control-plane restart needs no per-session nudge either. It
+    /// ends only when the control plane does not accept `node_token`.
+    pub fn start_node_tunnel(
+        self: &Arc<Self>,
+        node_name: &str,
+        node_token: &str,
+    ) -> JoinHandle<Unauthenticated> {
         tokio::spawn(crate::tunnel::run_node_tunnel(
-            cp_url, node_name, manager, tls_config,
-        ));
+            self.cp_url.clone(),
+            node_name.to_string(),
+            node_token.to_string(),
+            self.clone(),
+            self.tls_config.clone(),
+        ))
     }
 
     /// Kills every in-flight shell on the node. The node calls this on the way

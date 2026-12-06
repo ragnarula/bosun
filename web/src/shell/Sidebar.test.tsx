@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { AccountContext } from "../account/account";
 import {
   cleanup,
   fireEvent,
@@ -13,6 +14,7 @@ import type { CrewView, NodeHealth, TreeCard } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import { json, stubFetch } from "../testing/fakeFetch";
 import {
+  testAccount,
   changedFile,
   member,
   node,
@@ -71,18 +73,20 @@ function renderSidebar(
   trees: TreeCard[] = [heartbeat, vault],
   treesFailed = false,
   openCrew = noCrew,
-  path = "/work",
+  path = "/t/team-1/work",
 ) {
   return render(
     <PlatformContext value={testPlatform}>
-      <MemoryRouter initialEntries={[path]}>
-        <Sidebar
-          trees={trees}
-          treesFailed={treesFailed}
-          nodes={nodes}
-          openCrew={openCrew}
-        />
-      </MemoryRouter>
+      <AccountContext value={testAccount}>
+        <MemoryRouter initialEntries={[path]}>
+          <Sidebar
+            trees={trees}
+            treesFailed={treesFailed}
+            nodes={nodes}
+            openCrew={openCrew}
+          />
+        </MemoryRouter>
+      </AccountContext>
     </PlatformContext>,
   );
 }
@@ -106,7 +110,7 @@ describe("Sidebar", () => {
       screen
         .getByRole("link", { name: /Heartbeat backoff/ })
         .getAttribute("href"),
-    ).toBe("/work/s/heartbeat");
+    ).toBe("/t/team-1/work/s/heartbeat");
     expect(screen.getByRole("link", { name: /Vault broker/ })).toBeTruthy();
   });
 
@@ -176,7 +180,7 @@ describe("Sidebar", () => {
     fireEvent.click(edits);
     const file = screen.getByRole("link", { name: /health\.rs/ });
     expect(file.textContent).toBe("health.rs +88 −31");
-    expect(file.getAttribute("href")).toBe("/work/s/heartbeat/edits");
+    expect(file.getAttribute("href")).toBe("/t/team-1/work/s/heartbeat/edits");
     expect(screen.queryByRole("link", { name: /old\.rs/ })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /Agents/ }));
@@ -191,7 +195,7 @@ describe("Sidebar", () => {
         state: { ...initialCrewState, crew, missing: false },
         changes: { data: changes, reload: () => {}, set: () => {} },
       },
-      "/work/s/tester",
+      "/t/team-1/work/s/tester",
     );
 
     expect(screen.getByRole("button", { name: /Edits \+88 −31/ })).toBeTruthy();
@@ -199,7 +203,7 @@ describe("Sidebar", () => {
   });
 
   it("shows no edits and reads nothing while the open tree's crew loads", () => {
-    renderSidebar([heartbeat], false, noCrew, "/work/s/heartbeat");
+    renderSidebar([heartbeat], false, noCrew, "/t/team-1/work/s/heartbeat");
 
     expect(screen.getByRole("link", { name: /Tester/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Edits/ })).toBeNull();
@@ -218,7 +222,7 @@ describe("Sidebar", () => {
           set: () => {},
         },
       },
-      "/work/s/heartbeat",
+      "/t/team-1/work/s/heartbeat",
     );
 
     expect(screen.getByRole("link", { name: /Tester/ })).toBeTruthy();

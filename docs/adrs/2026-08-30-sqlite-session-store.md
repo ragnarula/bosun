@@ -31,3 +31,7 @@ The control plane persists sessions in one SQLite database. Tables: `sessions`, 
 ## Revisit When
 
 More than one control-plane process must serve the same sessions, or the database must be reachable from more than one host.
+
+## Notes
+
+- 2026-12-06: The store is one shared Postgres database, not SQLite: see `2026-12-06-shared-postgres-with-row-level-security.md`. The tables named here keep their roles, with `team_id` leading every key and row-level security on every team table. `bosun serve admin import` copies a single-user SQLite store into a team once.

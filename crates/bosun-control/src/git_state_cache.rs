@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use bosun_common::git_state::GitState;
 use bosun_common::session::Session;
+use bosun_store::team_store::TeamId;
 
 /// The shortest time between two reads of a working copy that agents keep
 /// changing. The reader's own requests are not held to it.
@@ -23,17 +24,20 @@ pub const MIN_READ_INTERVAL: Duration = Duration::from_secs(15);
 /// holds only the working copies the reader is looking at.
 const FORGET_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// The node and directory a session works in. A child that works in its
-/// parent's working copy has its parent's node and directory.
+/// The team, node and directory a session works in. A child that works in
+/// its parent's working copy has its parent's node and directory. Node names
+/// are unique only within a team.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkingCopy {
+    pub team: TeamId,
     pub node: String,
     pub dir: String,
 }
 
 impl WorkingCopy {
-    pub fn of(session: &Session) -> Self {
+    pub fn of(team: &TeamId, session: &Session) -> Self {
         Self {
+            team: team.clone(),
             node: session.node.clone(),
             dir: session.dir.clone(),
         }
@@ -232,6 +236,7 @@ pub(crate) mod tests {
 
     fn copy() -> WorkingCopy {
         WorkingCopy {
+            team: TeamId::trusted("team-a".into()).unwrap(),
             node: "n1".into(),
             dir: "/work".into(),
         }
@@ -340,6 +345,7 @@ pub(crate) mod tests {
         ask(&cache, &reads, t0, Freshness::Cached).await;
 
         cache.agent_changed(&WorkingCopy {
+            team: TeamId::trusted("team-a".into()).unwrap(),
             node: "n1".into(),
             dir: "/elsewhere".into(),
         });
@@ -545,6 +551,7 @@ pub(crate) mod tests {
         ask(&cache, &reads, t0, Freshness::Cached).await;
 
         let other = WorkingCopy {
+            team: TeamId::trusted("team-a".into()).unwrap(),
             node: "n2".into(),
             dir: "/work".into(),
         };
