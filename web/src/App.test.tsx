@@ -98,6 +98,20 @@ describe("App", () => {
     expect(location()).toBe(opened);
   });
 
+  it("scrolls Setup to the section the URL's hash names", async () => {
+    const scrolled: string[] = [];
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (
+      this: Element,
+    ) {
+      scrolled.push(this.id);
+    });
+    renderAt("/t/team-1/setup#setup-connections");
+
+    await screen.findByRole("heading", { level: 1, name: "Setup" });
+    await waitFor(() => expect(scrolled).toEqual(["setup-connections"]));
+    vi.restoreAllMocks();
+  });
+
   it("calls the routes of the team the URL names", async () => {
     renderAt("/t/team-2/work");
     await screen.findByRole("heading", { level: 1, name: "Work" });

@@ -21,8 +21,8 @@ To sign in the first time:
    docker compose exec control bosun serve --config /etc/bosun/serve.toml admin invite
    ```
 
-After you sign in, add the AI Gateway key for `openai` in Setup, Keys. Each
-team stores its own model keys.
+After you sign in, add the AI Gateway key for `openai` in Setup, Models, under
+Keys for the defaults. Each team stores its own model keys.
 
 The node exits until it joins your team. To join it:
 

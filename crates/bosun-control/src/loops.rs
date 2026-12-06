@@ -65,8 +65,6 @@ pub struct AgentRegistry {
     /// Configured personas, keyed by persona name. The loop resolves the
     /// `spawn` tool's persona from here.
     pub personas: HashMap<String, PersonaConfig>,
-    /// Per-million-token prices keyed by model name: (input, output).
-    pub prices: HashMap<String, (f64, f64)>,
     /// The machinery that spawns child sessions for the loops, attached once
     /// the registry exists (it holds a weak reference back to it). None
     /// disables the `spawn` tool.
@@ -84,17 +82,12 @@ pub struct AgentRegistry {
 }
 
 impl AgentRegistry {
-    pub fn new(
-        models: Models,
-        personas: HashMap<String, PersonaConfig>,
-        prices: HashMap<String, (f64, f64)>,
-    ) -> Self {
+    pub fn new(models: Models, personas: HashMap<String, PersonaConfig>) -> Self {
         Self {
             loops: RwLock::new(HashMap::new()),
             live: RwLock::new(HashMap::new()),
             models,
             personas,
-            prices,
             spawner: RwLock::new(None),
             mcp: None,
             nudge: true,
@@ -140,8 +133,6 @@ impl AgentRegistry {
             .entry(team.clone())
             .or_default()
             .insert(session_id.to_string(), sender.clone());
-        let (price_input_per_mtok, price_output_per_mtok) =
-            self.prices.get(model_name).copied().unwrap_or((0.0, 0.0));
         let tool_store = store.clone();
         let mcp = self
             .mcp
@@ -159,9 +150,6 @@ impl AgentRegistry {
             compact_at_input_tokens: COMPACT_AT_INPUT_TOKENS,
             summary_idle_before: SUMMARY_IDLE_BEFORE,
             personas: self.personas.clone(),
-            prices: self.prices.clone(),
-            price_input_per_mtok,
-            price_output_per_mtok,
             spawner: self.spawner.read().unwrap().clone(),
             mailbox: Some(self.mailbox(&team)),
             mcp,
@@ -365,7 +353,6 @@ mod tests {
         let registry = Arc::new(AgentRegistry::new(
             Models::fixed(HashMap::new(), Some(Arc::new(TrivialProvider))),
             HashMap::new(),
-            HashMap::from([("mock-model".to_string(), (3.0, 15.0))]),
         ));
         registry.start(
             "s1",
@@ -452,7 +439,6 @@ mod tests {
         }
         let registry = Arc::new(AgentRegistry::new(
             Models::fixed(HashMap::new(), Some(Arc::new(TrivialProvider))),
-            HashMap::new(),
             HashMap::new(),
         ));
         for store in [&store_a.store, &store_b] {
@@ -553,7 +539,6 @@ mod tests {
         let mut registry = AgentRegistry::new(
             Models::fixed(HashMap::new(), Some(Arc::new(AnnouncingProvider))),
             HashMap::new(),
-            HashMap::new(),
         );
         registry.nudge = false;
         let registry = Arc::new(registry);
@@ -618,7 +603,6 @@ mod tests {
 
         let registry = Arc::new(AgentRegistry::new(
             Models::fixed(HashMap::new(), Some(Arc::new(TrivialProvider))),
-            HashMap::new(),
             HashMap::new(),
         ));
         registry.start(

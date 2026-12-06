@@ -28,6 +28,7 @@ use bosun_common::types::CreateSessionRequest;
 use bosun_common::types::DirListing;
 use bosun_common::types::ErrorBody;
 use bosun_common::types::NodeUpdateRequest;
+use bosun_store::team_models::ConnectionInfo;
 use bosun_store::team_store::ProviderKeyInfo;
 use schemars::generate::SchemaSettings;
 use serde_json::Value;
@@ -51,8 +52,11 @@ use crate::api::ProviderKeys;
 use crate::api::PushEndpoint;
 use crate::api::PushPublicKey;
 use crate::api::Reader;
+use crate::api::SetConnectionRequest;
 use crate::api::SetProviderKeyRequest;
 use crate::api::SetSecretRequest;
+use crate::api::SetTeamModelRequest;
+use crate::api::TeamModelSlot;
 use crate::api::TreesQuery;
 use crate::api::UpdateDecisionRequest;
 use crate::api::UpdateMcpServerRequest;
@@ -79,6 +83,8 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<UpdateMcpServerRequest>();
     generator.subschema_for::<SetSecretRequest>();
     generator.subschema_for::<SetProviderKeyRequest>();
+    generator.subschema_for::<SetConnectionRequest>();
+    generator.subschema_for::<SetTeamModelRequest>();
     generator.subschema_for::<SubscriptionBody>();
     generator.subschema_for::<PushEndpoint>();
     generator.subschema_for::<DirsQuery>();
@@ -122,6 +128,8 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<SecretInfo>();
     generator.subschema_for::<ProviderKeys>();
     generator.subschema_for::<ProviderKeyInfo>();
+    generator.subschema_for::<ConnectionInfo>();
+    generator.subschema_for::<TeamModelSlot>();
     generator.subschema_for::<PushPublicKey>();
     generator.subschema_for::<ErrorBody>();
 

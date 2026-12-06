@@ -35,6 +35,12 @@
   font-weight: 600;
 }
 
+.subheading {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
 .lead {
   margin: 2px 0 0;
   color: var(--color-muted);
@@ -317,6 +323,7 @@
 
 .segments {
   display: flex;
+  flex-wrap: wrap;
   align-self: flex-start;
   padding: 2px;
   border-radius: var(--radius-md);

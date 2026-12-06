@@ -1,6 +1,7 @@
 import { usePaths } from "../account/account";
 import { Link } from "react-router";
 import type { TreeCard, TreeGroup } from "../api/types";
+import { costText, unknownCostCalls } from "../data/cost";
 import { groupTrees, memberTitle } from "../shell/sidebarGroups";
 import styles from "./WorkList.module.css";
 
@@ -80,7 +81,9 @@ function WorkRow({ tree, now }: { tree: TreeCard; now: number }) {
         </span>
       )}
       <span className={styles.machine}>{tree.root.node}</span>
-      <span className={styles.cost}>${tree.cost.toFixed(2)}</span>
+      <span className={styles.cost}>
+        {costText(tree.cost, unknownCostCalls(tree.members))}
+      </span>
       <span
         className={tree.group === "needs_you" ? styles.answer : styles.open}
       >

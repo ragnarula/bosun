@@ -1,7 +1,9 @@
 //! One team's data stays in that team. Two users each have a personal team,
 //! A and B, with one of everything a team keeps. Every client route is
 //! called with no sign-in, as user B in team A, and as user B in team B with
-//! team A's ids, and no answer carries team A's data.
+//! team A's ids, and no answer carries team A's data. User B, made a member
+//! of team A who is not an admin, is refused every route that needs an
+//! admin, and reads team A's model setup without its keys.
 //!
 //! Two more checks of the plan live next to the code they test, because they
 //! need its private test helpers:
@@ -21,7 +23,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use bosun_agent::adapters::Models;
-use bosun_common::config::ModelConfig;
+use bosun_common::config::ModelDefault;
+use bosun_common::config::ModelSlot;
 use bosun_common::config::PersonaConfig;
 use bosun_common::decision::DecisionMade;
 use bosun_common::decision::NewDecision;
@@ -43,6 +46,8 @@ use bosun_control::sign_in::SESSION_COOKIE;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
 use bosun_store::store::PushSubscription;
+use bosun_store::team_models::ConnectionFields;
+use bosun_store::team_models::TeamModel;
 use bosun_store::team_store::Directory;
 use bosun_store::team_store::TeamId;
 use bosun_store::team_store::TeamStore;
@@ -234,8 +239,22 @@ const ROUTES: &[Route] = &[
         |_| json!({ "label": "New", "value": "sk-a-new-key-of-some-length" }),
     ),
     route("DELETE", "/teams/{team}/keys/{provider}"),
+    route("GET", "/teams/{team}/connections"),
+    with_body(
+        "PUT",
+        "/teams/{team}/connections/{name}",
+        |_| json!({ "kind": "openai", "base_url": "", "label": "New", "key": "sk-a-new-key-of-some-length" }),
+    ),
+    route("DELETE", "/teams/{team}/connections/{name}"),
+    route("GET", "/teams/{team}/models"),
+    with_body(
+        "PUT",
+        "/teams/{team}/models/{slot}",
+        |team| json!({ "connection": team.connection_name, "model_name": "gpt-new" }),
+    ),
+    route("DELETE", "/teams/{team}/models/{slot}"),
+    route("GET", "/teams/{team}/personas"),
     route("GET", "/push/key"),
-    route("GET", "/personas"),
     route("GET", "/me"),
     Route {
         signed_out: SignedOut::Served,
@@ -276,6 +295,9 @@ struct Team {
     secret_name: String,
     secret_value: String,
     key: String,
+    connection_name: String,
+    connection_key: String,
+    model_name: String,
     decision_id: i64,
     decision_title: String,
     mcp_name: String,
@@ -298,6 +320,9 @@ impl Team {
             secret_name: format!("SECRET_{}", tag.to_uppercase()),
             secret_value: format!("secret-value-of-{tag}-0123456789"),
             key: format!("sk-key-of-{tag}-0123456789"),
+            connection_name: format!("connection-{tag}"),
+            connection_key: format!("sk-connection-key-of-{tag}-0123456789"),
+            model_name: format!("model-name-of-{tag}"),
             decision_id: 0,
             decision_title: format!("Decision of {tag}"),
             mcp_name: format!("mcp-{tag}"),
@@ -324,6 +349,9 @@ impl Team {
             self.secret_name.clone(),
             self.secret_value.clone(),
             self.key.clone(),
+            self.connection_name.clone(),
+            self.connection_key.clone(),
+            self.model_name.clone(),
             self.decision_title.clone(),
             self.mcp_name.clone(),
             self.mcp_url.clone(),
@@ -387,6 +415,34 @@ impl Team {
             .await
             .unwrap();
         store
+            .set_connection(
+                &self.connection_name,
+                &ConnectionFields {
+                    kind: "openai",
+                    base_url: "",
+                    label: "Main",
+                    key: Some(&self.connection_key),
+                },
+                self.user,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .set_team_model(&TeamModel {
+                slot: "test-model".into(),
+                connection: self.connection_name.clone(),
+                model_name: self.model_name.clone(),
+                price_input_per_mtok: None,
+                price_output_per_mtok: None,
+                max_output_tokens: None,
+                thinking_budget_tokens: None,
+                updated_by: self.user.to_string(),
+                updated_at_secs: 0,
+            })
+            .await
+            .unwrap();
+        store
             .insert_skill_repo(&self.skill_repo, "github.com", None)
             .await
             .unwrap();
@@ -427,13 +483,16 @@ impl Team {
 }
 
 /// A model the provider never answers for: no test turn reaches it.
-fn test_model() -> ModelConfig {
-    ModelConfig {
-        provider: "anthropic".into(),
-        name: "test-model".into(),
-        base_url: Some("http://127.0.0.1:1".into()),
-        price_input_per_mtok: 0.0,
-        price_output_per_mtok: 0.0,
+fn test_model() -> ModelSlot {
+    ModelSlot {
+        description: String::new(),
+        default: Some(ModelDefault {
+            provider: "anthropic".into(),
+            name: "test-model".into(),
+            base_url: Some("http://127.0.0.1:1".into()),
+            price_input_per_mtok: 0.0,
+            price_output_per_mtok: 0.0,
+        }),
         max_output_tokens: None,
         thinking_budget_tokens: None,
     }
@@ -490,6 +549,11 @@ fn fill(path: &str, path_team: &Team, ids: &Team) -> String {
         .replace("/secrets/{name}", &format!("/secrets/{}", ids.secret_name))
         .replace("/skills/repos/{repo}", &format!("/skills/repos/{repo}"))
         .replace("/keys/{provider}", "/keys/anthropic")
+        .replace(
+            "/connections/{name}",
+            &format!("/connections/{}", ids.connection_name),
+        )
+        .replace("/models/{slot}", "/models/test-model")
         .replace("/auth/start/{provider}", "/auth/start/corp")
         .replace("/auth/callback/{provider}", "/auth/callback/corp")
         .replace("/invitations/{code}", "/invitations/no-such-code");
@@ -546,7 +610,7 @@ fn leaks(team_a: &Team, sent: &str, answer: &str) -> Vec<String> {
 /// Everything team A keeps, to compare before and after team B's calls.
 async fn snapshot(store: &TeamStore, directory: &Directory, team: &Team) -> String {
     format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         store.list_sessions().await.unwrap(),
         store.messages(&team.session, true).await.unwrap(),
         store.events_after(&team.session, 0).await.unwrap(),
@@ -556,6 +620,13 @@ async fn snapshot(store: &TeamStore, directory: &Directory, team: &Team) -> Stri
         store.secret_value(&team.secret_name).await.unwrap(),
         store.list_provider_keys().await.unwrap(),
         store.provider_key("anthropic").await.unwrap(),
+        store.list_connections().await.unwrap(),
+        store
+            .connection(&team.connection_name)
+            .await
+            .unwrap()
+            .map(|connection| connection.key),
+        store.list_team_models().await.unwrap(),
         store.list_skill_repos().await.unwrap(),
         store.list_mcp_servers().await.unwrap(),
         store.push_subscriptions().await.unwrap(),
@@ -606,8 +677,8 @@ impl TwoTeams {
                 Models::new(
                     HashMap::from([("test-model".to_string(), test_model())]),
                     reqwest::Client::new(),
+                    bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
                 ),
-                HashMap::new(),
                 HashMap::new(),
             )),
             personas: HashMap::from([("coder".to_string(), coder())]),
@@ -718,6 +789,15 @@ fn answer_on_other_teams_ids(route: &Route) -> Option<(StatusCode, Option<&'stat
         // shows team A's secret is unchanged.
         ("PUT", "/teams/{team}/secrets/{name}") => Some((StatusCode::OK, None)),
         ("DELETE", "/teams/{team}/secrets/{name}") => Some((StatusCode::NO_CONTENT, None)),
+        // A connection is set and removed by name in the same way: team B
+        // makes and removes its own connection of that name, with its own key.
+        ("PUT", "/teams/{team}/connections/{name}") => Some((StatusCode::OK, None)),
+        ("DELETE", "/teams/{team}/connections/{name}") => Some((StatusCode::NO_CONTENT, None)),
+        // A slot is the operator's, not one team's id. The body names team
+        // A's connection, which team B does not have; the DELETE removes
+        // team B's own team model for the slot.
+        ("PUT", "/teams/{team}/models/{slot}") => not_found("connection_not_found"),
+        ("DELETE", "/teams/{team}/models/{slot}") => Some((StatusCode::NO_CONTENT, None)),
         // The caller's own subscription with that endpoint is removed, if it
         // has one. The snapshot shows team A's subscription stays.
         ("DELETE", "/teams/{team}/push/subscriptions") => Some((StatusCode::NO_CONTENT, None)),
@@ -733,6 +813,36 @@ fn answer_on_other_teams_ids(route: &Route) -> Option<(StatusCode, Option<&'stat
         // checked for team A's values only.
         _ => None,
     }
+}
+
+/// The routes that need the `Admin` extractor. A member who is not an admin
+/// is refused each one with `forbidden`. Add every route whose handler takes
+/// `Admin`.
+const ADMIN_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/teams/{team}/nodes/enrolment"),
+    ("DELETE", "/teams/{team}/nodes/{name}"),
+    ("PUT", "/teams/{team}/keys/{provider}"),
+    ("DELETE", "/teams/{team}/keys/{provider}"),
+    ("PUT", "/teams/{team}/connections/{name}"),
+    ("DELETE", "/teams/{team}/connections/{name}"),
+    ("PUT", "/teams/{team}/models/{slot}"),
+    ("DELETE", "/teams/{team}/models/{slot}"),
+];
+
+/// The routes that read a team's model setup. Every member may call them,
+/// and no answer carries a key.
+const MODEL_SETUP_READS: &[&str] = &[
+    "/teams/{team}/keys",
+    "/teams/{team}/connections",
+    "/teams/{team}/models",
+    "/teams/{team}/personas",
+];
+
+fn listed_route(method: &str, path: &str) -> &'static Route {
+    ROUTES
+        .iter()
+        .find(|route| route.method == method && route.path == path)
+        .unwrap_or_else(|| panic!("{method} {path} is not in ROUTES"))
 }
 
 #[test]
@@ -874,4 +984,68 @@ async fn no_route_gives_one_team_another_teams_data() {
             "team B's node got team A's work: {command}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_member_who_is_not_an_admin_reads_the_model_setup_but_changes_nothing() {
+    let two = TwoTeams::new().await;
+    let (a, b) = (&two.a, &two.b);
+    let directory = &two.state.directory;
+    directory
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO members (team_id, user_id, role) VALUES ($1, $2, 'member')",
+            &[&a.id, &b.user],
+        )
+        .await
+        .unwrap();
+    let before = snapshot(&two.store_a, directory, a).await;
+    let cookie_b = b.cookie();
+
+    for (method, path) in ADMIN_ROUTES {
+        let route = listed_route(method, path);
+        let path = fill(route.path, a, a);
+        let body = (route.body)(a);
+        let (status, answer) = call(two.addr, route, &path, Some(&cookie_b), &body).await;
+        assert_eq!(
+            (status, error_code(&answer).as_deref()),
+            (StatusCode::FORBIDDEN, Some("forbidden")),
+            "{method} {} as a member of team A who is not an admin",
+            route.path
+        );
+    }
+
+    for path in MODEL_SETUP_READS {
+        let route = listed_route("GET", path);
+        let path = fill(route.path, a, a);
+        let (status, answer) = call(two.addr, route, &path, Some(&cookie_b), &Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}: {answer}");
+        for key in [&a.key, &a.connection_key] {
+            assert!(
+                !answer.contains(key.as_str()),
+                "GET {path} answered a key: {answer}"
+            );
+        }
+    }
+    let (_, connections) = call(
+        two.addr,
+        listed_route("GET", "/teams/{team}/connections"),
+        &fill("/teams/{team}/connections", a, a),
+        Some(&cookie_b),
+        &Value::Null,
+    )
+    .await;
+    assert!(
+        connections.contains(&a.connection_name),
+        "a member reads the team's connections: {connections}"
+    );
+
+    assert_eq!(
+        snapshot(&two.store_a, directory, a).await,
+        before,
+        "a member who is not an admin changed nothing of team A's"
+    );
 }

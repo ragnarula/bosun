@@ -737,6 +737,62 @@
       ],
       "type": "object"
     },
+    "ConnectionInfo": {
+      "description": "One of a team's connections as a client sees it. The key is never part\nof it.",
+      "properties": {
+        "base_url": {
+          "description": "Empty for the kind's public API.",
+          "type": "string"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "The provider API the endpoint speaks, such as `anthropic`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "last_used_at_secs": {
+          "description": "When a model call last used the connection, if one has.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "updated_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "used_by": {
+          "description": "The slots whose team models use the connection, in order.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "base_url",
+        "label",
+        "created_by",
+        "created_at_secs",
+        "updated_at_secs",
+        "used_by"
+      ],
+      "type": "object"
+    },
     "CreateSessionRequest": {
       "description": "The body of `POST /api/v1/teams/{team}/sessions`: a root session on `node`, working on\nwhat `source` names.",
       "properties": {
@@ -1575,6 +1631,7 @@
               "type": "string"
             },
             "model": {
+              "description": "The slot the call was made for. Events from before `0006_team_models.sql`,\nimported ones too, hold the provider's model name instead.",
               "type": "string"
             },
             "output_tokens": {
@@ -2797,6 +2854,12 @@
             "string",
             "null"
           ]
+        },
+        "unknown_cost_calls": {
+          "description": "How many of the member's model calls have no cost.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -2808,6 +2871,7 @@
         "model",
         "permission",
         "cost",
+        "unknown_cost_calls",
         "created_at_secs",
         "session_state",
         "status"
@@ -2898,6 +2962,13 @@
             "null"
           ]
         },
+        "connection": {
+          "description": "The team connection the call went through; None for a call through\nthe slot's default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cost": {
           "format": "double",
           "type": [
@@ -2921,7 +2992,15 @@
           "type": "string"
         },
         "model": {
+          "description": "The slot the call was made for. Rows from before `0006_team_models.sql`,\nimported ones too, hold the provider's model name instead.",
           "type": "string"
+        },
+        "model_name": {
+          "description": "The model name sent to the endpoint. None for calls recorded before\nit was kept.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "output_tokens": {
           "format": "uint64",
@@ -2990,6 +3069,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unknown_cost_calls": {
+          "description": "How many calls have no cost, because their team model has no prices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -2998,6 +3083,7 @@
         "total_cached_input_tokens",
         "total_output_tokens",
         "total_cost",
+        "unknown_cost_calls",
         "completion_calls",
         "compaction_calls"
       ],
@@ -3241,7 +3327,7 @@
       "type": "string"
     },
     "PersonaSummary": {
-      "description": "One configured persona as the clients need it: the name for the dropdown\nvalue, the description to show beside it, the model and permission its\nsessions run with, and whether it is the default.",
+      "description": "One configured persona as the clients need it: the name for the dropdown\nvalue, the description to show beside it, the model and permission its\nsessions run with, whether it is the default, and the state of its\nmodel's slot for the team.",
       "properties": {
         "default": {
           "type": "boolean"
@@ -3257,6 +3343,9 @@
         },
         "permission": {
           "$ref": "#/$defs/Permission"
+        },
+        "state": {
+          "$ref": "#/$defs/SlotState"
         }
       },
       "required": [
@@ -3264,7 +3353,8 @@
         "description",
         "model",
         "permission",
-        "default"
+        "default",
+        "state"
       ],
       "type": "object"
     },
@@ -3938,7 +4028,7 @@
         },
         "cost": {
           "default": 0.0,
-          "description": "The summed cost of the session's metered model calls.",
+          "description": "The summed cost of the session's model calls whose cost is known.",
           "format": "double",
           "type": "number"
         },
@@ -4036,6 +4126,13 @@
             "total": 0
           },
           "description": "The session's task list, counted by status."
+        },
+        "unknown_cost_calls": {
+          "default": 0,
+          "description": "How many of the session's model calls have no cost, because their\nteam model has no prices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -4086,7 +4183,7 @@
         },
         "cost": {
           "default": 0.0,
-          "description": "The summed cost of the session's metered model calls.",
+          "description": "The summed cost of the session's model calls whose cost is known.",
           "format": "double",
           "type": "number"
         },
@@ -4187,6 +4284,13 @@
             "total": 0
           },
           "description": "The session's task list, counted by status."
+        },
+        "unknown_cost_calls": {
+          "default": 0,
+          "description": "How many of the session's model calls have no cost, because their\nteam model has no prices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -4198,6 +4302,35 @@
         "state",
         "created_at_secs",
         "status"
+      ],
+      "type": "object"
+    },
+    "SetConnectionRequest": {
+      "description": "The body of `PUT /api/v1/teams/{team}/connections/{name}`. A `key` left\nout keeps the stored key.",
+      "properties": {
+        "base_url": {
+          "description": "Empty for the kind's public API.",
+          "type": "string"
+        },
+        "key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "One of the supported provider kinds, such as `openai`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "base_url",
+        "label"
       ],
       "type": "object"
     },
@@ -4229,6 +4362,58 @@
       ],
       "type": "object"
     },
+    "SetTeamModelRequest": {
+      "description": "The body of `PUT /api/v1/teams/{team}/models/{slot}`. Who changed it and\nwhen come from the request, not from the body.",
+      "properties": {
+        "connection": {
+          "description": "The name of one of the team's connections.",
+          "type": "string"
+        },
+        "max_output_tokens": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model_name": {
+          "description": "The model name sent to the connection's endpoint.",
+          "type": "string"
+        },
+        "price_input_per_mtok": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "price_output_per_mtok": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "thinking_budget_tokens": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "connection",
+        "model_name"
+      ],
+      "type": "object"
+    },
     "SignInStartQuery": {
       "description": "The query of a sign-in start.",
       "properties": {
@@ -4253,7 +4438,7 @@
       "description": "What changed since the reader last left the Work list.",
       "properties": {
         "cost": {
-          "description": "The cost of the model calls recorded since then.",
+          "description": "The cost of the model calls recorded since then whose cost is known.",
           "format": "double",
           "type": "number"
         },
@@ -4289,6 +4474,12 @@
             "integer",
             "null"
           ]
+        },
+        "unknown_cost_calls": {
+          "description": "How many of those calls have no cost.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -4296,6 +4487,7 @@
         "need_you",
         "decisions_alone",
         "cost",
+        "unknown_cost_calls",
         "parked_after_days"
       ],
       "type": "object"
@@ -4354,6 +4546,54 @@
         "package_count"
       ],
       "type": "object"
+    },
+    "SlotDefault": {
+      "description": "The operator's default endpoint and model of a slot.",
+      "properties": {
+        "base_url": {
+          "description": "None for the provider's public API.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SlotState": {
+      "description": "Where a team's calls for one slot go, or why they cannot go anywhere.",
+      "oneOf": [
+        {
+          "const": "team_model",
+          "description": "To the team's own connection, through its team model.",
+          "type": "string"
+        },
+        {
+          "const": "default",
+          "description": "To the operator's default, with the team's key for its provider.",
+          "type": "string"
+        },
+        {
+          "const": "default_without_key",
+          "description": "The slot has a default, but the team has no key for its provider.",
+          "type": "string"
+        },
+        {
+          "const": "not_set_up",
+          "description": "The slot has no default and the team has no team model for it.",
+          "type": "string"
+        }
+      ]
     },
     "StateWord": {
       "description": "The word of a member's state pill. On the wire it is the word itself.",
@@ -4442,6 +4682,95 @@
         "total",
         "done",
         "in_progress"
+      ],
+      "type": "object"
+    },
+    "TeamModelChoice": {
+      "description": "A team's mapping of a slot. A price of None is unknown; a budget of None\ncomes from the slot's default.",
+      "properties": {
+        "connection": {
+          "type": "string"
+        },
+        "max_output_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model_name": {
+          "description": "The model name sent to the connection's endpoint.",
+          "type": "string"
+        },
+        "price_input_per_mtok": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "price_output_per_mtok": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "thinking_budget_tokens": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "connection",
+        "model_name"
+      ],
+      "type": "object"
+    },
+    "TeamModelSlot": {
+      "description": "One configured slot as a team has it, in the answer of\n`GET /api/v1/teams/{team}/models`.",
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlotDefault"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the slot's calls go when the team maps nothing, if anywhere."
+        },
+        "description": {
+          "type": "string"
+        },
+        "slot": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/SlotState"
+        },
+        "team_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TeamModelChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The team's mapping of the slot, if it has one."
+        }
+      },
+      "required": [
+        "slot",
+        "description",
+        "state"
       ],
       "type": "object"
     },

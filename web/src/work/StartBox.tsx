@@ -13,7 +13,7 @@ import { ApiError } from "../api/client";
 import type { CreateSessionRequest, NodeHealth, Session } from "../api/types";
 import { useMcpServers, usePersonas } from "../data/queries";
 import { useApi, usePlatform } from "../platform/context";
-import { SetupKeysLink } from "../setup/SetupKeysLink";
+import { SetupLink } from "../setup/SetupLink";
 import { FolderBrowser } from "./FolderBrowser";
 import styles from "./StartBox.module.css";
 import {
@@ -293,12 +293,7 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
       {error && (
         <p role="alert" className={styles.error}>
           {error.message}
-          {error.code === "provider_key_missing" && (
-            <>
-              {" "}
-              <SetupKeysLink />
-            </>
-          )}
+          <SetupLink code={error.code} />
         </p>
       )}
     </form>

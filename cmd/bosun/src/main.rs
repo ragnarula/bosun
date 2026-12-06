@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::env;
 use std::future::IntoFuture;
 use std::path::PathBuf;
@@ -8,6 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bosun_agent::adapters::Models;
 use bosun_agent::adapters::SUPPORTED_PROVIDERS;
+use bosun_agent::model_url::TeamHttp;
 use bosun_common::config::ControlConfig;
 use bosun_common::config::NodeConfig;
 use bosun_common::config::SecretValueError;
@@ -308,19 +308,17 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         .context("failed to load persona prompts")?;
     let directory = open_database(&config).await?;
 
-    let mut prices: HashMap<String, (f64, f64)> = HashMap::new();
-    for (name, model) in &config.models {
-        if !SUPPORTED_PROVIDERS.contains(&model.provider.as_str()) {
+    for (name, slot) in &config.models {
+        let Some(default) = &slot.default else {
+            continue;
+        };
+        if !SUPPORTED_PROVIDERS.contains(&default.provider.as_str()) {
             anyhow::bail!(
                 "model {name} has provider {}, which is not one of {}",
-                model.provider,
+                default.provider,
                 SUPPORTED_PROVIDERS.join(", ")
             );
         }
-        prices.insert(
-            name.clone(),
-            (model.price_input_per_mtok, model.price_output_per_mtok),
-        );
     }
     if config.models.is_empty() {
         warn!("no models configured; sessions cannot run");
@@ -341,9 +339,13 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         .await
         .context("failed to list the teams")?;
     mcp.start(&stores).await;
-    // One HTTP client for every model call, so calls share its connections.
-    let models = Models::new(config.models.clone(), reqwest::Client::new());
-    let mut loops = AgentRegistry::new(models, config.personas.clone(), prices);
+    // One HTTP client for the operator's model defaults, so calls share its
+    // connections, and one for team connections, which checks addresses.
+    let http = reqwest::Client::new();
+    let team_http = TeamHttp::new(&http, config.allow_private_model_urls)
+        .context("failed to build the HTTP client for team connections")?;
+    let models = Models::new(config.models.clone(), http, team_http);
+    let mut loops = AgentRegistry::new(models, config.personas.clone());
     loops.mcp = Some(mcp.clone());
     loops.nudge = config.nudge;
     let github = GitHubClient::new(

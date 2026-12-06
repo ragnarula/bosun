@@ -32,6 +32,12 @@ pub enum StoreError {
     SecretNotFound { name: String },
     #[error("the team has no key for provider {provider}")]
     ProviderKeyNotFound { provider: String },
+    #[error("connection {name} was not found")]
+    ConnectionNotFound { name: String },
+    #[error("connection {name} needs a key, because it is new or its kind or base URL changes")]
+    ConnectionKeyMissing { name: String },
+    #[error("connection {name} is used by the team models for {}", slots.join(", "))]
+    ConnectionInUse { name: String, slots: Vec<String> },
     #[error(
         "skill package {address} belongs to repo {package_repo}, not the repo being replaced ({repo})"
     )]
@@ -47,8 +53,16 @@ pub enum StoreError {
 pub struct ModelCall {
     pub id: i64,
     pub session_id: String,
+    /// The slot the call was made for. Rows from before `0006_team_models.sql`,
+    /// imported ones too, hold the provider's model name instead.
     pub model: String,
+    /// The model name sent to the endpoint. None for calls recorded before
+    /// it was kept.
+    pub model_name: Option<String>,
     pub provider: String,
+    /// The team connection the call went through; None for a call through
+    /// the slot's default.
+    pub connection: Option<String>,
     pub kind: String,
     pub input_tokens: Option<u64>,
     /// How many of `input_tokens` the provider read from its prompt cache.

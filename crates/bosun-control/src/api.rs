@@ -39,10 +39,16 @@ use axum::routing::get;
 use axum::routing::on;
 use axum::routing::post;
 use bosun_agent::adapters::ConnectError;
+use bosun_agent::adapters::SUPPORTED_PROVIDERS;
+use bosun_agent::adapters::SlotState;
+use bosun_agent::adapters::TeamSlot;
 use bosun_agent::agent_loop::CRASH_FAILURE_TEXT;
 use bosun_agent::agent_loop::LoopEvent;
 use bosun_agent::agent_loop::RESTART_REPORT_TEXT;
 use bosun_agent::agent_loop::author_child_event;
+use bosun_agent::model_url::ModelUrlRefused;
+use bosun_agent::model_url::check_form;
+use bosun_agent::model_url::check_resolves_public;
 use bosun_common::ask::InvalidAnswers;
 use bosun_common::ask::ReaderAnswer;
 use bosun_common::ask::answer_texts;
@@ -111,6 +117,9 @@ use bosun_store::store::ModelCall;
 use bosun_store::store::RouteAnswer;
 use bosun_store::store::ScopedEvent;
 use bosun_store::store::StoreError;
+use bosun_store::team_models::ConnectionFields;
+use bosun_store::team_models::ConnectionInfo;
+use bosun_store::team_models::TeamModel;
 use bosun_store::team_store::Directory;
 use bosun_store::team_store::ProviderKeyInfo;
 use bosun_store::team_store::TeamId;
@@ -353,8 +362,38 @@ pub enum ApiError {
     ProviderKeyInvalid,
     #[error("the team has no key for provider {provider}")]
     ProviderKeyNotFound { provider: String },
-    #[error("the team has no key for provider {provider}; a team admin can add one in Setup, Keys")]
+    #[error(
+        "the team has no key for provider {provider}; a team admin can add one in Setup, Models"
+    )]
     ProviderKeyMissing { provider: String },
+    #[error(
+        "model {slot} is not set up for the team; a team admin can choose where it goes in Setup, Models"
+    )]
+    ModelNotSetUp { slot: String },
+    #[error("connection {name} was not found")]
+    ConnectionNotFound { name: String },
+    #[error(
+        "connection name {name} is not valid: it holds 1 to {MAX_NODE_NAME_BYTES} of A to Z, a to z, 0 to 9, ., _ and -"
+    )]
+    ConnectionNameInvalid { name: String },
+    #[error("connection kind {kind} is not one of {}", SUPPORTED_PROVIDERS.join(", "))]
+    ConnectionKindUnknown { kind: String },
+    #[error(
+        "a connection key is 1 to {MAX_PROVIDER_KEY_BYTES} bytes long and its label at most {MAX_PROVIDER_KEY_LABEL_CHARS} characters"
+    )]
+    ConnectionKeyInvalid,
+    #[error(transparent)]
+    ModelUrlRefused(#[from] ModelUrlRefused),
+    #[error("connection {name} needs a key, because it is new or its kind or base URL changes")]
+    ConnectionKeyMissing { name: String },
+    #[error("connection {name} is used by the team models for {}", slots.join(", "))]
+    ConnectionInUse { name: String, slots: Vec<String> },
+    #[error("model {slot} is not one of the configured models")]
+    ModelNotFound { slot: String },
+    #[error(
+        "a team model has a model name of 1 to {MAX_MODEL_NAME_CHARS} characters without control characters or spaces at either end, prices of 0 or more and an output budget above 0"
+    )]
+    TeamModelInvalid,
     #[error("team {team} was not found")]
     TeamNotFound { team: String },
     #[error("an invitation is needed to create an account")]
@@ -397,6 +436,11 @@ impl From<StoreError> for ApiError {
             StoreError::ProviderKeyNotFound { provider } => {
                 ApiError::ProviderKeyNotFound { provider }
             }
+            StoreError::ConnectionNotFound { name } => ApiError::ConnectionNotFound { name },
+            StoreError::ConnectionKeyMissing { name } => ApiError::ConnectionKeyMissing { name },
+            StoreError::ConnectionInUse { name, slots } => {
+                ApiError::ConnectionInUse { name, slots }
+            }
             StoreError::PackageRepoMismatch {
                 repo,
                 address,
@@ -438,6 +482,13 @@ impl ApiError {
             | ApiError::ProviderUnknown { .. }
             | ApiError::ProviderKeyInvalid
             | ApiError::ProviderKeyMissing { .. }
+            | ApiError::ModelNotSetUp { .. }
+            | ApiError::ConnectionKeyMissing { .. }
+            | ApiError::ConnectionNameInvalid { .. }
+            | ApiError::ConnectionKindUnknown { .. }
+            | ApiError::ConnectionKeyInvalid
+            | ApiError::ModelUrlRefused(_)
+            | ApiError::TeamModelInvalid
             | ApiError::MessageEmpty
             | ApiError::PathInvalid { .. }
             | ApiError::TitleEmpty
@@ -472,6 +523,7 @@ impl ApiError {
             | ApiError::NotOnGithub { .. }
             | ApiError::RepoAlreadyExists { .. }
             | ApiError::McpServerAlreadyExists { .. }
+            | ApiError::ConnectionInUse { .. }
             | ApiError::NodeNameTaken { .. } => StatusCode::CONFLICT,
             ApiError::SessionNotFound { .. }
             | ApiError::DecisionNotFound { .. }
@@ -479,6 +531,8 @@ impl ApiError {
             | ApiError::McpServerNotFound { .. }
             | ApiError::SecretNotFound { .. }
             | ApiError::ProviderKeyNotFound { .. }
+            | ApiError::ConnectionNotFound { .. }
+            | ApiError::ModelNotFound { .. }
             | ApiError::ProviderNotFound { .. }
             | ApiError::TeamNotFound { .. }
             | ApiError::NodeNotFound { .. }
@@ -580,6 +634,16 @@ impl ApiError {
             ApiError::ProviderKeyInvalid => "provider_key_invalid",
             ApiError::ProviderKeyNotFound { .. } => "provider_key_not_found",
             ApiError::ProviderKeyMissing { .. } => "provider_key_missing",
+            ApiError::ModelNotSetUp { .. } => "model_not_set_up",
+            ApiError::ConnectionNotFound { .. } => "connection_not_found",
+            ApiError::ConnectionNameInvalid { .. } => "connection_name_invalid",
+            ApiError::ConnectionKindUnknown { .. } => "connection_kind_unknown",
+            ApiError::ConnectionKeyInvalid => "connection_key_invalid",
+            ApiError::ModelUrlRefused(_) => "model_url_refused",
+            ApiError::ConnectionKeyMissing { .. } => "connection_key_missing",
+            ApiError::ConnectionInUse { .. } => "connection_in_use",
+            ApiError::ModelNotFound { .. } => "model_not_found",
+            ApiError::TeamModelInvalid => "team_model_invalid",
             ApiError::TeamNotFound { .. } => "team_not_found",
             ApiError::InvitationRequired => "invitation_required",
             ApiError::InvitationInvalid => "invitation_invalid",
@@ -684,15 +748,17 @@ impl AppState {
         self.loops.models.providers()
     }
 
-    /// Fails with `ProviderKeyMissing` when the team of `store` has no key
-    /// for the provider of `model`, so a session that could never call its
-    /// model is not started.
-    async fn check_model_key(&self, store: &TeamStore, model: &str) -> Result<(), ApiError> {
-        match self.loops.models.check_key(store, model).await {
+    /// Fails with `ProviderKeyMissing` when slot `model` goes to its default
+    /// and the team of `store` has no key for the default's provider, and
+    /// with `ModelNotSetUp` when the slot has neither a team model nor a
+    /// default, so a session that could never call its model is not started.
+    async fn check_model_ready(&self, store: &TeamStore, model: &str) -> Result<(), ApiError> {
+        match self.loops.models.check_ready(store, model).await {
             Ok(()) => Ok(()),
             Err(ConnectError::NoKey { provider }) => Err(ApiError::ProviderKeyMissing { provider }),
+            Err(ConnectError::NotSetUp { slot }) => Err(ApiError::ModelNotSetUp { slot }),
             Err(error) => Err(ApiError::Internal(
-                anyhow::Error::from(error).context("failed to check the team's model key"),
+                anyhow::Error::from(error).context("failed to check the team's model"),
             )),
         }
     }
@@ -1104,7 +1170,6 @@ pub fn client_routes() -> Vec<(Method, String)> {
 fn api_routes() -> Vec<ClientRoute> {
     vec![
         route(Method::GET, "/push/key", push_key),
-        route(Method::GET, "/personas", personas),
         route(Method::GET, "/auth/providers", auth_providers),
         route(Method::GET, "/auth/start/{provider}", crate::sign_in::start),
         route(
@@ -1214,6 +1279,13 @@ fn team_routes() -> Vec<ClientRoute> {
         route(Method::GET, "/keys", provider_keys),
         route(Method::PUT, "/keys/{provider}", set_provider_key),
         route(Method::DELETE, "/keys/{provider}", remove_provider_key),
+        route(Method::GET, "/connections", connections),
+        route(Method::PUT, "/connections/{name}", set_connection),
+        route(Method::DELETE, "/connections/{name}", remove_connection),
+        route(Method::GET, "/models", team_models),
+        route(Method::PUT, "/models/{slot}", set_team_model),
+        route(Method::DELETE, "/models/{slot}", remove_team_model),
+        route(Method::GET, "/personas", personas),
     ]
 }
 
@@ -1569,7 +1641,8 @@ async fn auth_providers(State(state): State<Arc<AppState>>) -> Json<Vec<Identity
 
 /// One configured persona as the clients need it: the name for the dropdown
 /// value, the description to show beside it, the model and permission its
-/// sessions run with, and whether it is the default.
+/// sessions run with, whether it is the default, and the state of its
+/// model's slot for the team.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PersonaSummary {
     pub name: String,
@@ -1577,19 +1650,29 @@ pub struct PersonaSummary {
     pub model: String,
     pub permission: Permission,
     pub default: bool,
+    pub state: SlotState,
 }
 
 /// The configured personas for the persona dropdowns, by name, with the
-/// default persona marked.
-#[instrument(skip_all, fields(user_id = %signed_in.user_id))]
+/// default persona marked. The personas are the operator's; the states are
+/// the team's, so the route is a team route.
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn personas(
     State(state): State<Arc<AppState>>,
-    signed_in: SignedIn,
-) -> Json<Vec<PersonaSummary>> {
+    caller: Caller,
+) -> Result<Json<Vec<PersonaSummary>>, ApiError> {
+    let slot_states: HashMap<&str, SlotState> = state
+        .loops
+        .models
+        .team_slots(&caller.store)
+        .await?
+        .into_iter()
+        .map(|slot| (slot.name, slot.state))
+        .collect();
     let default = state.default_persona.as_deref();
     let mut names: Vec<&String> = state.personas.keys().collect();
     names.sort();
-    Json(
+    Ok(Json(
         names
             .into_iter()
             .map(|name| {
@@ -1600,10 +1683,15 @@ async fn personas(
                     model: persona.model.clone(),
                     permission: persona.permission,
                     default: Some(name.as_str()) == default,
+                    // Boot refuses a persona whose model is not a slot.
+                    state: slot_states
+                        .get(persona.model.as_str())
+                        .copied()
+                        .unwrap_or(SlotState::NotSetUp),
                 }
             })
             .collect(),
-    )
+    ))
 }
 
 async fn session_views(store: &TeamStore) -> Result<Vec<SessionView>, ApiError> {
@@ -1921,7 +2009,7 @@ async fn open_decision_chat(
             model: maker.model.clone(),
         });
     }
-    state.check_model_key(store, &maker.model).await?;
+    state.check_model_ready(store, &maker.model).await?;
     if state
         .registry
         .node(store.team_id(), &maker.node, SystemTime::now())
@@ -2130,6 +2218,8 @@ pub struct ModelCallSummary {
     pub total_cached_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cost: f64,
+    /// How many calls have no cost, because their team model has no prices.
+    pub unknown_cost_calls: u64,
     pub completion_calls: u64,
     pub compaction_calls: u64,
 }
@@ -2157,6 +2247,7 @@ async fn session_model_calls(
             .map(|call| call.output_tokens.unwrap_or(0))
             .sum(),
         total_cost: calls.iter().map(|call| call.cost.unwrap_or(0.0)).sum(),
+        unknown_cost_calls: calls.iter().filter(|call| call.cost.is_none()).count() as u64,
         completion_calls: calls
             .iter()
             .filter(|call| call.kind == "completion")
@@ -2183,7 +2274,9 @@ async fn create_session(
     // behind. The MCP selection resolves before the node sees a command too,
     // so a bad server name also fails cleanly.
     let (persona, config) = state.resolve_persona(&req.persona)?;
-    state.check_model_key(&caller.store, &config.model).await?;
+    state
+        .check_model_ready(&caller.store, &config.model)
+        .await?;
     let mcp_servers = resolve_mcp_servers(&caller.store, &req.mcp_servers).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
 
@@ -2293,7 +2386,7 @@ async fn fork(
         });
     }
     state
-        .check_model_key(&caller.store, &original.model)
+        .check_model_ready(&caller.store, &original.model)
         .await?;
     if state
         .registry
@@ -2872,6 +2965,263 @@ async fn remove_provider_key(
     ApiPath(ProviderPath { provider }): ApiPath<ProviderPath>,
 ) -> Result<StatusCode, ApiError> {
     admin.store.delete_provider_key(&provider).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The longest model name a team model sends, in characters. Real names
+/// are far shorter.
+pub(crate) const MAX_MODEL_NAME_CHARS: usize = 200;
+
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn connections(caller: Caller) -> Result<Json<Vec<ConnectionInfo>>, ApiError> {
+    Ok(Json(caller.store.list_connections().await?))
+}
+
+/// The body of `PUT /api/v1/teams/{team}/connections/{name}`. A `key` left
+/// out keeps the stored key.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct SetConnectionRequest {
+    /// One of the supported provider kinds, such as `openai`.
+    kind: String,
+    /// Empty for the kind's public API.
+    base_url: String,
+    label: String,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+// The key and the base URL are never logged: the span records the name only.
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, connection = %name))]
+async fn set_connection(
+    State(state): State<Arc<AppState>>,
+    Admin(admin): Admin,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
+    ApiJson(req): ApiJson<SetConnectionRequest>,
+) -> Result<Json<ConnectionInfo>, ApiError> {
+    if !node_name_is_valid(&name) {
+        return Err(ApiError::ConnectionNameInvalid { name });
+    }
+    if !SUPPORTED_PROVIDERS.contains(&req.kind.as_str()) {
+        return Err(ApiError::ConnectionKindUnknown { kind: req.kind });
+    }
+    if req
+        .key
+        .as_deref()
+        .is_some_and(|key| key.trim().is_empty() || key.len() > MAX_PROVIDER_KEY_BYTES)
+        || req.label.chars().count() > MAX_PROVIDER_KEY_LABEL_CHARS
+    {
+        return Err(ApiError::ConnectionKeyInvalid);
+    }
+    // The store refuses this too; checking first saves a name lookup.
+    if req.key.is_none() && admin.store.connection(&name).await?.is_none() {
+        return Err(ApiError::ConnectionKeyMissing { name });
+    }
+    let base_url = checked_base_url(&req.base_url, state.loops.models.allow_private_urls()).await?;
+    let now = bosun_common::time::unix_secs(SystemTime::now());
+    let connection = admin
+        .store
+        .set_connection(
+            &name,
+            &ConnectionFields {
+                kind: &req.kind,
+                base_url: &base_url,
+                label: &req.label,
+                key: req.key.as_deref(),
+            },
+            &admin.user_id,
+            now,
+        )
+        .await?;
+    Ok(Json(connection))
+}
+
+/// `base_url` normalised, once it passes the form check and, unless private
+/// URLs are allowed, resolves only to public addresses. Empty means the
+/// kind's public API and needs no check.
+async fn checked_base_url(base_url: &str, allow_private: bool) -> Result<String, ModelUrlRefused> {
+    if base_url.is_empty() {
+        return Ok(String::new());
+    }
+    let url = check_form(base_url, allow_private)?;
+    if !allow_private {
+        check_resolves_public(&url).await?;
+    }
+    Ok(url.into())
+}
+
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, connection = %name))]
+async fn remove_connection(
+    Admin(admin): Admin,
+    ApiPath(NamePath { name }): ApiPath<NamePath>,
+) -> Result<StatusCode, ApiError> {
+    admin.store.delete_connection(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The `{slot}` segment of a team route's path.
+#[derive(Deserialize)]
+pub(crate) struct SlotPath {
+    slot: String,
+}
+
+/// One configured slot as a team has it, in the answer of
+/// `GET /api/v1/teams/{team}/models`.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct TeamModelSlot {
+    slot: String,
+    description: String,
+    /// Where the slot's calls go when the team maps nothing, if anywhere.
+    default: Option<SlotDefault>,
+    /// The team's mapping of the slot, if it has one.
+    team_model: Option<TeamModelChoice>,
+    state: SlotState,
+}
+
+/// The operator's default endpoint and model of a slot.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct SlotDefault {
+    provider: String,
+    name: String,
+    /// None for the provider's public API.
+    base_url: Option<String>,
+}
+
+/// A team's mapping of a slot. A price of None is unknown; a budget of None
+/// comes from the slot's default.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct TeamModelChoice {
+    connection: String,
+    /// The model name sent to the connection's endpoint.
+    model_name: String,
+    price_input_per_mtok: Option<f64>,
+    price_output_per_mtok: Option<f64>,
+    max_output_tokens: Option<u32>,
+    thinking_budget_tokens: Option<u32>,
+}
+
+impl From<TeamSlot<'_>> for TeamModelSlot {
+    fn from(slot: TeamSlot<'_>) -> Self {
+        TeamModelSlot {
+            slot: slot.name.to_string(),
+            description: slot.slot.description.clone(),
+            default: slot.slot.default.as_ref().map(|default| SlotDefault {
+                provider: default.provider.clone(),
+                name: default.name.clone(),
+                base_url: default.base_url.clone(),
+            }),
+            team_model: slot.team_model.map(|model| TeamModelChoice {
+                connection: model.connection,
+                model_name: model.model_name,
+                price_input_per_mtok: model.price_input_per_mtok,
+                price_output_per_mtok: model.price_output_per_mtok,
+                max_output_tokens: model.max_output_tokens,
+                thinking_budget_tokens: model.thinking_budget_tokens,
+            }),
+            state: slot.state,
+        }
+    }
+}
+
+#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
+async fn team_models(
+    State(state): State<Arc<AppState>>,
+    caller: Caller,
+) -> Result<Json<Vec<TeamModelSlot>>, ApiError> {
+    let slots = state.loops.models.team_slots(&caller.store).await?;
+    Ok(Json(slots.into_iter().map(TeamModelSlot::from).collect()))
+}
+
+/// The body of `PUT /api/v1/teams/{team}/models/{slot}`. Who changed it and
+/// when come from the request, not from the body.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct SetTeamModelRequest {
+    /// The name of one of the team's connections.
+    connection: String,
+    /// The model name sent to the connection's endpoint.
+    model_name: String,
+    #[serde(default)]
+    price_input_per_mtok: Option<f64>,
+    #[serde(default)]
+    price_output_per_mtok: Option<f64>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    thinking_budget_tokens: Option<u32>,
+}
+
+impl SetTeamModelRequest {
+    fn is_valid(&self) -> bool {
+        let price_is_valid = |price: Option<f64>| price.is_none_or(|p| p.is_finite() && p >= 0.0);
+        !self.model_name.is_empty()
+            && self.model_name.trim() == self.model_name
+            && !self.model_name.chars().any(char::is_control)
+            && self.model_name.chars().count() <= MAX_MODEL_NAME_CHARS
+            && price_is_valid(self.price_input_per_mtok)
+            && price_is_valid(self.price_output_per_mtok)
+            && self.max_output_tokens != Some(0)
+    }
+}
+
+/// Fails with `ModelNotFound` unless `slot` is a configured slot.
+fn check_slot(state: &AppState, slot: &str) -> Result<(), ApiError> {
+    match state.loops.models.slot(slot) {
+        Some(_) => Ok(()),
+        None => Err(ApiError::ModelNotFound {
+            slot: slot.to_string(),
+        }),
+    }
+}
+
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, slot = %slot))]
+async fn set_team_model(
+    State(state): State<Arc<AppState>>,
+    Admin(admin): Admin,
+    ApiPath(SlotPath { slot }): ApiPath<SlotPath>,
+    ApiJson(req): ApiJson<SetTeamModelRequest>,
+) -> Result<Json<TeamModelSlot>, ApiError> {
+    check_slot(&state, &slot)?;
+    if !req.is_valid() {
+        return Err(ApiError::TeamModelInvalid);
+    }
+    let now = bosun_common::time::unix_secs(SystemTime::now());
+    admin
+        .store
+        .set_team_model(&TeamModel {
+            slot: slot.clone(),
+            connection: req.connection,
+            model_name: req.model_name,
+            price_input_per_mtok: req.price_input_per_mtok,
+            price_output_per_mtok: req.price_output_per_mtok,
+            max_output_tokens: req.max_output_tokens,
+            thinking_budget_tokens: req.thinking_budget_tokens,
+            updated_by: admin.user_id.clone(),
+            updated_at_secs: now,
+        })
+        .await?;
+    let mapped = state
+        .loops
+        .models
+        .team_slots(&admin.store)
+        .await?
+        .into_iter()
+        .find(|each| each.name == slot)
+        .ok_or(ApiError::ModelNotFound { slot })?;
+    Ok(Json(mapped.into()))
+}
+
+/// Puts the slot back on its default. A slot without a team model is left
+/// as it is. A team model of a slot the operator has since removed is
+/// removed too, so it does not keep its connection in use.
+#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, slot = %slot))]
+async fn remove_team_model(
+    State(state): State<Arc<AppState>>,
+    Admin(admin): Admin,
+    ApiPath(SlotPath { slot }): ApiPath<SlotPath>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = admin.store.delete_team_model(&slot).await?;
+    if !deleted {
+        check_slot(&state, &slot)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3476,7 +3826,7 @@ async fn switch_persona(
     persona: String,
 ) -> Result<(), ApiError> {
     let (name, config) = state.resolve_persona(&Some(persona))?;
-    state.check_model_key(store, &config.model).await?;
+    state.check_model_ready(store, &config.model).await?;
     let permission_changed = session.permission != config.permission;
     store
         .switch_persona(
@@ -3879,7 +4229,8 @@ pub(crate) mod tests {
     use bosun_agent::provider::StreamEvent;
     use bosun_common::ask::Ask;
     use bosun_common::ask::Question;
-    use bosun_common::config::ModelConfig;
+    use bosun_common::config::ModelDefault;
+    use bosun_common::config::ModelSlot;
     use bosun_common::session::Event;
     use bosun_common::tool::ToolMsg;
     use bosun_common::tool::ToolOp;
@@ -3887,6 +4238,7 @@ pub(crate) mod tests {
     use bosun_common::tool::write_tool_frame;
     use bosun_common::types::SessionInfo;
     use bosun_common::types::UpdateStatus;
+    use bosun_store::team_models::TeamModel;
     use bosun_store::team_store::TeamId;
     use bosun_store::testing::TEST_TEAM;
     use bosun_store::testing::TEST_USER;
@@ -4133,7 +4485,7 @@ pub(crate) mod tests {
             directory: Directory::new(store.database.pool.clone()),
             master_key: test_master_key(),
             github: dead_github(),
-            loops: Arc::new(AgentRegistry::new(models, HashMap::new(), HashMap::new())),
+            loops: Arc::new(AgentRegistry::new(models, HashMap::new())),
             personas: HashMap::new(),
             default_persona: None,
             oauth_redirect_uri: redirect_uri.map(str::to_string),
@@ -4330,7 +4682,6 @@ pub(crate) mod tests {
                     None,
                 ),
                 HashMap::new(),
-                HashMap::new(),
             )),
             personas: personas
                 .iter()
@@ -4423,7 +4774,7 @@ pub(crate) mod tests {
             directory: Directory::new(store.database.pool.clone()),
             master_key: test_master_key(),
             github: dead_github(),
-            loops: Arc::new(AgentRegistry::new(models, personas.clone(), HashMap::new())),
+            loops: Arc::new(AgentRegistry::new(models, personas.clone())),
             personas,
             default_persona: default_persona.map(ToString::to_string),
             oauth_redirect_uri: None,
@@ -5106,7 +5457,7 @@ pub(crate) mod tests {
         let client = client();
 
         let personas: Value = client
-            .get(format!("http://{addr}/api/v1/personas"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/personas"))
             .send()
             .await
             .unwrap()
@@ -5177,7 +5528,7 @@ pub(crate) mod tests {
         let client = client();
 
         let response = client
-            .get(format!("http://{addr}/api/v1/personas"))
+            .get(format!("http://{addr}/api/v1/teams/team-a/personas"))
             .send()
             .await
             .unwrap();
@@ -6488,16 +6839,19 @@ pub(crate) mod tests {
     }
 
     fn openai_provider_with_model(addr: SocketAddr, model: &str) -> Arc<dyn Provider> {
-        let config = ModelConfig {
-            provider: "openai".into(),
-            name: model.into(),
-            base_url: Some(format!("http://{addr}")),
-            price_input_per_mtok: 0.0,
-            price_output_per_mtok: 0.0,
-            max_output_tokens: None,
-            thinking_budget_tokens: None,
-        };
-        Arc::from(provider_for(&config, "x", &reqwest::Client::new()).unwrap())
+        let base_url = format!("http://{addr}");
+        Arc::from(
+            provider_for(
+                "openai",
+                model,
+                Some(&base_url),
+                None,
+                None,
+                "x",
+                &reqwest::Client::new(),
+            )
+            .unwrap(),
+        )
     }
 
     #[tokio::test]
@@ -6516,7 +6870,6 @@ pub(crate) mod tests {
                     HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
                     None,
                 ),
-                HashMap::new(),
                 HashMap::new(),
             )),
             personas: HashMap::from([(
@@ -6712,7 +7065,6 @@ pub(crate) mod tests {
                     None,
                 ),
                 HashMap::new(),
-                HashMap::new(),
             )),
             personas: HashMap::from([(
                 "reviewer".to_string(),
@@ -6845,7 +7197,6 @@ pub(crate) mod tests {
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
             personas.clone(),
-            HashMap::new(),
         ));
         let state = AppState {
             registry: nodes.clone(),
@@ -7150,7 +7501,6 @@ pub(crate) mod tests {
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
             personas.clone(),
-            HashMap::new(),
         ));
         let state = AppState {
             registry: nodes.clone(),
@@ -7337,7 +7687,6 @@ pub(crate) mod tests {
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
             personas.clone(),
-            HashMap::new(),
         ));
         let state = AppState {
             registry: nodes.clone(),
@@ -7512,7 +7861,6 @@ pub(crate) mod tests {
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
             personas.clone(),
-            HashMap::new(),
         ));
         let state = AppState {
             registry: nodes.clone(),
@@ -7728,7 +8076,6 @@ pub(crate) mod tests {
         let tunnels = Arc::new(TunnelRegistry::new());
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
-            HashMap::new(),
             HashMap::new(),
         ));
         loops.start("root-s6", store.clone(), tunnels.clone(), "root-model");
@@ -8444,7 +8791,6 @@ pub(crate) mod tests {
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
             HashMap::new(),
-            HashMap::new(),
         ));
         for (id, model) in [
             ("root-s7api", "root-model"),
@@ -8767,7 +9113,6 @@ pub(crate) mod tests {
             loops: Arc::new(AgentRegistry::new(
                 Models::fixed(HashMap::from([("test".to_string(), provider)]), None),
                 personas.clone(),
-                HashMap::new(),
             )),
             personas,
             default_persona: Some("coder".into()),
@@ -9359,7 +9704,6 @@ pub(crate) mod tests {
                     None,
                 ),
                 HashMap::new(),
-                HashMap::new(),
             )),
             personas: HashMap::from([
                 (
@@ -9562,7 +9906,7 @@ pub(crate) mod tests {
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
             assert_eq!(error_code(response).await, "not_found", "{method} {path}");
         }
-        let listed: Value = signed_get(format!("http://{addr}/api/v1/personas"))
+        let listed: Value = signed_get(format!("http://{addr}/api/v1/teams/team-a/personas"))
             .await
             .unwrap()
             .json()
@@ -9575,7 +9919,8 @@ pub(crate) mod tests {
                 "description": "",
                 "model": "m",
                 "permission": "read_write",
-                "default": false
+                "default": false,
+                "state": "not_set_up"
             }])
         );
     }
@@ -9593,7 +9938,9 @@ pub(crate) mod tests {
             .append_model_call(
                 "s1",
                 "m",
+                "model-name",
                 "p",
+                None,
                 "completion",
                 Some(1),
                 None,
@@ -10594,7 +10941,18 @@ pub(crate) mod tests {
         store.create_session(&done, TEST_USER).await.unwrap();
         store.append_event("done", &work(1_000)).await.unwrap();
         store
-            .append_model_call("done", "m", "p", "completion", None, None, None, Some(0.25))
+            .append_model_call(
+                "done",
+                "m",
+                "model-name",
+                "p",
+                None,
+                "completion",
+                None,
+                None,
+                None,
+                Some(0.25),
+            )
             .await
             .unwrap();
         let mut asks = session("asks");
@@ -10652,6 +11010,7 @@ pub(crate) mod tests {
                 "need_you": 1,
                 "decisions_alone": 0,
                 "cost": 0.0,
+                "unknown_cost_calls": 0,
                 "parked_after_days": 3,
             })
         );
@@ -10805,7 +11164,6 @@ pub(crate) mod tests {
                     HashMap::from([("test".to_string(), openai_provider(provider_addr))]),
                     None,
                 ),
-                HashMap::new(),
                 HashMap::new(),
             )),
             personas: HashMap::from([(
@@ -11383,7 +11741,9 @@ pub(crate) mod tests {
             .append_model_call(
                 "s1",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 Some(100),
                 None,
@@ -11396,7 +11756,9 @@ pub(crate) mod tests {
             .append_model_call(
                 "s1",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 Some(200),
                 Some(150),
@@ -11409,7 +11771,9 @@ pub(crate) mod tests {
             .append_model_call(
                 "s1",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "compaction",
                 Some(1000),
                 None,
@@ -11447,6 +11811,10 @@ pub(crate) mod tests {
         );
         assert_eq!(summary["total_output_tokens"], 60);
         assert_eq!(summary["total_cost"], 0.375);
+        assert_eq!(
+            summary["unknown_cost_calls"], 1,
+            "a call without a cost is counted, not summed"
+        );
         assert_eq!(summary["completion_calls"], 2);
         assert_eq!(summary["compaction_calls"], 1);
 
@@ -11748,7 +12116,6 @@ pub(crate) mod tests {
         let tunnels = Arc::new(TunnelRegistry::new());
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
-            HashMap::new(),
             HashMap::new(),
         ));
         for (id, model) in [("root-s8l", "root-model"), ("child-s8l", "child-model")] {
@@ -12056,7 +12423,6 @@ pub(crate) mod tests {
         let loops = Arc::new(AgentRegistry::new(
             Models::fixed(providers.clone(), None),
             personas.clone(),
-            HashMap::new(),
         ));
         let state = AppState {
             registry: nodes.clone(),
@@ -13522,7 +13888,6 @@ pub(crate) mod tests {
             loops: Arc::new(AgentRegistry::new(
                 Models::fixed(HashMap::new(), None),
                 HashMap::new(),
-                HashMap::new(),
             )),
             personas: HashMap::new(),
             default_persona: None,
@@ -14274,17 +14639,21 @@ pub(crate) mod tests {
         let models = Models::new(
             HashMap::from([(
                 "test".to_string(),
-                ModelConfig {
-                    provider: "openai".into(),
-                    name: "gpt-test".into(),
-                    base_url: Some("http://127.0.0.1:9".into()),
-                    price_input_per_mtok: 0.0,
-                    price_output_per_mtok: 0.0,
+                ModelSlot {
+                    description: String::new(),
+                    default: Some(ModelDefault {
+                        provider: "openai".into(),
+                        name: "gpt-test".into(),
+                        base_url: Some("http://127.0.0.1:9".into()),
+                        price_input_per_mtok: 0.0,
+                        price_output_per_mtok: 0.0,
+                    }),
                     max_output_tokens: None,
                     thinking_budget_tokens: None,
                 },
             )]),
             client(),
+            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
         );
         let personas = HashMap::from([(
             "coder".to_string(),
@@ -14321,6 +14690,150 @@ pub(crate) mod tests {
         assert_eq!(error_code(response).await, "provider_key_missing");
         assert!(!state.commands.pending(&state.team, "n1"));
         assert!(state.store.list_sessions().await.unwrap().is_empty());
+    }
+
+    /// A state whose persona `coder` runs on slot `bare`, which has no
+    /// default, so only a team model makes it usable.
+    async fn state_with_a_slot_without_a_default() -> TestState {
+        let models = Models::new(
+            HashMap::from([(
+                "bare".to_string(),
+                ModelSlot {
+                    description: String::new(),
+                    default: None,
+                    max_output_tokens: None,
+                    thinking_budget_tokens: None,
+                },
+            )]),
+            client(),
+            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+        );
+        let personas = HashMap::from([(
+            "coder".to_string(),
+            persona_config("bare", Permission::ReadWrite, "*", None),
+        )]);
+        state_with_models_on(test_store().await, models, personas, Some("coder")).await
+    }
+
+    /// Maps slot `slot` of `store`'s team to a connection to the public
+    /// OpenAI API.
+    async fn map_slot(store: &TeamStore, slot: &str) {
+        store
+            .set_connection(
+                "work",
+                &bosun_store::team_models::ConnectionFields {
+                    kind: "openai",
+                    base_url: "",
+                    label: "Work",
+                    key: Some("sk-work"),
+                },
+                TEST_USER,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .set_team_model(&TeamModel {
+                slot: slot.to_string(),
+                connection: "work".to_string(),
+                model_name: "gpt-work".to_string(),
+                price_input_per_mtok: None,
+                price_output_per_mtok: None,
+                max_output_tokens: None,
+                thinking_budget_tokens: None,
+                updated_by: TEST_USER.to_string(),
+                updated_at_secs: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn start_session_on_n1(state: &Arc<AppState>) -> reqwest::Response {
+        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
+        state.registry.upsert(
+            &test_team(),
+            "n1",
+            "0.5.5",
+            UpdateStatus::default(),
+            SystemTime::now(),
+        );
+        let addr = serve(state.clone()).await;
+        client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .json(&json!({
+                "node": "n1",
+                "source": { "dir": { "path": "/tmp/x" } },
+                "persona": "coder"
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_on_a_slot_that_is_not_set_up_is_refused_before_the_node_sees_a_command() {
+        let state = state_with_a_slot_without_a_default().await;
+
+        let response = start_session_on_n1(&state).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: ErrorBody = response.json().await.unwrap();
+        assert_eq!(body.error.code, "model_not_set_up");
+        assert!(
+            body.error.message.contains("bare"),
+            "{}",
+            body.error.message
+        );
+        assert!(!state.commands.pending(&state.team, "n1"));
+        assert!(state.store.list_sessions().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_on_a_slot_the_team_maps_reaches_the_node() {
+        let state = state_with_a_slot_without_a_default().await;
+        map_slot(&state.store, "bare").await;
+
+        let request = tokio::spawn({
+            let state = state.clone();
+            async move { start_session_on_n1(&state).await }
+        });
+
+        wait_for("the node to receive the session's command", || {
+            let state = state.clone();
+            async move { state.commands.pending(&test_team(), "n1") }
+        })
+        .await;
+        request.abort();
+    }
+
+    // A slot that is not set up is not a crash: the session's next call
+    // tells the user, as a missing key does.
+    #[tokio::test]
+    async fn recover_keeps_running_a_session_on_a_slot_without_a_default() {
+        for mapped in [true, false] {
+            let state = state_with_a_slot_without_a_default().await;
+            if mapped {
+                map_slot(&state.store, "bare").await;
+            }
+            let mut running = session("s1");
+            running.model = "bare".into();
+            running.state = SessionState::Running;
+            state
+                .store
+                .create_session(&running, TEST_USER)
+                .await
+                .unwrap();
+
+            recover(&state).await;
+
+            let session = state.store.get_session("s1").await.unwrap().unwrap();
+            assert_eq!(session.state, SessionState::Running, "mapped: {mapped}");
+            assert_eq!(session.interrupt_cause, None, "mapped: {mapped}");
+            assert!(
+                state.loops.subscribe(&state.team, "s1").is_some(),
+                "mapped: {mapped}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -14378,6 +14891,28 @@ pub(crate) mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(response).await, "provider_key_missing");
+        let stored = store.get_session("s1").await.unwrap().unwrap();
+        assert_eq!(stored.persona.as_deref(), Some("old"));
+    }
+
+    #[tokio::test]
+    async fn a_persona_switch_to_a_slot_that_is_not_set_up_is_refused_and_changes_nothing() {
+        let state = state_with_a_slot_without_a_default().await;
+        let store = state.store.clone();
+        let mut root = session("s1");
+        root.persona = Some("old".into());
+        store.create_session(&root, TEST_USER).await.unwrap();
+        let addr = serve(state.clone()).await;
+
+        let response = client()
+            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
+            .json(&json!({ "persona": "coder" }))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(response).await, "model_not_set_up");
         let stored = store.get_session("s1").await.unwrap().unwrap();
         assert_eq!(stored.persona.as_deref(), Some("old"));
     }
@@ -14541,6 +15076,887 @@ pub(crate) mod tests {
             );
         }
         assert!(state.store.list_provider_keys().await.unwrap().is_empty());
+    }
+
+    /// Sends `method` to connection `name` of team A as the test user, with
+    /// `body` when it is not null.
+    async fn connection_request(
+        addr: SocketAddr,
+        method: &str,
+        name: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        let mut request = client().request(
+            method.parse().unwrap(),
+            format!("http://{addr}/api/v1/teams/team-a/connections/{name}"),
+        );
+        if !body.is_null() {
+            request = request.json(&body);
+        }
+        request.send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_created_listed_without_its_key_changed_without_a_key_and_deleted() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+
+        let created = connection_request(
+            addr,
+            "PUT",
+            "work",
+            json!({
+                "kind": "openai",
+                "base_url": "https://1.1.1.1/v1",
+                "label": "Work",
+                "key": "sk-first-value"
+            }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: Value = created.json().await.unwrap();
+        assert_eq!(created["name"], "work");
+        assert_eq!(created["base_url"], "https://1.1.1.1/v1");
+        assert!(created.get("key").is_none());
+
+        let changed = connection_request(
+            addr,
+            "PUT",
+            "work",
+            json!({ "kind": "openai", "base_url": "https://1.1.1.1/v1", "label": "Changed" }),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::OK);
+
+        let listed = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/connections"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["kind"], "openai");
+        assert_eq!(body[0]["base_url"], "https://1.1.1.1/v1");
+        assert_eq!(body[0]["label"], "Changed");
+        assert_eq!(body[0]["used_by"], json!([]));
+        assert!(!listed.contains("sk-"), "the list holds a key: {listed}");
+        let stored = state.store.connection("work").await.unwrap().unwrap();
+        assert_eq!(stored.key, "sk-first-value");
+
+        let deleted = connection_request(addr, "DELETE", "work", Value::Null).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let deleted = connection_request(addr, "DELETE", "work", Value::Null).await;
+        assert_eq!(
+            (deleted.status(), error_code(deleted).await),
+            (StatusCode::NOT_FOUND, "connection_not_found".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_change_of_kind_or_base_url_needs_the_key() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let created = connection_request(
+            addr,
+            "PUT",
+            "work",
+            json!({ "kind": "openai", "base_url": "https://1.1.1.1/v1", "label": "Work", "key": "sk-value" }),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let before = state.store.list_connections().await.unwrap();
+
+        for (kind, base_url) in [
+            ("anthropic", "https://1.1.1.1/v1"),
+            ("openai", "https://8.8.8.8/v1"),
+        ] {
+            let response = connection_request(
+                addr,
+                "PUT",
+                "work",
+                json!({ "kind": kind, "base_url": base_url, "label": "Work" }),
+            )
+            .await;
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (
+                    StatusCode::BAD_REQUEST,
+                    "connection_key_missing".to_string()
+                ),
+                "{kind} {base_url}"
+            );
+        }
+        assert_eq!(state.store.list_connections().await.unwrap(), before);
+
+        let relabelled = connection_request(
+            addr,
+            "PUT",
+            "work",
+            json!({ "kind": "openai", "base_url": "https://1.1.1.1/v1", "label": "Renamed" }),
+        )
+        .await;
+        assert_eq!(relabelled.status(), StatusCode::OK);
+        let stored = state.store.connection("work").await.unwrap().unwrap();
+        assert_eq!(stored.key, "sk-value");
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_without_a_key_is_refused() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+
+        let response = connection_request(
+            addr,
+            "PUT",
+            "work",
+            json!({ "kind": "openai", "base_url": "", "label": "Work" }),
+        )
+        .await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (
+                StatusCode::BAD_REQUEST,
+                "connection_key_missing".to_string()
+            )
+        );
+        assert!(state.store.list_connections().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_a_refused_base_url_answers_model_url_refused_with_the_reason() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+
+        // No case for `NoHost`: the URL parser refuses an https URL without
+        // a host, so it answers `CannotParse` instead.
+        for (base_url, reason) in [
+            ("not a url", ModelUrlRefused::CannotParse),
+            ("http://1.1.1.1/v1", ModelUrlRefused::NotHttps),
+            ("https://user:pw@1.1.1.1/v1", ModelUrlRefused::HasUserInfo),
+            ("https://1.1.1.1/v1?a=1", ModelUrlRefused::HasQuery),
+            ("https://1.1.1.1/v1#a", ModelUrlRefused::HasFragment),
+            ("https://10.0.0.1/v1", ModelUrlRefused::RefusedAddress),
+            ("https://[::1]/v1", ModelUrlRefused::RefusedAddress),
+            ("https://localhost/v1", ModelUrlRefused::RefusedAddress),
+            (
+                "https://no-such-host.invalid/v1",
+                ModelUrlRefused::CannotResolve,
+            ),
+        ] {
+            let response = connection_request(
+                addr,
+                "PUT",
+                "work",
+                json!({ "kind": "openai", "base_url": base_url, "label": "Work", "key": "sk-value" }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{base_url}");
+            let body: ErrorBody = response.json().await.unwrap();
+            assert_eq!(
+                (body.error.code.as_str(), body.error.message),
+                ("model_url_refused", reason.to_string()),
+                "{base_url}"
+            );
+        }
+        assert!(state.store.list_connections().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_to_a_private_url_passes_when_the_operator_allows_it() {
+        let models = Models::new(
+            HashMap::new(),
+            client(),
+            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), true).unwrap(),
+        );
+        let state = state_with_models_on(test_store().await, models, HashMap::new(), None).await;
+        let addr = serve(state.clone()).await;
+
+        let response = connection_request(
+            addr,
+            "PUT",
+            "local",
+            json!({
+                "kind": "openai",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "label": "Local",
+                "key": "sk-value"
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_an_invalid_name_kind_key_or_label_is_refused_before_writing() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        let long_name = "n".repeat(MAX_NODE_NAME_BYTES + 1);
+        let long_key = "k".repeat(MAX_PROVIDER_KEY_BYTES + 1);
+        let long_label = "l".repeat(MAX_PROVIDER_KEY_LABEL_CHARS + 1);
+
+        for (name, kind, label, key, code) in [
+            (
+                "bad%20name",
+                "openai",
+                "Work",
+                "sk-value",
+                "connection_name_invalid",
+            ),
+            (
+                long_name.as_str(),
+                "openai",
+                "Work",
+                "sk-value",
+                "connection_name_invalid",
+            ),
+            (
+                "work",
+                "gemini",
+                "Work",
+                "sk-value",
+                "connection_kind_unknown",
+            ),
+            ("work", "openai", "Work", "   ", "connection_key_invalid"),
+            (
+                "work",
+                "openai",
+                "Work",
+                long_key.as_str(),
+                "connection_key_invalid",
+            ),
+            (
+                "work",
+                "openai",
+                long_label.as_str(),
+                "sk-value",
+                "connection_key_invalid",
+            ),
+        ] {
+            let response = connection_request(
+                addr,
+                "PUT",
+                name,
+                json!({ "kind": kind, "base_url": "", "label": label, "key": key }),
+            )
+            .await;
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::BAD_REQUEST, code.to_string()),
+                "{name:.10} {kind} {key:.10}"
+            );
+        }
+        assert!(state.store.list_connections().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connection_a_team_model_uses_is_not_deleted() {
+        let state = test_state().await;
+        state
+            .store
+            .set_connection(
+                "work",
+                &ConnectionFields {
+                    kind: "openai",
+                    base_url: "",
+                    label: "Work",
+                    key: Some("sk-value"),
+                },
+                TEST_USER,
+                100,
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .set_team_model(&TeamModel {
+                slot: "flash".to_string(),
+                connection: "work".to_string(),
+                model_name: "gpt-test".to_string(),
+                price_input_per_mtok: None,
+                price_output_per_mtok: None,
+                max_output_tokens: None,
+                thinking_budget_tokens: None,
+                updated_by: TEST_USER.to_string(),
+                updated_at_secs: 100,
+            })
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+
+        let response = connection_request(addr, "DELETE", "work", Value::Null).await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::CONFLICT, "connection_in_use".to_string())
+        );
+        let listed = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/connections"))
+            .send()
+            .await
+            .unwrap();
+        let listed: Value = listed.json().await.unwrap();
+        assert_eq!(listed[0]["used_by"], json!(["flash"]));
+    }
+
+    #[tokio::test]
+    async fn a_member_who_is_not_an_admin_reads_the_connections_but_cannot_change_them() {
+        let state = test_state().await;
+        state
+            .store
+            .set_connection(
+                "work",
+                &ConnectionFields {
+                    kind: "openai",
+                    base_url: "",
+                    label: "Work",
+                    key: Some("sk-value"),
+                },
+                TEST_USER,
+                100,
+            )
+            .await
+            .unwrap();
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        state
+            .test_store
+            .database
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO members (team_id, user_id, role) VALUES ('team-a', 'user-2', 'member')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let member = session_cookie("token-b");
+
+        for method in ["PUT", "DELETE"] {
+            let response = reqwest::Client::new()
+                .request(
+                    method.parse().unwrap(),
+                    format!("http://{addr}/api/v1/teams/team-a/connections/work"),
+                )
+                .header(header::COOKIE, &member)
+                .json(&json!({ "kind": "openai", "base_url": "", "label": "Mine", "key": "sk-member" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::FORBIDDEN, "forbidden".to_string()),
+                "{method}"
+            );
+        }
+        let listed = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/teams/team-a/connections"))
+            .header(header::COOKIE, &member)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let stored = state.store.connection("work").await.unwrap().unwrap();
+        assert_eq!(
+            (stored.key.as_str(), stored.kind.as_str()),
+            ("sk-value", "openai")
+        );
+    }
+
+    /// A slot with `provider`'s default, or with no default when `provider`
+    /// is None.
+    fn team_model_slot(provider: Option<&str>, description: &str) -> ModelSlot {
+        ModelSlot {
+            description: description.to_string(),
+            default: provider.map(|provider| ModelDefault {
+                provider: provider.to_string(),
+                name: format!("{provider}-default"),
+                base_url: Some(format!("https://{provider}.example/v1")),
+                price_input_per_mtok: 1.0,
+                price_output_per_mtok: 2.0,
+            }),
+            max_output_tokens: None,
+            thinking_budget_tokens: None,
+        }
+    }
+
+    /// A state whose slots are `deep` and `main` with an `anthropic`
+    /// default, `spare` with an `openai` default and `flash` with none, with
+    /// one persona per slot. The team has a key for `anthropic` and a
+    /// connection `work`, and maps `deep` to it.
+    async fn team_model_state() -> TestState {
+        team_model_state_with(HashMap::from([
+            ("deep".to_string(), team_model_slot(Some("anthropic"), "")),
+            (
+                "main".to_string(),
+                team_model_slot(Some("anthropic"), "For most work"),
+            ),
+            ("spare".to_string(), team_model_slot(Some("openai"), "")),
+            ("flash".to_string(), team_model_slot(None, "Fast and cheap")),
+        ]))
+        .await
+    }
+
+    /// [`team_model_state`] with `slots` and one persona per slot. The team's
+    /// rows are the same, so `deep` may be mapped and not configured.
+    async fn team_model_state_with(slots: HashMap<String, ModelSlot>) -> TestState {
+        let personas = slots
+            .keys()
+            .map(|slot| {
+                (
+                    format!("{slot}-persona"),
+                    persona_config(slot, Permission::ReadWrite, "*", None),
+                )
+            })
+            .collect();
+        let models = Models::new(
+            slots,
+            client(),
+            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+        );
+        let test_store = test_store().await;
+        test_store
+            .store
+            .set_provider_key("anthropic", "Main", "sk-anthropic", TEST_USER, 0)
+            .await
+            .unwrap();
+        test_store
+            .store
+            .set_connection(
+                "work",
+                &ConnectionFields {
+                    kind: "openai",
+                    base_url: "",
+                    label: "Work",
+                    key: Some("sk-work"),
+                },
+                TEST_USER,
+                0,
+            )
+            .await
+            .unwrap();
+        test_store
+            .store
+            .set_team_model(&TeamModel {
+                slot: "deep".to_string(),
+                connection: "work".to_string(),
+                model_name: "gpt-deep".to_string(),
+                price_input_per_mtok: Some(3.0),
+                price_output_per_mtok: None,
+                max_output_tokens: Some(8000),
+                thinking_budget_tokens: None,
+                updated_by: TEST_USER.to_string(),
+                updated_at_secs: 0,
+            })
+            .await
+            .unwrap();
+        state_with_models_on(test_store, models, personas, None).await
+    }
+
+    /// Sends `method` to slot `slot` of team A as the test user, with `body`
+    /// when it is not null.
+    async fn team_model_request(
+        addr: SocketAddr,
+        method: &str,
+        slot: &str,
+        body: Value,
+    ) -> reqwest::Response {
+        let mut request = client().request(
+            method.parse().unwrap(),
+            format!("http://{addr}/api/v1/teams/team-a/models/{slot}"),
+        );
+        if !body.is_null() {
+            request = request.json(&body);
+        }
+        request.send().await.unwrap()
+    }
+
+    async fn team_models_listed(addr: SocketAddr) -> Value {
+        let response = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn team_model_list_answers_every_slot_in_order_with_its_state() {
+        let state = team_model_state().await;
+        let addr = serve(state.clone()).await;
+
+        let listed = team_models_listed(addr).await;
+        assert_eq!(
+            listed,
+            json!([
+                {
+                    "slot": "deep",
+                    "description": "",
+                    "default": {
+                        "provider": "anthropic",
+                        "name": "anthropic-default",
+                        "base_url": "https://anthropic.example/v1"
+                    },
+                    "team_model": {
+                        "connection": "work",
+                        "model_name": "gpt-deep",
+                        "price_input_per_mtok": 3.0,
+                        "price_output_per_mtok": null,
+                        "max_output_tokens": 8000,
+                        "thinking_budget_tokens": null
+                    },
+                    "state": "team_model"
+                },
+                {
+                    "slot": "flash",
+                    "description": "Fast and cheap",
+                    "default": null,
+                    "team_model": null,
+                    "state": "not_set_up"
+                },
+                {
+                    "slot": "main",
+                    "description": "For most work",
+                    "default": {
+                        "provider": "anthropic",
+                        "name": "anthropic-default",
+                        "base_url": "https://anthropic.example/v1"
+                    },
+                    "team_model": null,
+                    "state": "default"
+                },
+                {
+                    "slot": "spare",
+                    "description": "",
+                    "default": {
+                        "provider": "openai",
+                        "name": "openai-default",
+                        "base_url": "https://openai.example/v1"
+                    },
+                    "team_model": null,
+                    "state": "default_without_key"
+                },
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn team_model_is_mapped_changed_and_removed() {
+        let state = team_model_state().await;
+        let addr = serve(state.clone()).await;
+
+        let mapped = team_model_request(
+            addr,
+            "PUT",
+            "flash",
+            json!({ "connection": "work", "model_name": "gpt-flash" }),
+        )
+        .await;
+        assert_eq!(mapped.status(), StatusCode::OK);
+        let mapped: Value = mapped.json().await.unwrap();
+        assert_eq!(mapped["slot"], "flash");
+        assert_eq!(mapped["state"], "team_model");
+        assert_eq!(mapped["team_model"]["model_name"], "gpt-flash");
+        assert_eq!(mapped["team_model"]["price_input_per_mtok"], Value::Null);
+
+        let changed = team_model_request(
+            addr,
+            "PUT",
+            "flash",
+            json!({
+                "connection": "work",
+                "model_name": "gpt-flash-2",
+                "price_input_per_mtok": 0.5,
+                "price_output_per_mtok": 1.5,
+                "max_output_tokens": 4096,
+                "thinking_budget_tokens": 0
+            }),
+        )
+        .await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        let stored = state.store.list_team_models().await.unwrap();
+        let flash = stored.iter().find(|model| model.slot == "flash").unwrap();
+        assert_eq!(
+            (
+                flash.model_name.as_str(),
+                flash.price_input_per_mtok,
+                flash.price_output_per_mtok,
+                flash.max_output_tokens,
+                flash.thinking_budget_tokens,
+                flash.updated_by.as_str(),
+            ),
+            (
+                "gpt-flash-2",
+                Some(0.5),
+                Some(1.5),
+                Some(4096),
+                Some(0),
+                TEST_USER
+            )
+        );
+
+        let removed = team_model_request(addr, "DELETE", "flash", Value::Null).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let listed = team_models_listed(addr).await;
+        assert_eq!(listed[1]["slot"], "flash");
+        assert_eq!(listed[1]["state"], "not_set_up");
+        assert_eq!(listed[1]["team_model"], Value::Null);
+
+        let removed = team_model_request(addr, "DELETE", "main", Value::Null).await;
+        assert_eq!(
+            removed.status(),
+            StatusCode::NO_CONTENT,
+            "a slot without a team model stays on its default"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_model_for_an_unknown_slot_or_connection_is_refused() {
+        let state = team_model_state().await;
+        let addr = serve(state.clone()).await;
+        let before = state.store.list_team_models().await.unwrap();
+
+        let response = team_model_request(
+            addr,
+            "PUT",
+            "ghost",
+            json!({ "connection": "work", "model_name": "gpt" }),
+        )
+        .await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::NOT_FOUND, "model_not_found".to_string())
+        );
+        let response = team_model_request(addr, "DELETE", "ghost", Value::Null).await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::NOT_FOUND, "model_not_found".to_string())
+        );
+        let response = team_model_request(
+            addr,
+            "PUT",
+            "flash",
+            json!({ "connection": "nowhere", "model_name": "gpt" }),
+        )
+        .await;
+        assert_eq!(
+            (response.status(), error_code(response).await),
+            (StatusCode::NOT_FOUND, "connection_not_found".to_string())
+        );
+        assert_eq!(state.store.list_team_models().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn team_model_with_an_invalid_name_price_or_budget_is_refused() {
+        let state = team_model_state().await;
+        let addr = serve(state.clone()).await;
+        let before = state.store.list_team_models().await.unwrap();
+        let long_name = "m".repeat(MAX_MODEL_NAME_CHARS + 1);
+
+        let invalid = (StatusCode::BAD_REQUEST, "team_model_invalid");
+        // A negative budget does not fit the body's unsigned type.
+        let not_a_budget = (StatusCode::UNPROCESSABLE_ENTITY, "invalid_json");
+        for (body, (status, code)) in [
+            (json!({ "model_name": "" }), invalid),
+            (json!({ "model_name": "   " }), invalid),
+            (json!({ "model_name": " gpt" }), invalid),
+            (json!({ "model_name": "gpt\n" }), invalid),
+            (json!({ "model_name": "gpt\u{7}x" }), invalid),
+            (json!({ "model_name": long_name }), invalid),
+            (json!({ "price_input_per_mtok": -0.1 }), invalid),
+            (json!({ "price_output_per_mtok": -1.0 }), invalid),
+            (json!({ "max_output_tokens": 0 }), invalid),
+            (json!({ "max_output_tokens": -1 }), not_a_budget),
+            (json!({ "thinking_budget_tokens": -1 }), not_a_budget),
+        ] {
+            let mut request = json!({ "connection": "work", "model_name": "gpt" });
+            for (field, value) in body.as_object().unwrap() {
+                request[field] = value.clone();
+            }
+            let response = team_model_request(addr, "PUT", "flash", request).await;
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (status, code.to_string()),
+                "{body:.40}"
+            );
+        }
+        assert_eq!(state.store.list_team_models().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn team_model_of_a_slot_the_operator_removed_can_be_removed_with_its_connection() {
+        let state = team_model_state_with(HashMap::from([(
+            "main".to_string(),
+            team_model_slot(Some("anthropic"), ""),
+        )]))
+        .await;
+        let addr = serve(state.clone()).await;
+
+        let removed = team_model_request(addr, "DELETE", "deep", Value::Null).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let removed = connection_request(addr, "DELETE", "work", Value::Null).await;
+        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        let removed = team_model_request(addr, "DELETE", "deep", Value::Null).await;
+        assert_eq!(
+            (removed.status(), error_code(removed).await),
+            (StatusCode::NOT_FOUND, "model_not_found".to_string()),
+            "with no team model left, the slot is unknown again"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_model_writes_are_refused_for_a_member_who_is_not_an_admin() {
+        let state = team_model_state().await;
+        signed_in_user(
+            &state.test_store.database.pool,
+            "user-2",
+            "team-b",
+            "token-b",
+        )
+        .await;
+        state
+            .test_store
+            .database
+            .pool
+            .get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO members (team_id, user_id, role) VALUES ('team-a', 'user-2', 'member')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let addr = serve(state.clone()).await;
+        let member = session_cookie("token-b");
+        let before = state.store.list_team_models().await.unwrap();
+
+        for (method, slot) in [("PUT", "flash"), ("DELETE", "deep")] {
+            let response = reqwest::Client::new()
+                .request(
+                    method.parse().unwrap(),
+                    format!("http://{addr}/api/v1/teams/team-a/models/{slot}"),
+                )
+                .header(header::COOKIE, &member)
+                .json(&json!({ "connection": "work", "model_name": "gpt-member" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::FORBIDDEN, "forbidden".to_string()),
+                "{method}"
+            );
+        }
+        let listed = reqwest::Client::new()
+            .get(format!("http://{addr}/api/v1/teams/team-a/models"))
+            .header(header::COOKIE, &member)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        assert_eq!(state.store.list_team_models().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn team_model_state_is_in_each_personas_answer() {
+        let state = team_model_state().await;
+        let addr = serve(state.clone()).await;
+
+        let response = client()
+            .get(format!("http://{addr}/api/v1/teams/team-a/personas"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let personas: Value = response.json().await.unwrap();
+        let states: Vec<(&str, &str)> = personas
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|persona| {
+                (
+                    persona["name"].as_str().unwrap(),
+                    persona["state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("deep-persona", "team_model"),
+                ("flash-persona", "not_set_up"),
+                ("main-persona", "default"),
+                ("spare-persona", "default_without_key"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_log_line_of_the_model_setup_routes_holds_a_key_or_a_base_url_path() {
+        let logs = capture_logs();
+        let marker = format!("marker-{}", uuid::Uuid::new_v4());
+        let key = format!("sk-{marker}");
+        let state = team_model_state().await;
+        let addr = serve(state.clone()).await;
+
+        for (base_url, status) in [
+            (format!("https://1.1.1.1/{marker}"), StatusCode::OK),
+            (
+                format!("https://10.0.0.1/{marker}"),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = connection_request(
+                addr,
+                "PUT",
+                "logged",
+                json!({ "kind": "openai", "base_url": base_url, "label": "Logged", "key": key }),
+            )
+            .await;
+            assert_eq!(response.status(), status, "{base_url}");
+        }
+        let response = team_model_request(
+            addr,
+            "PUT",
+            "flash",
+            json!({ "connection": "logged", "model_name": "gpt-logged" }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        for path in ["connections", "models", "personas"] {
+            let response = client()
+                .get(format!("http://{addr}/api/v1/teams/team-a/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+        let response = connection_request(addr, "DELETE", "logged", Value::Null).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = team_model_request(addr, "DELETE", "flash", Value::Null).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = connection_request(addr, "DELETE", "logged", Value::Null).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let text = logs.text();
+        assert!(
+            text.contains("set_connection{team_id=team-a user_id=user-1 connection=logged}"),
+            "{text}"
+        );
+        assert!(text.contains("slot=flash"), "{text}");
+        assert!(text.contains("model_url_refused"), "{text}");
+        assert!(!text.contains(&marker), "{text}");
     }
 
     #[tokio::test]
@@ -16701,6 +18117,19 @@ pub(crate) mod tests {
             ApiError::ProviderKeyInvalid,
             ApiError::ProviderKeyNotFound { provider: id() },
             ApiError::ProviderKeyMissing { provider: id() },
+            ApiError::ModelNotSetUp { slot: id() },
+            ApiError::ConnectionNotFound { name: id() },
+            ApiError::ConnectionNameInvalid { name: id() },
+            ApiError::ConnectionKindUnknown { kind: id() },
+            ApiError::ConnectionKeyInvalid,
+            ApiError::ModelUrlRefused(ModelUrlRefused::NotHttps),
+            ApiError::ConnectionKeyMissing { name: id() },
+            ApiError::ConnectionInUse {
+                name: id(),
+                slots: vec![id()],
+            },
+            ApiError::ModelNotFound { slot: id() },
+            ApiError::TeamModelInvalid,
             ApiError::TeamNotFound { team: id() },
             ApiError::InvitationRequired,
             ApiError::InvitationInvalid,
@@ -16785,6 +18214,16 @@ pub(crate) mod tests {
             | ApiError::ProviderKeyInvalid
             | ApiError::ProviderKeyNotFound { .. }
             | ApiError::ProviderKeyMissing { .. }
+            | ApiError::ModelNotSetUp { .. }
+            | ApiError::ConnectionNotFound { .. }
+            | ApiError::ConnectionNameInvalid { .. }
+            | ApiError::ConnectionKindUnknown { .. }
+            | ApiError::ConnectionKeyInvalid
+            | ApiError::ModelUrlRefused(_)
+            | ApiError::ConnectionKeyMissing { .. }
+            | ApiError::ConnectionInUse { .. }
+            | ApiError::ModelNotFound { .. }
+            | ApiError::TeamModelInvalid
             | ApiError::TeamNotFound { .. }
             | ApiError::InvitationRequired
             | ApiError::InvitationInvalid
@@ -16958,6 +18397,9 @@ pub(crate) mod tests {
         ("GET", "/keys"),
         ("PUT", "/keys/openai"),
         ("DELETE", "/keys/openai"),
+        ("GET", "/connections"),
+        ("PUT", "/connections/work"),
+        ("DELETE", "/connections/work"),
     ];
 
     /// Sends `method` to `/api/v1/teams/{team}{path}` with `cookie`, if any,
@@ -17076,7 +18518,7 @@ pub(crate) mod tests {
     async fn the_personas_and_the_push_key_need_a_sign_in() {
         let state = test_state().await;
         let addr = serve(state.clone()).await;
-        for path in ["/api/v1/personas", "/api/v1/push/key"] {
+        for path in ["/api/v1/teams/team-a/personas", "/api/v1/push/key"] {
             let response = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
             assert_eq!(error_code(response).await, "unauthenticated", "{path}");

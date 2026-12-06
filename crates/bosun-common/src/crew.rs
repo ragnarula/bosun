@@ -24,6 +24,7 @@ use crate::session::ChildEventKind;
 use crate::session::Event;
 use crate::session::InterruptCause;
 use crate::session::Message;
+use crate::session::ModelCost;
 use crate::session::Permission;
 use crate::session::Role;
 use crate::session::Session;
@@ -309,6 +310,8 @@ pub struct Member {
     /// The first line of the session's prompt, for a member with no summary.
     pub brief: Option<String>,
     pub cost: f64,
+    /// How many of the member's model calls have no cost.
+    pub unknown_cost_calls: u64,
     pub created_at_secs: i64,
     pub session_state: SessionState,
     pub interrupt_cause: Option<InterruptCause>,
@@ -431,6 +434,7 @@ pub fn crew_members(
                 summary: session.summary.clone(),
                 brief: brief(session.prompt.as_deref()),
                 cost: view.overview.cost,
+                unknown_cost_calls: view.overview.unknown_cost_calls,
                 created_at_secs: session.created_at_secs,
                 session_state: session.state,
                 interrupt_cause: session.interrupt_cause,
@@ -721,8 +725,10 @@ pub struct SinceYouLeft {
     pub need_you: usize,
     /// Decisions agents made without the reader since then.
     pub decisions_alone: usize,
-    /// The cost of the model calls recorded since then.
+    /// The cost of the model calls recorded since then whose cost is known.
     pub cost: f64,
+    /// How many of those calls have no cost.
+    pub unknown_cost_calls: u64,
     /// How many quiet days park a tree, so a client can name the rule.
     pub parked_after_days: u64,
 }
@@ -733,7 +739,7 @@ pub struct SinceYouLeft {
 pub fn since_you_left(
     cards: &[TreeCard],
     seen_at_ms: Option<u64>,
-    cost: f64,
+    cost: ModelCost,
     decisions_alone: usize,
     parked_after_days: u64,
 ) -> SinceYouLeft {
@@ -751,7 +757,8 @@ pub fn since_you_left(
             .filter(|card| card.group == TreeGroup::NeedsYou)
             .count(),
         decisions_alone,
-        cost,
+        cost: cost.cost,
+        unknown_cost_calls: cost.unknown_cost_calls,
     }
 }
 
@@ -3625,18 +3632,28 @@ mod tests {
             now,
         );
         assert_eq!(
-            since_you_left(&cards, Some(seen), 1.5, 2, 3),
+            since_you_left(
+                &cards,
+                Some(seen),
+                ModelCost {
+                    cost: 1.5,
+                    unknown_cost_calls: 4
+                },
+                2,
+                3
+            ),
             SinceYouLeft {
                 seen_at_ms: Some(seen),
                 finished: 1,
                 need_you: 1,
                 decisions_alone: 2,
                 cost: 1.5,
+                unknown_cost_calls: 4,
                 parked_after_days: 3,
             }
         );
         assert_eq!(
-            since_you_left(&cards, None, 0.0, 0, 3).finished,
+            since_you_left(&cards, None, ModelCost::default(), 0, 3).finished,
             3,
             "with no time seen every quiet tree counts"
         );

@@ -126,6 +126,25 @@ describe("WorkList", () => {
     expect(within(row).getByText("Answer")).toBeTruthy();
   });
 
+  it("shows the cost as unknown when a member's calls have no cost", () => {
+    renderList([
+      tree(member("a", { summary: "Priced" }), [], { cost: 0.5 }),
+      tree(
+        member("b", { summary: "Partly priced" }),
+        [member("c", { parent_id: "b", unknown_cost_calls: 2 })],
+        { cost: 0.5 },
+      ),
+      tree(member("d", { summary: "Unpriced", unknown_cost_calls: 1 })),
+    ]);
+
+    const cost = (name: RegExp) =>
+      within(screen.getByRole("link", { name })).getByText(/\$|unknown/)
+        .textContent;
+    expect(cost(/^Priced/)).toBe("$0.50");
+    expect(cost(/^Partly priced/)).toBe("$0.50 + unknown");
+    expect(cost(/^Unpriced/)).toBe("unknown");
+  });
+
   it("names a tree by its brief when it has no summary, and offers to open it", () => {
     renderList([mapPort]);
 

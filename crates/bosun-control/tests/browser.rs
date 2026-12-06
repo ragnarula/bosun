@@ -19,6 +19,7 @@ use bosun_agent::adapters::Models;
 use bosun_common::ask::Ask;
 use bosun_common::ask::Question;
 use bosun_common::ask::QuestionOption;
+use bosun_common::config::ModelSlot;
 use bosun_common::config::PersonaConfig;
 use bosun_common::decision::DecisionMade;
 use bosun_common::decision::DecisionState;
@@ -175,8 +176,11 @@ async fn serve(store: &TestStore) -> SocketAddr {
         master_key: test_master_key(),
         github: GitHubClient::new("http://127.0.0.1:1", "http://127.0.0.1:1", None),
         loops: Arc::new(AgentRegistry::new(
-            Models::new(HashMap::new(), reqwest::Client::new()),
-            HashMap::new(),
+            Models::new(
+                model_slots(),
+                reqwest::Client::new(),
+                bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+            ),
             HashMap::new(),
         )),
         personas: HashMap::from([persona("coder"), persona("reviewer")]),
@@ -195,6 +199,23 @@ async fn serve(store: &TestStore) -> SocketAddr {
         axum::serve(listener, router(state)).await.unwrap();
     });
     addr
+}
+
+/// One slot with no default for each Playwright project, so the projects,
+/// which share this control plane, each map their own.
+fn model_slots() -> HashMap<String, ModelSlot> {
+    ["phone", "laptop"]
+        .into_iter()
+        .map(|project| {
+            let slot = ModelSlot {
+                description: format!("the {project} check's model"),
+                default: None,
+                max_output_tokens: None,
+                thinking_budget_tokens: None,
+            };
+            (format!("mapped-{project}"), slot)
+        })
+        .collect()
 }
 
 fn persona(name: &str) -> (String, PersonaConfig) {

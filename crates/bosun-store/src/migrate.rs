@@ -32,6 +32,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: include_str!("../migrations/0005_nodes.sql"),
     },
+    Migration {
+        version: 6,
+        sql: include_str!("../migrations/0006_team_models.sql"),
+    },
 ];
 
 /// Any fixed number: every migrator takes this advisory lock, so two of them
@@ -216,6 +220,18 @@ mod tests {
             "INSERT INTO provider_keys (team_id, provider, label, value, created_by,
                created_at_secs)
              VALUES ($1, 'anthropic', 'l', '\\x00', 'u1', 0)",
+        ),
+        (
+            "model_connections",
+            "INSERT INTO model_connections (team_id, name, kind, base_url, label, key,
+               created_by, created_at_secs, updated_at_secs)
+             VALUES ($1, 'proxy', 'openai', '', 'l', '\\x00', 'u1', 0, 0)",
+        ),
+        (
+            "team_models",
+            "INSERT INTO team_models (team_id, slot, connection, model_name, updated_by,
+               updated_at_secs)
+             VALUES ($1, 'flash', 'proxy', 'm', 'u1', 0)",
         ),
     ];
 

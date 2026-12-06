@@ -88,8 +88,11 @@ async fn control_plane() -> (SocketAddr, TestStore, Arc<TunnelRegistry>) {
         master_key: test_master_key(),
         github: GitHubClient::new("http://127.0.0.1:1", "http://127.0.0.1:1", None),
         loops: Arc::new(AgentRegistry::new(
-            Models::new(HashMap::new(), reqwest::Client::new()),
-            HashMap::new(),
+            Models::new(
+                HashMap::new(),
+                reqwest::Client::new(),
+                bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+            ),
             HashMap::new(),
         )),
         personas: HashMap::new(),

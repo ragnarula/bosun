@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderKeyInfo, ProviderKeys } from "../api/types";
 import { PlatformContext } from "../platform/context";
@@ -44,11 +45,16 @@ function renderKeys(
   render(
     <PlatformContext value={platform}>
       <AccountContext value={account}>
-        <Keys keys={keys} reload={reload} />
+        <EditedKeys keys={keys} reload={reload} />
       </AccountContext>
     </PlatformContext>,
   );
   return reload;
+}
+
+function EditedKeys(props: { keys: ProviderKeys; reload: () => void }) {
+  const [editing, setEditing] = useState<string>();
+  return <Keys {...props} editing={editing} onEdit={setEditing} />;
 }
 
 function press(name: string | RegExp) {
@@ -192,8 +198,8 @@ describe("Keys", () => {
 
     expect(screen.queryByRole("button")).toBeNull();
     expect(
-      screen.getByText(/Only a team administrator can change them/),
-    ).toBeTruthy();
+      screen.getAllByRole("listitem").map((row) => row.textContent),
+    ).toEqual(["anthropicNo key", "openaiTeam key · not used yet"]);
   });
 
   it("shows the server's message when a save fails", async () => {

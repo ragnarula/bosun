@@ -51,11 +51,18 @@ export const testAccount: Account = {
   signOut: async () => {},
 };
 
+/** The signed-in account of a member who is not an administrator. */
+export const memberAccount: Account = {
+  ...testAccount,
+  team: { id: "team-2", name: "Platform", personal: false, role: "member" },
+};
+
 export function member(id: string, fields: Partial<Member> = {}): Member {
   return {
     id,
     name: id,
     cost: 0,
+    unknown_cost_calls: 0,
     created_at_secs: 0,
     dir: "/work/repo",
     model: "test-model",

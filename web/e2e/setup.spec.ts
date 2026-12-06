@@ -125,3 +125,38 @@ test("adds, lists and removes a secret", async ({ page }, testInfo) => {
 
   await removeRow(page, "Secrets", name);
 });
+
+// The harness gives each project a slot with no default, `mapped-<project>`.
+test("adds a connection and maps a model to it", async ({ page }, testInfo) => {
+  const slot = `mapped-${testInfo.project.name}`;
+  const connection = `gpu-${testInfo.project.name}`;
+  await page.goto("/setup");
+
+  const models = page.getByRole("list", { name: "Models" });
+  const row = models.getByRole("listitem").filter({ hasText: slot });
+  await expect(row).toContainText("Cannot run: it has no default.");
+
+  await page.getByRole("button", { name: "Add connection" }).click();
+  const add = page.getByRole("form", { name: "Add a connection" });
+  await add.getByRole("textbox", { name: "Name" }).fill(connection);
+  await add.getByRole("button", { name: "openai" }).click();
+  await add.getByLabel("Key").fill("sk-browser-value");
+  await add.getByRole("button", { name: "Add" }).click();
+  await expect(
+    page
+      .getByRole("list", { name: "Connections" })
+      .getByRole("listitem")
+      .filter({ hasText: connection }),
+  ).toContainText("openai · public API");
+
+  await row.getByRole("button", { name: "Change" }).click();
+  const form = page.getByRole("form", { name: `Model ${slot}` });
+  await form.getByRole("button", { name: connection }).click();
+  await form.getByRole("textbox", { name: "Model name" }).fill("qwen3");
+  await expect(form).toContainText("the cost of these calls shows as unknown");
+  await form.getByRole("button", { name: "Save" }).click();
+
+  await expect(row).toContainText(`qwen3 via ${connection} · team connection`);
+  await expect(row).not.toContainText("Cannot run");
+  await expect(page.getByText("sk-browser-value")).toHaveCount(0);
+});

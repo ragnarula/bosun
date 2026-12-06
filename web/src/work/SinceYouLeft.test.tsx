@@ -18,6 +18,7 @@ const since: SinceYouLeft = {
   need_you: 2,
   decisions_alone: 3,
   cost: 6.123,
+  unknown_cost_calls: 0,
   parked_after_days: 3,
 };
 
@@ -74,6 +75,32 @@ describe("SinceYouLeftCard", () => {
     renderCard({ ...since, seen_at_ms: null }, [asks]);
 
     expect(screen.queryByRole("region")).toBeNull();
+  });
+
+  it("shows the spend as unknown when calls since then have no cost", () => {
+    renderCard(
+      {
+        ...since,
+        finished: 0,
+        need_you: 0,
+        decisions_alone: 0,
+        cost: 0,
+        unknown_cost_calls: 1,
+      },
+      [],
+    );
+
+    expect(screen.getAllByRole("listitem").at(-1)?.textContent).toBe(
+      "unknown spent",
+    );
+  });
+
+  it("adds unknown to the known spend", () => {
+    renderCard({ ...since, unknown_cost_calls: 3 }, [review]);
+
+    expect(screen.getAllByRole("listitem").at(-1)?.textContent).toBe(
+      "$6.12 + unknown spent",
+    );
   });
 
   it("shows nothing when nothing changed", () => {

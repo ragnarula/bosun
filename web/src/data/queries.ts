@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type {
   BranchPullRequest,
+  ConnectionInfo,
   McpServer,
   NodeHealth,
   PersonaSummary,
@@ -9,9 +10,10 @@ import type {
   SessionChanges,
   SinceYouLeft,
   SkillRepo,
+  TeamModelSlot,
   TreeCard,
 } from "../api/types";
-import { useApi, useApiOutsideTeam } from "../platform/context";
+import { useApi } from "../platform/context";
 import { useDebounced } from "./useDebounced";
 import { usePoll } from "./usePoll";
 
@@ -74,7 +76,7 @@ export function useNodes() {
 }
 
 export function usePersonas() {
-  const api = useApiOutsideTeam();
+  const api = useApi();
   return usePoll(
     "personas",
     () => api.get<PersonaSummary[]>("/personas"),
@@ -114,6 +116,24 @@ export function useProviderKeys() {
   return usePoll(
     "keys",
     () => api.get<ProviderKeys>("/keys"),
+    SETUP_INTERVAL_MS,
+  );
+}
+
+export function useTeamModels() {
+  const api = useApi();
+  return usePoll(
+    "models",
+    () => api.get<TeamModelSlot[]>("/models"),
+    SETUP_INTERVAL_MS,
+  );
+}
+
+export function useConnections() {
+  const api = useApi();
+  return usePoll(
+    "connections",
+    () => api.get<ConnectionInfo[]>("/connections"),
     SETUP_INTERVAL_MS,
   );
 }

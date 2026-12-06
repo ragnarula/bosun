@@ -31,6 +31,7 @@ const personas: PersonaSummary[] = [
     model: "test-model",
     permission: "read_write",
     default: true,
+    state: "default",
   },
   {
     name: "reviewer",
@@ -38,6 +39,7 @@ const personas: PersonaSummary[] = [
     model: "test-model",
     permission: "read_only",
     default: false,
+    state: "default",
   },
 ];
 
@@ -95,12 +97,13 @@ beforeEach(() => {
       }
       if (
         holdLists &&
-        (pathname === "/api/v1/personas" ||
+        (pathname === "/api/v1/teams/team-1/personas" ||
           pathname === "/api/v1/teams/team-1/mcp/servers")
       ) {
         return new Promise<Response>(() => {});
       }
-      if (pathname === "/api/v1/personas") return json(personaList);
+      if (pathname === "/api/v1/teams/team-1/personas")
+        return json(personaList);
       if (pathname === "/api/v1/teams/team-1/mcp/servers") return json(servers);
       if (pathname === "/api/v1/teams/team-1/nodes/dock-03/dirs") {
         return json(
@@ -394,7 +397,7 @@ describe("StartBox", () => {
     expect(screen.queryByText(/^session /)).toBeNull();
   });
 
-  it("links to Setup, Keys when the team has no key for the agent's model", async () => {
+  it("links to Setup, Models when the team has no key for the agent's model", async () => {
     answer = () =>
       json(
         {
@@ -412,8 +415,10 @@ describe("StartBox", () => {
     await chooseRepository("https://github.com/acme/bosun.git");
     press("Start");
 
-    const link = await screen.findByRole("link", { name: "Open Setup, Keys" });
-    expect(link.getAttribute("href")).toBe("/t/team-1/setup#setup-keys");
+    const link = await screen.findByRole("link", {
+      name: "Open Setup, Models",
+    });
+    expect(link.getAttribute("href")).toBe("/t/team-1/setup#setup-models");
     expect(screen.getByRole("alert").textContent).toContain(
       "no key for provider anthropic",
     );
@@ -438,6 +443,6 @@ describe("StartBox", () => {
     press("Start");
 
     await screen.findByRole("alert");
-    expect(screen.queryByRole("link", { name: "Open Setup, Keys" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Open Setup/ })).toBeNull();
   });
 });

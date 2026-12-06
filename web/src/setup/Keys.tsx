@@ -5,29 +5,31 @@ import type {
   ProviderKeys,
   SetProviderKeyRequest,
 } from "../api/types";
-import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
 import { useApi, usePlatform } from "../platform/context";
+import { lastUsedText, MINUTE_MS } from "./lastUsed";
 import { RowActions } from "./RowActions";
 import styles from "./Setup.module.css";
 import { useAction } from "./useAction";
 
-const MINUTE_MS = 60_000;
-
-/** The team's model API keys, one row per provider its models use, with add,
- * replace and remove for an administrator. A key is sent and never shown. */
+/** The team's keys for the operator's defaults, one row per provider the
+ * defaults use, with add, replace and remove for an administrator. A key is
+ * sent and never shown. `editing` names the provider whose form is open. */
 export function Keys({
   keys,
   reload,
+  editing,
+  onEdit,
 }: {
   keys: ProviderKeys | undefined;
   reload: () => void;
+  editing: string | undefined;
+  onEdit: (provider: string | undefined) => void;
 }) {
   const api = useApi();
   const { team } = useAccount();
   const { confirm } = usePlatform();
   const { busy, error, run } = useAction(reload);
-  const [editing, setEditing] = useState<string>();
   const now = useNow(MINUTE_MS);
   const admin = team.role === "admin";
 
@@ -50,25 +52,22 @@ export function Keys({
 
   return (
     <section aria-labelledby="setup-keys" className={styles.section}>
-      <div className={styles.head}>
-        <div>
-          <h2 id="setup-keys" className={styles.heading}>
-            Keys
-          </h2>
-          <p className={styles.lead}>
-            The team's model calls use these keys.
-            {!admin && " Only a team administrator can change them."}
-          </p>
-        </div>
+      <div>
+        <h3 id="setup-keys" className={styles.subheading}>
+          Keys for the defaults
+        </h3>
+        <p className={styles.lead}>
+          A model on its default uses the team's key for the default's provider.
+        </p>
       </div>
       {error && (
         <p role="alert" className={styles.error}>
           {error}
         </p>
       )}
-      <ul className={styles.list} aria-label="Keys">
+      <ul className={styles.list} aria-label="Keys for the defaults">
         {keys && providers.length === 0 && (
-          <li className={styles.empty}>No models are configured</li>
+          <li className={styles.empty}>No model has a default</li>
         )}
         {providers.map((provider) => {
           const key = stored.get(provider);
@@ -83,7 +82,7 @@ export function Keys({
                   disabled={busy !== undefined}
                   aria-expanded={editing === provider}
                   onClick={() =>
-                    setEditing(editing === provider ? undefined : provider)
+                    onEdit(editing === provider ? undefined : provider)
                   }
                 >
                   Add key
@@ -96,7 +95,7 @@ export function Keys({
                     disabled={busy !== undefined}
                     aria-expanded={editing === provider}
                     onClick={() =>
-                      setEditing(editing === provider ? undefined : provider)
+                      onEdit(editing === provider ? undefined : provider)
                     }
                   >
                     Replace key
@@ -124,7 +123,7 @@ export function Keys({
                   busy={busy !== undefined}
                   onSave={async (label, value) => {
                     if (await save(provider, label, value)) {
-                      setEditing(undefined);
+                      onEdit(undefined);
                     }
                   }}
                 />
@@ -140,12 +139,7 @@ export function Keys({
 function keyText(nowMs: number, key: ProviderKeyInfo | undefined): string {
   if (key === undefined) return "No key";
   const name = key.label === "" ? "Key" : key.label;
-  if (key.last_used_at_secs == null) return `${name} · not used yet`;
-  const minutes = Math.max(
-    0,
-    Math.floor((nowMs - key.last_used_at_secs * 1000) / MINUTE_MS),
-  );
-  return `${name} · last used ${duration(minutes)} ago`;
+  return `${name} · ${lastUsedText(nowMs, key.last_used_at_secs)}`;
 }
 
 function KeyForm({
@@ -184,9 +178,12 @@ function KeyForm({
       </label>
       <label className={styles.field}>
         Key
+        {/* The form opens on a press of Add key, here or on a model's row
+            further up, so the field takes the focus to bring it into view. */}
         <input
           type="password"
           autoComplete="new-password"
+          autoFocus
           value={value}
           onChange={(event) => setValue(event.target.value)}
         />

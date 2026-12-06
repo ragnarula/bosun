@@ -159,7 +159,7 @@ beforeEach(() => {
       }
       if (path === "/personas") {
         return new Response(
-          '[{"name":"coder","default":true,"description":""},{"name":"reviewer","default":false,"description":""}]',
+          '[{"name":"coder","default":true,"description":"","state":"default"},{"name":"reviewer","default":false,"description":"","state":"default"}]',
           { status: 200 },
         );
       }
@@ -298,6 +298,21 @@ describe("SessionPage", () => {
 
     expect(screen.getByText("$1.50")).toBeTruthy();
     expect(screen.getByText(/1 subagent active/)).toBeTruthy();
+  });
+
+  it("adds unknown to the tree's cost when a member's calls have no cost", () => {
+    renderPage(
+      "root",
+      crewOf({
+        cost: 1.5,
+        members: [
+          member("root", { name: "Lead" }),
+          member("a", { parent_id: "root", unknown_cost_calls: 1 }),
+        ],
+      }),
+    );
+
+    expect(screen.getByText("$1.50 + unknown")).toBeTruthy();
   });
 
   it("counts the working copy's changes in the header, linked to Edits", () => {

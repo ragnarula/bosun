@@ -8,6 +8,7 @@ pub mod invitation;
 pub mod migrate;
 pub mod nodes;
 pub mod store;
+pub mod team_models;
 pub mod team_store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

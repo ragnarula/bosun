@@ -26,10 +26,8 @@ export function describeEvent(event: Event): { label: string; text: string } {
           event.model,
           `${event.input_tokens ?? 0} in`,
           `${event.output_tokens ?? 0} out`,
-          event.cost != null ? `$${event.cost.toFixed(4)}` : undefined,
-        ]
-          .filter(Boolean)
-          .join(" · "),
+          event.cost != null ? `$${event.cost.toFixed(4)}` : "cost unknown",
+        ].join(" · "),
       };
     case "activity":
       return {

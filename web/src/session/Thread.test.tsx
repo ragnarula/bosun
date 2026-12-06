@@ -55,7 +55,7 @@ afterEach(() => {
 });
 
 describe("Thread", () => {
-  it("shows a missing key error with a link to Setup, Keys", () => {
+  it("shows a missing key error with a link to Setup, Models", () => {
     render(
       <AccountContext value={testAccount}>
         <MemoryRouter>
@@ -79,9 +79,47 @@ describe("Thread", () => {
     );
     expect(
       screen
-        .getByRole("link", { name: "Open Setup, Keys" })
+        .getByRole("link", { name: "Open Setup, Models" })
         .getAttribute("href"),
-    ).toBe("/t/team-1/setup#setup-keys");
+    ).toBe("/t/team-1/setup#setup-models");
+  });
+
+  it("links to Setup, Models for a model that is not set up and to Connections for a refused URL", () => {
+    for (const [code, name, href] of [
+      [
+        "model_not_set_up",
+        "Open Setup, Models",
+        "/t/team-1/setup#setup-models",
+      ],
+      [
+        "model_url_refused",
+        "Open Setup, Connections",
+        "/t/team-1/setup#setup-connections",
+      ],
+    ]) {
+      render(
+        <AccountContext value={testAccount}>
+          <MemoryRouter>
+            <Thread
+              crew={crewOf([
+                item("1", "root", {
+                  type: "error",
+                  code,
+                  text: "Model flash is not set up for this team.",
+                }),
+              ])}
+              live={{}}
+              memberId="root"
+            />
+          </MemoryRouter>
+        </AccountContext>,
+      );
+
+      expect(screen.getByRole("link", { name }).getAttribute("href")).toBe(
+        href,
+      );
+      cleanup();
+    }
   });
 
   it("shows another error without the Setup link", () => {

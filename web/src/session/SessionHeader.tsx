@@ -2,6 +2,7 @@ import { usePaths } from "../account/account";
 import { useId, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import type { CrewView, Member, SessionChanges } from "../api/types";
+import { costText, unknownCostCalls } from "../data/cost";
 import { usePersonas } from "../data/queries";
 import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
@@ -254,7 +255,8 @@ function Facts({
       )}
       <span className={styles.fact}>
         <span>
-          <b>${crew.cost.toFixed(2)}</b> · started {duration(minutes)} ago
+          <b>{costText(crew.cost, unknownCostCalls(crew.members))}</b> · started{" "}
+          {duration(minutes)} ago
         </span>
       </span>
       {active > 0 && (

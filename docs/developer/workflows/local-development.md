@@ -25,7 +25,7 @@ default_persona = "coder"
 ```
 
 The config holds no model key. After you sign in, add a key for each provider
-in Setup, Keys.
+in Setup, Models, under Keys for the defaults.
 
 The control plane serves the web front end at `http://127.0.0.1:8090/`. The
 front end is built into the binary, so a change under `web/` needs a new

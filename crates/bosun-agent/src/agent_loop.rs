@@ -64,6 +64,8 @@ use uuid::Uuid;
 
 use crate::adapters::ConnectError;
 use crate::adapters::Models;
+use crate::adapters::Route;
+use crate::model_url::refusal_in;
 use crate::prompt::LiveChild;
 use crate::prompt::session_context;
 use crate::prompt::system_prompt;
@@ -323,13 +325,6 @@ pub struct LoopDeps {
     /// its target persona from here, and a session's persona prompt is read
     /// from it at every turn.
     pub personas: HashMap<String, PersonaConfig>,
-    /// Per-model metering prices keyed by model name: (input, output). A
-    /// model without an entry is metered at the start-time prices below.
-    pub prices: HashMap<String, (f64, f64)>,
-    /// Price per million input tokens, used to meter model-call cost.
-    pub price_input_per_mtok: f64,
-    /// Price per million output tokens, used to meter model-call cost.
-    pub price_output_per_mtok: f64,
     /// The control plane's child-session spawner. None disables the `spawn`
     /// tool, which the loop advertises only when a spawner is attached.
     pub spawner: Option<Arc<dyn ChildSpawner>>,
@@ -386,29 +381,27 @@ struct LoopState {
 }
 
 /// The provider and prices one model call runs under: resolved from the
-/// session's current model before the call, so a persona switch changes the
-/// provider on the next turn without restarting the loop.
+/// session's current model before the call, so a persona switch or a change
+/// in Setup applies to the next turn without restarting the loop.
 struct TurnModel {
+    /// The slot the call is made for.
+    slot: String,
     provider: Arc<dyn crate::provider::Provider>,
-    price_input_per_mtok: f64,
-    price_output_per_mtok: f64,
+    /// None when the prices are unknown, and the call's cost with them.
+    prices: Option<(f64, f64)>,
+    route: Route,
 }
 
 impl LoopDeps {
-    /// The provider for one call of `model`, with the key the team has for
-    /// its provider now, and the model's prices. A model without prices is
-    /// metered at the start-time prices.
+    /// The provider for one call of slot `model`, resolved for the team now,
+    /// and its prices.
     async fn turn_model(&self, model: &str) -> Result<TurnModel, ConnectError> {
-        let provider = self.models.connect(&self.store, model).await?;
-        let (price_input_per_mtok, price_output_per_mtok) = self
-            .prices
-            .get(model)
-            .copied()
-            .unwrap_or((self.price_input_per_mtok, self.price_output_per_mtok));
+        let connected = self.models.connect(&self.store, model).await?;
         Ok(TurnModel {
-            provider,
-            price_input_per_mtok,
-            price_output_per_mtok,
+            slot: model.to_string(),
+            provider: connected.provider,
+            prices: connected.prices,
+            route: connected.route,
         })
     }
 }
@@ -439,7 +432,7 @@ struct CallTokens {
 }
 
 /// Records one model call of `kind` with its counts and its cost at the turn
-/// model's prices.
+/// model's prices, or no cost when the prices are unknown.
 async fn record_model_call(
     deps: &LoopDeps,
     session_id: &str,
@@ -450,18 +443,17 @@ async fn record_model_call(
     deps.store
         .append_model_call(
             session_id,
+            &turn.slot,
             turn.provider.model(),
             turn.provider.name(),
+            turn.route.connection(),
             kind,
             Some(tokens.input),
             tokens.cached_input,
             Some(tokens.output),
-            Some(model_call_cost(
-                Some(tokens.input),
-                Some(tokens.output),
-                turn.price_input_per_mtok,
-                turn.price_output_per_mtok,
-            )),
+            turn.prices.map(|(input, output)| {
+                model_call_cost(Some(tokens.input), Some(tokens.output), input, output)
+            }),
         )
         .await?;
     Ok(())
@@ -676,11 +668,9 @@ enum TurnOutcome {
     },
     Interrupted,
     Failed,
-    /// The turn could not call the model: the team has no key for
-    /// `provider`.
-    NoKey {
-        provider: String,
-    },
+    /// The turn could not call the model for a reason a team admin fixes
+    /// in Setup.
+    NotReady(NotReady),
 }
 
 #[derive(Default)]
@@ -1115,22 +1105,21 @@ async fn handle_wake(
                 }
                 return Ok(());
             }
-            // A missing key is not a crash: the session waits for the user,
-            // who adds the key and sends a message. A child also tells its
-            // parent, which decides what to do with it.
-            TurnOutcome::NoKey { provider } => {
+            // A model that is not ready is not a crash: the session waits
+            // for the user, who fixes it in Setup and sends a message. A
+            // child also tells its parent, which decides what to do with it.
+            TurnOutcome::NotReady(NotReady { code, text }) => {
                 warn!(
-                    msg = "the team has no key for the model's provider",
+                    msg = "the turn cannot call the model",
                     session_id = %session_id,
-                    provider = %provider
+                    code = %code
                 );
-                let text = no_key_text(&provider);
                 deps.store
                     .append_event(
                         session_id,
                         &Event::Error {
                             at_ms: Some(bosun_common::time::unix_ms(SystemTime::now())),
-                            code: PROVIDER_KEY_MISSING.to_string(),
+                            code: code.to_string(),
                             text: text.clone(),
                         },
                     )
@@ -1635,9 +1624,79 @@ fn status_changes(
 /// model's provider; the API's error for the same failure has this code too.
 pub const PROVIDER_KEY_MISSING: &str = "provider_key_missing";
 
-/// What the user reads when a turn cannot call the model for want of a key.
-fn no_key_text(provider: &str) -> String {
-    format!("This team has no key for {provider}. A team admin can add one in Setup, Keys.")
+/// The code of the error a turn reports when the session's slot has neither
+/// a team model nor a default; the API's error has this code too.
+pub const MODEL_NOT_SET_UP: &str = "model_not_set_up";
+
+/// The code of the error a turn reports when a team connection's base URL is
+/// refused; the API's error for a refused URL has this code too.
+pub const MODEL_URL_REFUSED: &str = "model_url_refused";
+
+/// Why a turn cannot call the model, as the user reads it: the error's code
+/// and text. A team admin fixes each reason in Setup.
+#[derive(Debug)]
+pub(crate) struct NotReady {
+    code: &'static str,
+    text: String,
+}
+
+impl NotReady {
+    fn refused(connection: &str, reason: &crate::model_url::ModelUrlRefused) -> Self {
+        NotReady {
+            code: MODEL_URL_REFUSED,
+            text: format!(
+                "Connection {connection} cannot be used: {reason}. A team admin can change it in Setup, Connections."
+            ),
+        }
+    }
+}
+
+/// The reason in `error`, from a call of `slot`, that a team admin fixes in
+/// Setup, or `error` itself when it is another failure.
+fn not_ready(error: ConnectError, slot: &str) -> Result<NotReady, ConnectError> {
+    match error {
+        ConnectError::NoKey { provider } => Ok(NotReady {
+            code: PROVIDER_KEY_MISSING,
+            text: format!(
+                "Model {slot} uses {provider}, and this team has no key for it. A team admin can add one in Setup, Models."
+            ),
+        }),
+        ConnectError::NotSetUp { slot } => Ok(NotReady {
+            code: MODEL_NOT_SET_UP,
+            text: format!(
+                "Model {slot} is not set up for this team. A team admin can choose where it goes in Setup, Models."
+            ),
+        }),
+        ConnectError::Refused { connection, reason } => Ok(NotReady::refused(&connection, &reason)),
+        error => Err(error),
+    }
+}
+
+/// `error` as it may be logged for a call along `route`. A team
+/// connection's URL path is the team's, and a reqwest error shows it, so for
+/// a team call only the refusal's reason, or the host and the kind of
+/// failure, is logged.
+fn loggable_error(error: &(dyn std::error::Error + 'static), route: &Route) -> String {
+    let Route::Connection { host, .. } = route else {
+        return error.display_chain();
+    };
+    let host = host.as_deref().unwrap_or("the public API");
+    if let Some(reason) = refusal_in(error) {
+        return format!("the request to {host} was refused: {reason}");
+    }
+    let mut source = Some(error);
+    while let Some(error) = source {
+        match error.downcast_ref::<ProviderError>() {
+            Some(ProviderError::Non200 { status, .. }) => {
+                return format!("{host} answered {status}");
+            }
+            Some(ProviderError::Parse { .. }) => {
+                return format!("{host} sent an invalid response");
+            }
+            _ => source = error.source(),
+        }
+    }
+    format!("the request to {host} failed")
 }
 
 fn has_open_todo(todos: &[Value]) -> bool {
@@ -1795,16 +1854,16 @@ async fn run_turn_inner(
     let calls: Vec<Call> = match resume {
         Some(calls) => calls,
         None => {
-            // The provider is built from the session's current model and the
-            // team's key as they are now, so a persona switch or a removed
-            // key applies to this call without restarting the loop. A
-            // compaction in this turn uses the same provider.
+            // The call uses the session's current slot resolved for the
+            // team now: its team model, or the default with the team's key.
+            // So a persona switch or a change in Setup applies to this call
+            // without restarting the loop. A compaction in this turn uses the
+            // same provider.
             let turn = match deps.turn_model(&session.model).await {
                 Ok(turn) => turn,
-                Err(ConnectError::NoKey { provider }) => {
-                    return Ok(TurnOutcome::NoKey { provider });
+                Err(error) => {
+                    return Ok(TurnOutcome::NotReady(not_ready(error, &session.model)?));
                 }
-                Err(error) => return Err(error.into()),
             };
             let messages: Vec<Message> = maybe_compact(
                 deps,
@@ -1925,8 +1984,17 @@ async fn run_turn_inner(
                         msg = "provider stream failed",
                         session_id = %session_id,
                         provider = %turn.provider.name(),
-                        error = %error.display_chain()
+                        error = %loggable_error(error.as_ref(), &turn.route)
                     );
+                    // The team client's resolver refuses a name that has come
+                    // to resolve to a private address; the team fixes that.
+                    if let (Some(connection), Some(reason)) =
+                        (turn.route.connection(), refusal_in(error.as_ref()))
+                    {
+                        return Ok(TurnOutcome::NotReady(NotReady::refused(
+                            connection, &reason,
+                        )));
+                    }
                     return Ok(TurnOutcome::Failed);
                 }
             };
@@ -2553,16 +2621,21 @@ async fn run_turn_inner(
                     let Some(persona) = deps.personas.get(&persona_name) else {
                         anyhow::bail!("unknown persona {persona_name}");
                     };
-                    // A child whose model the team has no key for would fail
+                    // A child whose model is not ready for the team would fail
                     // at its first turn, so it is not created.
-                    match deps.models.check_key(&deps.store, &persona.model).await {
+                    match deps.models.check_ready(&deps.store, &persona.model).await {
                         Ok(()) => {}
                         Err(ConnectError::ModelNotConfigured { .. }) => {
                             anyhow::bail!("no provider for model {}", persona.model);
                         }
                         Err(ConnectError::NoKey { provider }) => {
                             anyhow::bail!(
-                                "the team has no key for {provider}, the provider of persona {persona_name}'s model; a team admin can add one in Setup, Keys"
+                                "the team has no key for {provider}, the provider of persona {persona_name}'s model; a team admin can add one in Setup, Models"
+                            );
+                        }
+                        Err(ConnectError::NotSetUp { slot }) => {
+                            anyhow::bail!(
+                                "model {slot} of persona {persona_name} is not set up for the team; a team admin can set it up in Setup, Models"
                             );
                         }
                         Err(error) => return Err(error.into()),
@@ -3944,16 +4017,16 @@ async fn refresh_summary(
     };
     let turn = match deps.turn_model(&session.model).await {
         Ok(turn) => turn,
-        // The turn that needed the key already told the user.
-        Err(ConnectError::NoKey { provider }) => {
+        // The turn that needed the model already told the user.
+        Err(error) => {
+            let reason = not_ready(error, &session.model)?;
             debug!(
                 session_id = %session_id,
-                provider = %provider,
-                "no summary: the team has no key for the provider"
+                code = %reason.code,
+                "no summary: the model is not ready"
             );
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
     };
     let ask_recipient = ask_recipient_of(&session);
     let prompt = summary_prompt(&session, &thread, ask_recipient);
@@ -4021,7 +4094,7 @@ async fn ask_out_of_band(
                 call = %call,
                 session_id = %session_id,
                 provider = %turn.provider.name(),
-                error = %error.display_chain()
+                error = %loggable_error(&error, &turn.route)
             );
             return None;
         }
@@ -4064,7 +4137,7 @@ async fn ask_out_of_band(
                         call = %call,
                         session_id = %session_id,
                         provider = %turn.provider.name(),
-                        error = %error.display_chain()
+                        error = %loggable_error(&error, &turn.route)
                     );
                     return None;
                 }
@@ -4849,15 +4922,16 @@ mod tests {
     ) -> LoopDeps {
         LoopDeps {
             store: store.clone(),
-            models: Models::fixed(HashMap::new(), Some(provider)),
+            models: Models::fixed_with_prices(
+                HashMap::new(),
+                Some(provider),
+                Some((price_input_per_mtok, price_output_per_mtok)),
+            ),
             tools,
             delta_sink: sink,
             compact_at_input_tokens,
             summary_idle_before: TEST_SUMMARY_IDLE,
             personas: HashMap::new(),
-            prices: HashMap::new(),
-            price_input_per_mtok,
-            price_output_per_mtok,
             spawner: None,
             mailbox: None,
             mcp: None,
@@ -4889,9 +4963,6 @@ mod tests {
             compact_at_input_tokens: u64::MAX,
             summary_idle_before: TEST_SUMMARY_IDLE,
             personas,
-            prices: HashMap::new(),
-            price_input_per_mtok: 0.0,
-            price_output_per_mtok: 0.0,
             spawner: None,
             mailbox: None,
             mcp: None,
@@ -21868,17 +21939,21 @@ mod tests {
         let models = Models::new(
             HashMap::from([(
                 "mock-model".to_string(),
-                bosun_common::config::ModelConfig {
-                    provider: "anthropic".into(),
-                    name: "claude-test".into(),
-                    base_url: Some(server.url()),
-                    price_input_per_mtok: 0.0,
-                    price_output_per_mtok: 0.0,
+                bosun_common::config::ModelSlot {
+                    description: String::new(),
+                    default: Some(bosun_common::config::ModelDefault {
+                        provider: "anthropic".into(),
+                        name: "claude-test".into(),
+                        base_url: Some(server.url()),
+                        price_input_per_mtok: 0.0,
+                        price_output_per_mtok: 0.0,
+                    }),
                     max_output_tokens: None,
                     thinking_budget_tokens: None,
                 },
             )]),
             reqwest::Client::new(),
+            crate::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
         );
         LoopDeps {
             models,
@@ -21949,12 +22024,15 @@ mod tests {
         for (name, provider) in [("mock-model", "anthropic"), ("child-model", "openai")] {
             catalogue.insert(
                 name.to_string(),
-                bosun_common::config::ModelConfig {
-                    provider: provider.into(),
-                    name: "m".into(),
-                    base_url: Some(server.url()),
-                    price_input_per_mtok: 0.0,
-                    price_output_per_mtok: 0.0,
+                bosun_common::config::ModelSlot {
+                    description: String::new(),
+                    default: Some(bosun_common::config::ModelDefault {
+                        provider: provider.into(),
+                        name: "m".into(),
+                        base_url: Some(server.url()),
+                        price_input_per_mtok: 0.0,
+                        price_output_per_mtok: 0.0,
+                    }),
                     max_output_tokens: None,
                     thinking_budget_tokens: None,
                 },
@@ -21962,7 +22040,11 @@ mod tests {
         }
         let spawner = Arc::new(FakeSpawner::ok("child-1"));
         let deps = LoopDeps {
-            models: Models::new(catalogue, reqwest::Client::new()),
+            models: Models::new(
+                catalogue,
+                reqwest::Client::new(),
+                crate::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+            ),
             personas: HashMap::from([(
                 "coder".to_string(),
                 persona("child-model", Permission::ReadWrite),
@@ -22098,8 +22180,300 @@ mod tests {
         .await;
         wait_for_input(&store, "s-no-key").await;
 
-        assert_eq!(error_events(&store, "s-no-key").await.len(), 1);
+        assert_eq!(
+            error_events(&store, "s-no-key").await,
+            [format!(
+                "Model {} uses anthropic, and this team has no key for it. A team admin can add one in Setup, Models.",
+                session("s-no-key").model
+            )]
+        );
         assert!(keys.lock().unwrap().is_empty());
         assert!(store.model_calls("s-no-key").await.unwrap().is_empty());
+    }
+
+    /// Deps whose slot `mock-model` goes by default to `server`, like
+    /// `deps_with_catalogue`, and whose slot `bare` has no default. Team
+    /// connections may reach loopback only with `allow_private`.
+    fn deps_with_slots(store: &TeamStore, server: &FakeProvider, allow_private: bool) -> LoopDeps {
+        let mut deps = deps_with_catalogue(store, server);
+        let default = deps.models.slot("mock-model").unwrap().clone();
+        let bare = bosun_common::config::ModelSlot {
+            default: None,
+            ..default.clone()
+        };
+        deps.models = Models::new(
+            HashMap::from([
+                ("mock-model".to_string(), default),
+                ("bare".to_string(), bare),
+            ]),
+            reqwest::Client::new(),
+            crate::model_url::TeamHttp::new(&reqwest::Client::new(), allow_private).unwrap(),
+        );
+        deps
+    }
+
+    /// Maps `slot` of `store`'s team to an Anthropic connection `work` at
+    /// `base_url` with key `sk-work`, sending model `claude-team`, without
+    /// prices.
+    async fn map_slot(store: &TeamStore, slot: &str, base_url: &str) {
+        store
+            .set_connection(
+                "work",
+                &bosun_store::team_models::ConnectionFields {
+                    kind: "anthropic",
+                    base_url,
+                    label: "Work",
+                    key: Some("sk-work"),
+                },
+                TEST_USER,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .set_team_model(&bosun_store::team_models::TeamModel {
+                slot: slot.to_string(),
+                connection: "work".to_string(),
+                model_name: "claude-team".to_string(),
+                price_input_per_mtok: None,
+                price_output_per_mtok: None,
+                max_output_tokens: None,
+                thinking_budget_tokens: None,
+                updated_by: TEST_USER.to_string(),
+                updated_at_secs: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn error_codes(store: &TeamStore, session_id: &str) -> Vec<(String, String)> {
+        store
+            .events_after(session_id, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                Event::Error { code, text, .. } => Some((code, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn say_again(store: &TeamStore, session_id: &str) {
+        store
+            .append_message(
+                session_id,
+                Role::User,
+                &Block::Text {
+                    text: "again".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_on_a_team_model_calls_its_connection_and_records_the_call_without_a_cost() {
+        let (server, keys) = key_recording_server().await;
+        let store = test_store().await;
+        store
+            .create_session(&session("s-team"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .set_provider_key("anthropic", "Main", "sk-default", TEST_USER, 0)
+            .await
+            .unwrap();
+        map_slot(&store, "mock-model", &server.url()).await;
+        let handle = spawn_loop(
+            "s-team".into(),
+            Arc::new(deps_with_slots(&store, &server, true)),
+        );
+        handle.send(LoopEvent::Wake);
+        wait_for_input(&store, "s-team").await;
+
+        assert_eq!(*keys.lock().unwrap(), ["sk-work"]);
+        assert_eq!(server.captured().body["model"], "claude-team");
+        let call = &store.model_calls("s-team").await.unwrap()[0];
+        assert_eq!(call.model, "mock-model");
+        assert_eq!(call.model_name.as_deref(), Some("claude-team"));
+        assert_eq!(call.connection.as_deref(), Some("work"));
+        assert_eq!(call.cost, None);
+        assert!(
+            store.list_connections().await.unwrap()[0]
+                .last_used_at_secs
+                .is_some()
+        );
+        assert_eq!(
+            store.list_provider_keys().await.unwrap()[0].last_used_at_secs,
+            None
+        );
+
+        store.delete_team_model("mock-model").await.unwrap();
+        say_again(&store, "s-team").await;
+        handle.send(LoopEvent::Wake);
+        wait_for("the second call", || {
+            let store = store.clone();
+            async move { store.model_calls("s-team").await.unwrap().len() == 2 }
+        })
+        .await;
+
+        assert_eq!(*keys.lock().unwrap(), ["sk-work", "sk-default"]);
+        let call = &store.model_calls("s-team").await.unwrap()[1];
+        assert_eq!(call.model_name.as_deref(), Some("claude-test"));
+        assert_eq!(call.connection, None);
+        assert_eq!(call.cost, Some(0.0));
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn a_turn_on_a_slot_that_is_not_set_up_names_the_slot_and_waits_for_input() {
+        let (server, keys) = key_recording_server().await;
+        let store = test_store().await;
+        let mut bare = session("s-bare");
+        bare.model = "bare".into();
+        store.create_session(&bare, TEST_USER).await.unwrap();
+        store
+            .set_provider_key("anthropic", "Main", "sk-default", TEST_USER, 0)
+            .await
+            .unwrap();
+        let handle = spawn_loop(
+            "s-bare".into(),
+            Arc::new(deps_with_slots(&store, &server, false)),
+        );
+        handle.send(LoopEvent::Wake);
+        wait_for("the turn to report the slot", || {
+            let store = store.clone();
+            async move { !error_codes(&store, "s-bare").await.is_empty() }
+        })
+        .await;
+        wait_for_input(&store, "s-bare").await;
+
+        let errors = error_codes(&store, "s-bare").await;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, MODEL_NOT_SET_UP);
+        assert!(
+            errors[0].1.contains("Model bare is not set up"),
+            "{}",
+            errors[0].1
+        );
+        assert!(keys.lock().unwrap().is_empty());
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn a_turn_through_a_connection_to_a_private_address_fails_with_the_reason() {
+        let (server, keys) = key_recording_server().await;
+        let store = test_store().await;
+        store
+            .create_session(&session("s-private"), TEST_USER)
+            .await
+            .unwrap();
+        // The literal address is checked before the call; a name for it
+        // would be refused by the team client's resolver at the call.
+        let port = server.addr.port();
+        for base_url in [
+            format!("https://127.0.0.1:{port}"),
+            format!("https://localhost:{port}"),
+        ] {
+            map_slot(&store, "mock-model", &base_url).await;
+            let handle = spawn_loop(
+                "s-private".into(),
+                Arc::new(deps_with_slots(&store, &server, false)),
+            );
+            say_again(&store, "s-private").await;
+            let before = error_codes(&store, "s-private").await.len();
+            handle.send(LoopEvent::Wake);
+            wait_for("the turn to report the refusal", || {
+                let store = store.clone();
+                async move { error_codes(&store, "s-private").await.len() > before }
+            })
+            .await;
+            wait_for_input(&store, "s-private").await;
+            handle.stop();
+
+            let errors = error_codes(&store, "s-private").await;
+            let (code, text) = errors.last().unwrap();
+            assert_eq!(code, MODEL_URL_REFUSED, "{base_url}");
+            assert_eq!(
+                text,
+                "Connection work cannot be used: the base URL's host is a private or reserved address. A team admin can change it in Setup, Connections.",
+                "{base_url}"
+            );
+        }
+        assert!(keys.lock().unwrap().is_empty());
+        assert!(store.model_calls("s-private").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_through_a_connection_logs_the_host_but_not_the_path_or_key() {
+        let logs = bosun_test_support::capture_logs();
+        let marker = format!("marker-{}", uuid::Uuid::new_v4());
+        let (server, keys) = key_recording_server().await;
+        let store = test_store().await;
+        store
+            .create_session(&session("s-logged"), TEST_USER)
+            .await
+            .unwrap();
+        // The resolver refuses `localhost` at the call, after the request
+        // with its URL has been built.
+        let port = server.addr.port();
+        map_slot(
+            &store,
+            "mock-model",
+            &format!("https://localhost:{port}/{marker}"),
+        )
+        .await;
+        let handle = spawn_loop(
+            "s-logged".into(),
+            Arc::new(deps_with_slots(&store, &server, false)),
+        );
+        handle.send(LoopEvent::Wake);
+        wait_for("the turn to report the refusal", || {
+            let store = store.clone();
+            async move { !error_codes(&store, "s-logged").await.is_empty() }
+        })
+        .await;
+        handle.stop();
+
+        let text = logs.text();
+        assert!(
+            text.contains("the request to localhost was refused"),
+            "{text}"
+        );
+        assert!(!text.contains(&marker), "{text}");
+        assert!(!text.contains("sk-work"), "{text}");
+        assert!(keys.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_team_calls_error_is_logged_without_its_url() {
+        let route = Route::Connection {
+            name: "work".into(),
+            host: Some("models.example".into()),
+        };
+        let refused = anyhow::Error::new(crate::model_url::ModelUrlRefused::RefusedAddress)
+            .context("error sending request for url (https://models.example/secret/path)");
+        let failed =
+            anyhow::anyhow!("error sending request for url (https://models.example/secret/path)");
+        let non_200 = anyhow::Error::new(ProviderError::Non200 {
+            status: "500".into(),
+            body: "model output".into(),
+        });
+
+        let logged: Vec<String> = [&refused, &failed, &non_200]
+            .into_iter()
+            .map(|error| loggable_error(error.as_ref(), &route))
+            .collect();
+
+        assert_eq!(
+            logged,
+            [
+                "the request to models.example was refused: the base URL's host is a private or reserved address",
+                "the request to models.example failed",
+                "models.example answered 500",
+            ]
+        );
+        assert!(loggable_error(failed.as_ref(), &Route::Default).contains("/secret/path"));
     }
 }

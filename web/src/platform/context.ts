@@ -24,7 +24,7 @@ export function useApi(): ApiClient {
   );
 }
 
-/** The signed-in routes outside a team, such as the personas. */
+/** The signed-in routes outside a team, such as the push key. */
 export function useApiOutsideTeam(): ApiClient {
   const platform = usePlatform();
   const { onUnauthenticated } = useAccount();

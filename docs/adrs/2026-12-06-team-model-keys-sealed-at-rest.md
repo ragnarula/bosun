@@ -111,3 +111,7 @@ Transcripts are not sealed: `messages`, `events`, `tool_calls` and `tree_files` 
 - A team needs the operator to be unable to read its work: the agent loop must then run where the team controls it, which reverses `2026-08-30-agent-loop-on-control-plane.md`.
 - Teams have more than one member and want keys or secrets for one person only.
 - Teams need spend limits per key.
+
+## Notes
+
+- 2026-12-06: A `[models.*]` entry is now a slot, and its provider, name, base URL and prices are the slot's default. A team may map a slot to a connection of its own, with a key sealed at `model_connections.key`; `provider_keys` stays and holds the team's keys for the defaults. `Models::connect` resolves the slot before every model call, and `check_key` is now `check_ready`. Setup, Keys is now the Keys for the defaults list in Setup, Models. See `2026-12-06-team-model-connections.md`.

@@ -37,6 +37,7 @@ const since: SinceYouLeft = {
   need_you: 1,
   decisions_alone: 0,
   cost: 0.5,
+  unknown_cost_calls: 0,
   parked_after_days: 3,
 };
 

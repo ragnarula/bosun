@@ -107,3 +107,7 @@ The email comes from the provider and is not proof of the account at every provi
 - People need to sign in without an external provider.
 - An operator wants anyone at their company provider to sign up without an invitation.
 - The sign-out nuisance is used in practice: require a header that a cross-site form cannot send.
+
+## Notes
+
+- 2026-12-06: `GET /api/v1/personas` moved to `GET /api/v1/teams/{team}/personas` and takes `Caller`, because each persona's answer gains the state of its model slot for the team: see `2026-12-06-team-model-connections.md`.

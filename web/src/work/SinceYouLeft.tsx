@@ -1,6 +1,7 @@
 import { usePaths } from "../account/account";
 import { Link } from "react-router";
 import type { SinceYouLeft, TreeCard } from "../api/types";
+import { costText } from "../data/cost";
 import { ago } from "../data/duration";
 import styles from "./SinceYouLeft.module.css";
 
@@ -18,8 +19,14 @@ export function SinceYouLeftCard({
 }) {
   const paths = usePaths();
   if (since?.seen_at_ms == null) return null;
-  const { finished, need_you, decisions_alone, cost } = since;
-  if (finished + need_you + decisions_alone === 0 && cost === 0) return null;
+  const { finished, need_you, decisions_alone, cost, unknown_cost_calls } =
+    since;
+  if (
+    finished + need_you + decisions_alone + unknown_cost_calls === 0 &&
+    cost === 0
+  ) {
+    return null;
+  }
   const next =
     trees?.find((tree) => tree.group === "needs_you") ??
     trees?.find((tree) => tree.group === "to_review");
@@ -39,7 +46,7 @@ export function SinceYouLeftCard({
           {decisions_alone === 1 ? "decision" : "decisions"} made alone
         </li>
         <li>
-          <b>${cost.toFixed(2)}</b>
+          <b>{costText(cost, unknown_cost_calls)}</b>
           <span className={styles.wide}> spent</span>
         </li>
       </ul>

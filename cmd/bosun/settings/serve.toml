@@ -22,9 +22,17 @@ master_key = "env:BOSUN_MASTER_KEY"
 # parked_after_days = 3  # days a quiet tree stays "to review" before Work
 #                        # shows it as parked
 
-# Models are the provider entries personas bind to by name. A model holds no
-# key: each team adds its own key for each provider in Setup, Keys.
+# Whether a team's connection may use http:// and private or loopback
+# addresses. Leave it false when people you do not trust can sign in: true
+# lets a team make the control plane send requests into its network.
+# allow_private_model_urls = false
+
+# Models are the slots personas name. provider and name together give a slot
+# its default; a team may map a slot to one of its own connections instead,
+# in Setup, Models. A model holds no key: each team adds its own key for the
+# default's provider in Setup, Models, Keys for the defaults.
 # [models.default]
+# description = "For most work"
 # provider = "anthropic"
 # name = "claude-sonnet-4-5"
 # price_input_per_mtok = 3
@@ -40,6 +48,11 @@ master_key = "env:BOSUN_MASTER_KEY"
 # name = "code"
 # base_url = "http://switchyard:4000/v1"
 # max_output_tokens = 32768
+
+# A slot with no default: it runs only for a team that maps it to one of its
+# own connections.
+# [models.local]
+# description = "The team's own model"
 
 # Personas are what sessions run under: a model binding, a permission mode,
 # and the tools the session may use ("*" for every canonical tool, or a list

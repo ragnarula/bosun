@@ -1079,7 +1079,18 @@ mod tests {
         assert_eq!(snapshot.data["cost"], 0.0);
 
         store
-            .append_model_call("kid", "m", "p", "completion", None, None, None, Some(0.5))
+            .append_model_call(
+                "kid",
+                "m",
+                "model-name",
+                "p",
+                None,
+                "completion",
+                None,
+                None,
+                None,
+                Some(0.5),
+            )
             .await
             .unwrap();
 

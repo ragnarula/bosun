@@ -79,9 +79,9 @@ describe("createApiClient", () => {
     const { calls, fetcher } = respondWith(Response.json([]));
     const api = createApiClient("http://cp.test", null, { fetcher });
 
-    await api.get("/personas");
+    await api.get("/push/key");
 
-    expect(calls[0]?.url).toBe("http://cp.test/api/v1/personas");
+    expect(calls[0]?.url).toBe("http://cp.test/api/v1/push/key");
     expect(calls[0]?.init?.credentials).toBe("same-origin");
     expect(api.url("/auth/providers")).toBe(
       "http://cp.test/api/v1/auth/providers",

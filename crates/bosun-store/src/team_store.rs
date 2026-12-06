@@ -40,6 +40,7 @@ use bosun_common::session::Block;
 use bosun_common::session::Event;
 use bosun_common::session::InterruptCause;
 use bosun_common::session::Message;
+use bosun_common::session::ModelCost;
 use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_common::session::Session;
@@ -128,7 +129,7 @@ enum Access {
 pub struct TeamStore {
     pool: Pool,
     team_id: TeamId,
-    key: TeamKey,
+    pub(crate) key: TeamKey,
 }
 
 /// The service tables: users, teams, what signs them in, and the push
@@ -778,7 +779,7 @@ impl TeamStore {
     /// Runs `f` in a read transaction of its own that sets `app.team_id`,
     /// and commits when `f` succeeds. A `StoreError` that `f` returns inside
     /// its error is returned as it is, not as `Internal`.
-    async fn in_team<T, F>(&self, f: F) -> Result<T, StoreError>
+    pub(crate) async fn in_team<T, F>(&self, f: F) -> Result<T, StoreError>
     where
         F: AsyncFnOnce(&Transaction<'_>) -> Result<T, anyhow::Error>,
     {
@@ -900,7 +901,7 @@ impl TeamStore {
         })
     }
 
-    fn team(&self) -> &str {
+    pub(crate) fn team(&self) -> &str {
         self.team_id.as_str()
     }
 
@@ -1700,13 +1701,19 @@ impl TeamStore {
         .await
     }
 
+    /// Records one model call of `model`, the slot, sent as `model_name` to
+    /// `provider`. A call through team connection `connection` records that
+    /// connection's use; a call with no connection went through the slot's
+    /// default and records the use of the team's key for `provider`.
     // The argument count is fixed by the store API: one value per column.
     #[allow(clippy::too_many_arguments)]
     pub async fn append_model_call(
         &self,
         session_id: &str,
         model: &str,
+        model_name: &str,
         provider: &str,
+        connection: Option<&str>,
         kind: &str,
         input_tokens: Option<u64>,
         cached_input_tokens: Option<u64>,
@@ -1724,8 +1731,8 @@ impl TeamStore {
                 .query_one(
                     "INSERT INTO model_calls (team_id, session_id, model, provider, kind,
                        input_tokens, cached_input_tokens, output_tokens, cost, started_at_secs,
-                       user_id)
-                     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, created_by
+                       user_id, model_name, connection)
+                     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, created_by, $11, $12
                      FROM sessions WHERE id = $2
                      RETURNING id",
                     &[
@@ -1739,22 +1746,30 @@ impl TeamStore {
                         &output_tokens.map(|n| n as i64),
                         &cost,
                         &started_at_secs,
+                        &model_name,
+                        &connection,
                     ],
                 )
                 .await
                 .context("failed to insert model call")?
                 .try_get(0)
                 .context("failed to read the model call id")?;
-            // A minute is close enough for Setup, Keys, and it keeps the
-            // calls of a busy team from writing the key's row every time.
+            // A minute is close enough for Setup, and it keeps the calls of a
+            // busy team from writing the key's or connection's row every time.
+            let (table, column, name) = match connection {
+                Some(connection) => ("model_connections", "name", connection),
+                None => ("provider_keys", "provider", provider),
+            };
             tx.execute(
-                "UPDATE provider_keys SET last_used_at_secs = $1
-                 WHERE provider = $2
-                   AND (last_used_at_secs IS NULL OR last_used_at_secs <= $3)",
-                &[&started_at_secs, &provider, &(started_at_secs - 60)],
+                &format!(
+                    "UPDATE {table} SET last_used_at_secs = $1
+                     WHERE {column} = $2
+                       AND (last_used_at_secs IS NULL OR last_used_at_secs <= $3)"
+                ),
+                &[&started_at_secs, &name, &(started_at_secs - 60)],
             )
             .await
-            .context("failed to record the provider key's use")?;
+            .context("failed to record the key's use")?;
             append_event(
                 tx,
                 self.team(),
@@ -1781,8 +1796,8 @@ impl TeamStore {
         self.in_team(async |tx| {
             let rows = tx
                 .query(
-                    "SELECT id, session_id, model, provider, kind, input_tokens,
-                       cached_input_tokens, output_tokens, cost, started_at_secs
+                    "SELECT id, session_id, model, model_name, provider, connection, kind,
+                       input_tokens, cached_input_tokens, output_tokens, cost, started_at_secs
                      FROM model_calls WHERE session_id = $1 ORDER BY id",
                     &[&session_id],
                 )
@@ -1827,15 +1842,15 @@ impl TeamStore {
     /// or one aggregate, so a list of sessions costs a few small queries each.
     pub async fn session_overview(&self, id: &str) -> Result<SessionOverview, StoreError> {
         self.in_session(id, async |tx, session_id| {
-            let cost: f64 = tx
+            let row = tx
                 .query_one(
-                    "SELECT COALESCE(SUM(cost), 0) FROM model_calls WHERE session_id = $1",
+                    "SELECT COALESCE(SUM(cost), 0), COUNT(*) FILTER (WHERE cost IS NULL)
+                     FROM model_calls WHERE session_id = $1",
                     &[&session_id],
                 )
                 .await
-                .context("failed to sum the session's cost")?
-                .try_get(0)
                 .context("failed to sum the session's cost")?;
+            let cost = model_cost(&row).context("failed to sum the session's cost")?;
             let activity: Option<String> = tx
                 .query_opt(
                     "SELECT payload FROM events
@@ -1895,7 +1910,8 @@ impl TeamStore {
             let status =
                 |wanted: &str| items.iter().filter(|item| item["status"] == wanted).count();
             Ok(SessionOverview {
-                cost,
+                cost: cost.cost,
+                unknown_cost_calls: cost.unknown_cost_calls,
                 activity,
                 active_at_ms: active_at_ms.map(|ms| ms as u64),
                 asking,
@@ -2485,23 +2501,21 @@ impl TeamStore {
         .await
     }
 
-    /// The summed cost of every model call recorded after `since_ms`. A
-    /// call's time is stored in whole seconds when its response is recorded,
-    /// so a call in the same second as `since_ms` counts only when that
-    /// second begins after it.
-    pub async fn cost_since_ms(&self, since_ms: u64) -> Result<f64, StoreError> {
+    /// The cost of every model call recorded after `since_ms`. A call's time
+    /// is stored in whole seconds when its response is recorded, so a call in
+    /// the same second as `since_ms` counts only when that second begins
+    /// after it.
+    pub async fn cost_since_ms(&self, since_ms: u64) -> Result<ModelCost, StoreError> {
         self.in_team(async |tx| {
-            let cost = tx
+            let row = tx
                 .query_one(
-                    "SELECT COALESCE(SUM(cost), 0) FROM model_calls
-                     WHERE started_at_secs * 1000 > $1",
+                    "SELECT COALESCE(SUM(cost), 0), COUNT(*) FILTER (WHERE cost IS NULL)
+                     FROM model_calls WHERE started_at_secs * 1000 > $1",
                     &[&(since_ms as i64)],
                 )
                 .await
-                .context("failed to sum the cost since a time")?
-                .try_get(0)
                 .context("failed to sum the cost since a time")?;
-            Ok(cost)
+            model_cost(&row).context("failed to sum the cost since a time")
         })
         .await
     }
@@ -3714,7 +3728,11 @@ fn seal_optional(
     value.map(|value| seal_value(key, at, value)).transpose()
 }
 
-fn open_value(key: &TeamKey, at: SealedAt<'_>, sealed: Vec<u8>) -> Result<String, anyhow::Error> {
+pub(crate) fn open_value(
+    key: &TeamKey,
+    at: SealedAt<'_>,
+    sealed: Vec<u8>,
+) -> Result<String, anyhow::Error> {
     let value = bosun_common::seal::open(key, at, &Sealed::from_bytes(sealed))
         .with_context(|| format!("failed to open {}.{} of {}", at.table, at.column, at.row))?;
     Ok(value.as_str().to_string())
@@ -4410,6 +4428,7 @@ fn provider_key_info_query(keys: &str) -> String {
            ) AS users
          FROM {keys} k
          LEFT JOIN model_calls m ON m.team_id = k.team_id AND m.provider = k.provider
+           AND m.connection IS NULL
          GROUP BY k.provider, k.label, k.created_at_secs, k.last_used_at_secs"
     )
 }
@@ -4424,6 +4443,14 @@ fn provider_key_info_from_row(row: &Row) -> Result<ProviderKeyInfo, anyhow::Erro
     })
 }
 
+/// A row of `SUM(cost)` then `COUNT(*) FILTER (WHERE cost IS NULL)`.
+fn model_cost(row: &Row) -> Result<ModelCost, tokio_postgres::Error> {
+    Ok(ModelCost {
+        cost: row.try_get(0)?,
+        unknown_cost_calls: row.try_get::<_, i64>(1)? as u64,
+    })
+}
+
 fn model_call_from_row(row: &Row) -> Result<ModelCall, anyhow::Error> {
     let count = |column: &str| -> Result<Option<u64>, tokio_postgres::Error> {
         Ok(row.try_get::<_, Option<i64>>(column)?.map(|n| n as u64))
@@ -4432,7 +4459,9 @@ fn model_call_from_row(row: &Row) -> Result<ModelCall, anyhow::Error> {
         id: row.try_get("id")?,
         session_id: row.try_get("session_id")?,
         model: row.try_get("model")?,
+        model_name: row.try_get("model_name")?,
         provider: row.try_get("provider")?,
+        connection: row.try_get("connection")?,
         kind: row.try_get("kind")?,
         input_tokens: count("input_tokens")?,
         cached_input_tokens: count("cached_input_tokens")?,
@@ -5548,17 +5577,19 @@ mod tests {
             "a new session has done nothing"
         );
 
-        for cost in [0.25, 0.5] {
+        for cost in [Some(0.25), Some(0.5), None] {
             store
                 .append_model_call(
                     "s1",
                     "m",
+                    "model-name",
                     "p",
+                    None,
                     "completion",
                     Some(1),
                     None,
                     Some(1),
-                    Some(cost),
+                    cost,
                 )
                 .await
                 .unwrap();
@@ -5604,6 +5635,10 @@ mod tests {
 
         let overview = store.session_overview("s1").await.unwrap();
         assert_eq!(overview.cost, 0.75);
+        assert_eq!(
+            overview.unknown_cost_calls, 1,
+            "a call without a cost is counted, not summed"
+        );
         assert_eq!(
             overview.activity,
             Some(ActivityAt {
@@ -5672,7 +5707,9 @@ mod tests {
             .append_model_call(
                 "a",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 Some(100),
                 None,
@@ -6471,7 +6508,9 @@ mod tests {
             .append_model_call(
                 "a",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 Some(100),
                 Some(80),
@@ -6543,7 +6582,9 @@ mod tests {
             .append_model_call(
                 "a",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 None,
                 None,
@@ -6586,7 +6627,9 @@ mod tests {
                 .append_model_call(
                     "a",
                     "claude",
+                    "model-name",
                     "anthropic",
+                    None,
                     "completion",
                     Some(1),
                     None,
@@ -6661,7 +6704,9 @@ mod tests {
             .append_model_call(
                 "missing",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 None,
                 None,
@@ -9897,9 +9942,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cost_since_a_time_sums_only_the_calls_recorded_after_it() {
+    async fn the_cost_since_a_time_sums_the_calls_recorded_after_it_and_counts_the_unknown() {
         let store = test_store().await;
-        for (started_at_secs, cost) in [(9, 1.0), (10, 2.0), (11, 4.0), (12, 8.0)] {
+        for (started_at_secs, cost) in [
+            (9, "1.0"),
+            (10, "2.0"),
+            (11, "4.0"),
+            (11, "NULL"),
+            (12, "8.0"),
+        ] {
             store
                 .run(&format!(
                     "INSERT INTO model_calls
@@ -9909,9 +9960,14 @@ mod tests {
                 ))
                 .await;
         }
-        assert_eq!(store.cost_since_ms(10_000).await.unwrap(), 12.0);
-        assert_eq!(store.cost_since_ms(10_500).await.unwrap(), 12.0);
-        assert_eq!(store.cost_since_ms(99_000).await.unwrap(), 0.0);
+        let cost = |cost, unknown_cost_calls| ModelCost {
+            cost,
+            unknown_cost_calls,
+        };
+        assert_eq!(store.cost_since_ms(10_000).await.unwrap(), cost(12.0, 1));
+        assert_eq!(store.cost_since_ms(10_500).await.unwrap(), cost(12.0, 1));
+        assert_eq!(store.cost_since_ms(11_000).await.unwrap(), cost(8.0, 0));
+        assert_eq!(store.cost_since_ms(99_000).await.unwrap(), cost(0.0, 0));
     }
 
     #[tokio::test]
@@ -10441,6 +10497,93 @@ mod tests {
         assert_eq!(stored.label, "Team key");
     }
 
+    /// A session `s` of `store`, a team key for `openai` and connection
+    /// `proxy`, so a model call can go either way.
+    async fn session_with_a_key_and_a_connection(store: &TestStore) {
+        store.create_session(&session("s"), USER).await.unwrap();
+        store
+            .set_provider_key("openai", "Main", "sk-default", USER, 100)
+            .await
+            .unwrap();
+        store
+            .set_connection(
+                "proxy",
+                &crate::team_models::ConnectionFields {
+                    kind: "openai",
+                    base_url: "",
+                    label: "Proxy",
+                    key: Some("sk-connection"),
+                },
+                USER,
+                100,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn call_through(store: &TestStore, connection: Option<&str>) {
+        store
+            .append_model_call(
+                "s",
+                "flash",
+                "gpt-small",
+                "openai",
+                connection,
+                "completion",
+                Some(1),
+                None,
+                Some(1),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_call_through_a_connection_records_its_use_and_not_the_keys() {
+        let store = test_store().await;
+        session_with_a_key_and_a_connection(&store).await;
+
+        call_through(&store, Some("proxy")).await;
+
+        assert!(
+            store.list_connections().await.unwrap()[0]
+                .last_used_at_secs
+                .is_some()
+        );
+        let key = &store.list_provider_keys().await.unwrap()[0];
+        assert_eq!(key.last_used_at_secs, None);
+        assert!(key.users.is_empty());
+        let call = &store.model_calls("s").await.unwrap()[0];
+        assert_eq!(call.model, "flash");
+        assert_eq!(call.model_name.as_deref(), Some("gpt-small"));
+        assert_eq!(call.connection.as_deref(), Some("proxy"));
+    }
+
+    #[tokio::test]
+    async fn a_connection_use_is_recorded_at_most_once_a_minute() {
+        let store = test_store().await;
+        session_with_a_key_and_a_connection(&store).await;
+        let now = bosun_common::time::unix_secs(std::time::SystemTime::now());
+        let last_used = async || store.list_connections().await.unwrap()[0].last_used_at_secs;
+        let used_at = async |at: i64| {
+            store
+                .execute(
+                    "UPDATE model_connections SET last_used_at_secs = $1",
+                    &[&at],
+                )
+                .await;
+        };
+
+        used_at(now - 30).await;
+        call_through(&store, Some("proxy")).await;
+        assert_eq!(last_used().await, Some(now - 30));
+
+        used_at(now - 61).await;
+        call_through(&store, Some("proxy")).await;
+        assert!(last_used().await.is_some_and(|at| at >= now));
+    }
+
     #[tokio::test]
     async fn a_model_call_records_the_trees_user_and_the_keys_use() {
         let store = test_store().await;
@@ -10455,7 +10598,9 @@ mod tests {
             .append_model_call(
                 "a",
                 "claude",
+                "model-name",
                 "anthropic",
+                None,
                 "completion",
                 Some(1),
                 None,

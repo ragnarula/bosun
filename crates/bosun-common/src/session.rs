@@ -97,9 +97,13 @@ pub struct Session {
 /// can draw the session without opening its stream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionOverview {
-    /// The summed cost of the session's metered model calls.
+    /// The summed cost of the session's model calls whose cost is known.
     #[serde(default)]
     pub cost: f64,
+    /// How many of the session's model calls have no cost, because their
+    /// team model has no prices.
+    #[serde(default)]
+    pub unknown_cost_calls: u64,
     /// The session's newest loop activity.
     #[serde(default)]
     pub activity: Option<ActivityAt>,
@@ -114,6 +118,14 @@ pub struct SessionOverview {
     /// restart drops one for every stopped session.
     #[serde(default)]
     pub active_at_ms: Option<u64>,
+}
+
+/// The summed cost of some model calls whose cost is known, and how many
+/// of the calls have no cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ModelCost {
+    pub cost: f64,
+    pub unknown_cost_calls: u64,
 }
 
 /// One loop activity and when the loop recorded it.
@@ -396,6 +408,8 @@ pub enum Event {
     },
     ModelCall {
         at_ms: Option<u64>,
+        /// The slot the call was made for. Events from before `0006_team_models.sql`,
+        /// imported ones too, hold the provider's model name instead.
         model: String,
         provider: String,
         // "completion" or "compaction"; renamed away from the enum's own

@@ -12,13 +12,18 @@ public_url = "http://127.0.0.1:8091"
 default_persona = "lead"
 
 # DeepSeek through the Vercel AI Gateway's OpenAI-compatible API. Add the
-# gateway key for openai in Setup, Keys.
+# gateway key for openai in Setup, Models, Keys for the defaults.
 [models.flash]
 provider = "openai"
 name = "deepseek/deepseek-v4.1-flash"
 base_url = "https://ai-gateway.vercel.sh/v1"
 price_input_per_mtok = 0.30
 price_output_per_mtok = 1.20
+
+# A slot with no default. It runs only for a team that maps it to one of its
+# own connections in Setup, Models.
+[models.deep]
+description = "For hard problems, on a model the team chooses."
 
 # The role prompt is deploy/local/personas/lead.md, mounted into the data
 # directory.
@@ -31,9 +36,9 @@ description = "Leads a piece of work and coordinates subagents."
 # A provider to sign in with. Register a GitHub OAuth app whose callback URL
 # is http://127.0.0.1:8091/api/v1/auth/callback/github, and set
 # BOSUN_GITHUB_CLIENT_SECRET in .env. See README.md.
-# [[identity_providers]]
-# id = "github"
-# kind = "github"
-# name = "GitHub"
-# client_id = "Iv1.0123456789abcdef"
-# client_secret = "env:BOSUN_GITHUB_CLIENT_SECRET"
+[[identity_providers]]
+id = "github"
+kind = "github"
+name = "GitHub"
+client_id = "Iv23liIrhaVYpwhb7JDy"
+client_secret = "env:BOSUN_GITHUB_CLIENT_SECRET"
