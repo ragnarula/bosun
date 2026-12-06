@@ -91,3 +91,7 @@ The hot tier stays in Postgres: the newest messages and events of live trees, wh
 - One team's writes wait on each other enough to show in latency, such as many live trees in one team.
 - A team needs its data in a separate database or region, for a legal or contractual reason.
 - A service table needs to be read by a caller who is not the control plane's own code.
+
+## Notes
+
+- 2026-12-06: `0006_team_models.sql` adds the team tables `model_connections` and `team_models`, and drops `provider_keys`: see `2026-12-06-team-model-connections.md`.

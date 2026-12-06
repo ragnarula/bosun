@@ -5,7 +5,7 @@ export interface SetupSection {
 }
 
 const MODELS: SetupSection = { id: "setup-models", name: "Models" };
-const CONNECTIONS: SetupSection = {
+export const CONNECTIONS: SetupSection = {
   id: "setup-connections",
   name: "Connections",
 };
@@ -13,7 +13,6 @@ const CONNECTIONS: SetupSection = {
 /** The error codes of failures a team admin fixes in Setup, with the section
  * that fixes each. */
 const FIXED_IN_SETUP = new Map<string, SetupSection>([
-  ["provider_key_missing", MODELS],
   ["model_not_set_up", MODELS],
   ["model_url_refused", CONNECTIONS],
 ]);

@@ -55,35 +55,6 @@ afterEach(() => {
 });
 
 describe("Thread", () => {
-  it("shows a missing key error with a link to Setup, Models", () => {
-    render(
-      <AccountContext value={testAccount}>
-        <MemoryRouter>
-          <Thread
-            crew={crewOf([
-              item("1", "root", {
-                type: "error",
-                code: "provider_key_missing",
-                text: "This team has no key for anthropic.",
-              }),
-            ])}
-            live={{}}
-            memberId="root"
-          />
-        </MemoryRouter>
-      </AccountContext>,
-    );
-
-    expect(screen.getByRole("alert").textContent).toContain(
-      "This team has no key for anthropic.",
-    );
-    expect(
-      screen
-        .getByRole("link", { name: "Open Setup, Models" })
-        .getAttribute("href"),
-    ).toBe("/t/team-1/setup#setup-models");
-  });
-
   it("links to Setup, Models for a model that is not set up and to Connections for a refused URL", () => {
     for (const [code, name, href] of [
       [

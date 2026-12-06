@@ -216,12 +216,6 @@ mod tests {
              VALUES ($1, 's1', 's1', 't', 'w', '[]', '[]', 'alone', 'open', 0)",
         ),
         (
-            "provider_keys",
-            "INSERT INTO provider_keys (team_id, provider, label, value, created_by,
-               created_at_secs)
-             VALUES ($1, 'anthropic', 'l', '\\x00', 'u1', 0)",
-        ),
-        (
             "model_connections",
             "INSERT INTO model_connections (team_id, name, kind, base_url, label, key,
                created_by, created_at_secs, updated_at_secs)

@@ -236,15 +236,14 @@ pub struct TeamHttp {
 }
 
 impl TeamHttp {
-    /// With `allow_private`, team connections share `shared`, as the
-    /// operator's defaults do. Otherwise they get their own client that
+    /// With `allow_private`, the client has reqwest's defaults. Otherwise it
     /// resolves names through `PublicOnlyResolver`, sends only `https://`,
     /// follows no redirects and uses no proxy, because a proxy resolves the
     /// host itself and the resolver would never see it. The client does not
     /// resolve a host that is an address, so `check` covers those.
-    pub fn new(shared: &reqwest::Client, allow_private: bool) -> reqwest::Result<Self> {
+    pub fn new(allow_private: bool) -> reqwest::Result<Self> {
         let client = if allow_private {
-            shared.clone()
+            reqwest::Client::builder().build()?
         } else {
             unchecked_builder()
                 .dns_resolver(Arc::new(PublicOnlyResolver))
@@ -562,7 +561,7 @@ mod tests {
 
     #[test]
     fn the_team_check_refuses_a_stored_private_address() {
-        let team = TeamHttp::new(&reqwest::Client::new(), false).unwrap();
+        let team = TeamHttp::new(false).unwrap();
         for url in ["https://127.0.0.1:8443", "https://10.0.0.5"] {
             assert_eq!(
                 team.check(url),
@@ -575,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn the_team_client_refuses_http() {
         let server = FakeProvider::start(|_| StatusCode::OK.into_response()).await;
-        let team = TeamHttp::new(&reqwest::Client::new(), false).unwrap();
+        let team = TeamHttp::new(false).unwrap();
         let result = team
             .client()
             .post(server.url())
@@ -588,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn allow_private_sends_team_connections_to_loopback() {
         let server = FakeProvider::start(|_| StatusCode::OK.into_response()).await;
-        let team = TeamHttp::new(&reqwest::Client::new(), true).unwrap();
+        let team = TeamHttp::new(true).unwrap();
         let response = team
             .client()
             .post(server.url())

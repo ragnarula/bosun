@@ -1,7 +1,6 @@
 # Local test setup
 
-A control plane and one node in Docker, built from the working tree. The model
-is DeepSeek V4.1 Flash through the Vercel AI Gateway.
+A control plane and one node in Docker, built from the working tree.
 
 ```sh
 cd deploy/dev
@@ -21,8 +20,10 @@ To sign in the first time:
    docker compose exec control bosun serve --config /etc/bosun/serve.toml admin invite
    ```
 
-After you sign in, add the AI Gateway key for `openai` in Setup, Models, under
-Keys for the defaults. Each team stores its own model keys.
+After you sign in, add a connection with its key in Setup, Connections, for
+example kind `openai`, base URL `https://ai-gateway.vercel.sh/v1` and an AI
+Gateway key. Then, in Setup, Models, choose that connection and a model name,
+such as `deepseek/deepseek-v4.1-flash`, for each model.
 
 The node exits until it joins your team. To join it:
 

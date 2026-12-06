@@ -31,7 +31,7 @@ const personas: PersonaSummary[] = [
     model: "test-model",
     permission: "read_write",
     default: true,
-    state: "default",
+    state: "team_model",
   },
   {
     name: "reviewer",
@@ -39,7 +39,7 @@ const personas: PersonaSummary[] = [
     model: "test-model",
     permission: "read_only",
     default: false,
-    state: "default",
+    state: "team_model",
   },
 ];
 
@@ -397,13 +397,13 @@ describe("StartBox", () => {
     expect(screen.queryByText(/^session /)).toBeNull();
   });
 
-  it("links to Setup, Models when the team has no key for the agent's model", async () => {
+  it("links to Setup, Models when the agent's model is not set up", async () => {
     answer = () =>
       json(
         {
           error: {
-            code: "provider_key_missing",
-            message: "the team has no key for provider anthropic",
+            code: "model_not_set_up",
+            message: "model test-model is not set up for this team",
           },
         },
         400,
@@ -420,7 +420,7 @@ describe("StartBox", () => {
     });
     expect(link.getAttribute("href")).toBe("/t/team-1/setup#setup-models");
     expect(screen.getByRole("alert").textContent).toContain(
-      "no key for provider anthropic",
+      "model test-model is not set up",
     );
   });
 

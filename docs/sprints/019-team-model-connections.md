@@ -1,5 +1,7 @@
 # Sprint 019 — Team model connections
 
+> **2026-12-06:** After this sprint, operator defaults and team provider keys were removed, because every team should do its own setup. A `[models.*]` entry holds only `description`, `max_output_tokens` and `thinking_budget_tokens`, `0006_team_models.sql` drops `provider_keys`, and every team sets up each slot through one of its own connections. A slot without a team model is `model_not_set_up`. See the note in `docs/adrs/2026-12-06-team-model-connections.md`.
+
 A team chooses where its model calls go. Personas keep naming a model, such as `flash`, but that name becomes a slot: the operator defines the slots in `serve.toml` and may give each one a default endpoint and model name, and each team may map a slot to one of its own connections and a model name at that endpoint. A connection is a provider kind, a base URL and a sealed key. A team that maps nothing works as it does after sprint 018, with its key for the provider and the operator's default.
 
 Status: **complete**.

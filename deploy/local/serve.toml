@@ -8,19 +8,15 @@ default_persona = "lead"
 # here, and the scs client is registered with this URL.
 oauth_redirect_uri = "http://192.168.1.18:8090/oauth/callback"
 
-# No thinking_budget_tokens: Opus 5.5 and Sonnet 5.5 reject budget_tokens and
+# The model slots personas name. Each team maps each slot to one of its own
+# connections in Setup, Connections and Setup, Models. No
+# thinking_budget_tokens: Opus 5.5 and Sonnet 5.5 reject budget_tokens and
 # think adaptively when the request leaves thinking out.
 [models.opus]
-provider = "anthropic"
-name = "claude-opus-5-5"
-price_input_per_mtok = 4
-price_output_per_mtok = 20
+description = "For leading, design and review."
 
 [models.sonnet]
-provider = "anthropic"
-name = "claude-sonnet-5-5"
-price_input_per_mtok = 2
-price_output_per_mtok = 10
+description = "For building, research and design work."
 
 # Each persona's role prompt is personas/<name>.md beside this file.
 

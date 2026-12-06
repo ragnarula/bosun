@@ -30,8 +30,6 @@ pub enum StoreError {
     McpServerNotFound { name: String },
     #[error("secret {name} was not found")]
     SecretNotFound { name: String },
-    #[error("the team has no key for provider {provider}")]
-    ProviderKeyNotFound { provider: String },
     #[error("connection {name} was not found")]
     ConnectionNotFound { name: String },
     #[error("connection {name} needs a key, because it is new or its kind or base URL changes")]
@@ -60,8 +58,8 @@ pub struct ModelCall {
     /// it was kept.
     pub model_name: Option<String>,
     pub provider: String,
-    /// The team connection the call went through; None for a call through
-    /// the slot's default.
+    /// The team connection the call went through. None for calls recorded
+    /// before `0006_team_models.sql`.
     pub connection: Option<String>,
     pub kind: String,
     pub input_tokens: Option<u64>,

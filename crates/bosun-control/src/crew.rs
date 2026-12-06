@@ -829,8 +829,8 @@ mod tests {
         frames.until(|f| !f.is_empty()).await;
         let error = Event::Error {
             at_ms: Some(1),
-            code: "provider_key_missing".into(),
-            text: "This team has no key for openai.".into(),
+            code: "model_not_set_up".into(),
+            text: "Model flash is not set up for this team.".into(),
         };
 
         store.append_event("root", &error).await.unwrap();
@@ -838,7 +838,7 @@ mod tests {
         let read = frames.until(|f| !f.is_empty()).await;
         assert_eq!(kinds(&read), ["item"]);
         assert_eq!(read[0].data["type"], "error");
-        assert_eq!(read[0].data["code"], "provider_key_missing");
+        assert_eq!(read[0].data["code"], "model_not_set_up");
         let routes = serve(state.clone()).await;
         let crew: Value = signed_get(format!(
             "http://{routes}/api/v1/teams/team-a/sessions/root/crew"

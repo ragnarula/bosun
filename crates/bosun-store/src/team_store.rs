@@ -752,20 +752,6 @@ pub struct UserTeam {
     pub role: MemberRole,
 }
 
-/// One of a team's model API keys as a client sees it. The value is never
-/// part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderKeyInfo {
-    pub provider: String,
-    pub label: String,
-    pub created_at_secs: i64,
-    /// When a model call last used the key, if one has.
-    pub last_used_at_secs: Option<i64>,
-    /// The ids of the users whose trees have made model calls with this
-    /// provider, in order.
-    pub users: Vec<String>,
-}
-
 impl TeamStore {
     pub fn for_team(pool: Pool, master_key: &MasterKey, team_id: TeamId) -> Self {
         let key = TeamKey::derive(master_key, team_id.as_str());
@@ -1703,8 +1689,7 @@ impl TeamStore {
 
     /// Records one model call of `model`, the slot, sent as `model_name` to
     /// `provider`. A call through team connection `connection` records that
-    /// connection's use; a call with no connection went through the slot's
-    /// default and records the use of the team's key for `provider`.
+    /// connection's use.
     // The argument count is fixed by the store API: one value per column.
     #[allow(clippy::too_many_arguments)]
     pub async fn append_model_call(
@@ -1755,21 +1740,17 @@ impl TeamStore {
                 .try_get(0)
                 .context("failed to read the model call id")?;
             // A minute is close enough for Setup, and it keeps the calls of a
-            // busy team from writing the key's or connection's row every time.
-            let (table, column, name) = match connection {
-                Some(connection) => ("model_connections", "name", connection),
-                None => ("provider_keys", "provider", provider),
-            };
-            tx.execute(
-                &format!(
-                    "UPDATE {table} SET last_used_at_secs = $1
-                     WHERE {column} = $2
-                       AND (last_used_at_secs IS NULL OR last_used_at_secs <= $3)"
-                ),
-                &[&started_at_secs, &name, &(started_at_secs - 60)],
-            )
-            .await
-            .context("failed to record the key's use")?;
+            // busy team from writing the connection's row every time.
+            if let Some(connection) = connection {
+                tx.execute(
+                    "UPDATE model_connections SET last_used_at_secs = $1
+                     WHERE name = $2
+                       AND (last_used_at_secs IS NULL OR last_used_at_secs <= $3)",
+                    &[&started_at_secs, &connection, &(started_at_secs - 60)],
+                )
+                .await
+                .context("failed to record the connection's use")?;
+            }
             append_event(
                 tx,
                 self.team(),
@@ -3301,109 +3282,6 @@ impl TeamStore {
         .await
     }
 
-    /// Stores the team's key for `provider`, or replaces the key it has, and
-    /// returns it as a client sees it. A replaced key is a new key: it takes
-    /// the new creator and creation time and has no use yet.
-    pub async fn set_provider_key(
-        &self,
-        provider: &str,
-        label: &str,
-        value: &str,
-        created_by: &str,
-        now_secs: i64,
-    ) -> Result<ProviderKeyInfo, StoreError> {
-        let sealed = seal_value(&self.key, provider_key_at(provider), value)?;
-        self.in_team_write(async |tx| {
-            let row = tx
-                .query_one(
-                    &format!(
-                        "WITH stored AS (
-                           INSERT INTO provider_keys
-                             (team_id, provider, label, value, created_by, created_at_secs)
-                           VALUES ($1, $2, $3, $4, $5, $6)
-                           ON CONFLICT (team_id, provider) DO UPDATE SET
-                             label = excluded.label,
-                             value = excluded.value,
-                             created_by = excluded.created_by,
-                             created_at_secs = excluded.created_at_secs,
-                             last_used_at_secs = NULL
-                           RETURNING team_id, provider, label, created_at_secs, last_used_at_secs
-                         )
-                         {}",
-                        provider_key_info_query("stored")
-                    ),
-                    &[
-                        &self.team(),
-                        &provider,
-                        &label,
-                        &sealed,
-                        &created_by,
-                        &now_secs,
-                    ],
-                )
-                .await
-                .context("failed to store the provider key")?;
-            provider_key_info_from_row(&row)
-        })
-        .await
-    }
-
-    pub async fn delete_provider_key(&self, provider: &str) -> Result<(), StoreError> {
-        self.in_team_write(async |tx| {
-            let deleted = tx
-                .execute(
-                    "DELETE FROM provider_keys WHERE provider = $1",
-                    &[&provider],
-                )
-                .await
-                .context("failed to delete the provider key")?;
-            if deleted == 0 {
-                return Err(anyhow::Error::new(StoreError::ProviderKeyNotFound {
-                    provider: provider.to_string(),
-                }));
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    /// Every key of the team by provider, without its value.
-    pub async fn list_provider_keys(&self) -> Result<Vec<ProviderKeyInfo>, StoreError> {
-        self.in_team(async |tx| {
-            let rows = tx
-                .query(
-                    &format!(
-                        "{} ORDER BY k.provider COLLATE \"C\"",
-                        provider_key_info_query("provider_keys")
-                    ),
-                    &[],
-                )
-                .await
-                .context("failed to query the provider keys")?;
-            rows.iter().map(provider_key_info_from_row).collect()
-        })
-        .await
-    }
-
-    /// The value of the team's key for `provider`, or None when the team
-    /// has none.
-    pub async fn provider_key(&self, provider: &str) -> Result<Option<String>, StoreError> {
-        self.in_team(async |tx| {
-            let sealed: Option<Vec<u8>> = tx
-                .query_opt(
-                    "SELECT value FROM provider_keys WHERE provider = $1",
-                    &[&provider],
-                )
-                .await
-                .context("failed to query the provider key")?
-                .map(|row| row.try_get(0))
-                .transpose()
-                .context("failed to read the provider key")?;
-            open_optional(&self.key, provider_key_at(provider), sealed)
-        })
-        .await
-    }
-
     /// The value of secret `name`, without counting a use: for a read the
     /// control plane makes for the reader, such as a pull request's state.
     pub async fn secret_value(&self, name: &str) -> Result<Option<String>, StoreError> {
@@ -3691,15 +3569,6 @@ fn secret_value_at(name: &str) -> SealedAt<'_> {
         table: "secrets",
         column: "value",
         row: name,
-    }
-}
-
-/// Where a team's key for a model provider is sealed.
-fn provider_key_at(provider: &str) -> SealedAt<'_> {
-    SealedAt {
-        table: "provider_keys",
-        column: "value",
-        row: provider,
     }
 }
 
@@ -4413,33 +4282,6 @@ fn tool_call_from_row(row: &Row) -> Result<ToolCall, anyhow::Error> {
             .map(|raw| serde_json::from_str(raw).context("failed to parse tool call result"))
             .transpose()?,
         is_error: row.try_get::<_, i64>("is_error")? != 0,
-    })
-}
-
-/// Selects `ProviderKeyInfo` rows from the keys in `keys`, a table or a
-/// query name with the columns of `provider_keys`.
-fn provider_key_info_query(keys: &str) -> String {
-    format!(
-        "SELECT k.provider, k.label, k.created_at_secs, k.last_used_at_secs,
-           COALESCE(
-             array_agg(DISTINCT m.user_id ORDER BY m.user_id)
-               FILTER (WHERE m.user_id IS NOT NULL),
-             '{{}}'
-           ) AS users
-         FROM {keys} k
-         LEFT JOIN model_calls m ON m.team_id = k.team_id AND m.provider = k.provider
-           AND m.connection IS NULL
-         GROUP BY k.provider, k.label, k.created_at_secs, k.last_used_at_secs"
-    )
-}
-
-fn provider_key_info_from_row(row: &Row) -> Result<ProviderKeyInfo, anyhow::Error> {
-    Ok(ProviderKeyInfo {
-        provider: row.try_get("provider")?,
-        label: row.try_get("label")?,
-        created_at_secs: row.try_get("created_at_secs")?,
-        last_used_at_secs: row.try_get("last_used_at_secs")?,
-        users: row.try_get("users")?,
     })
 }
 
@@ -10391,120 +10233,9 @@ mod tests {
         assert_eq!(enabled[0].bearer_token.as_deref(), Some("bearer-good"));
     }
 
-    #[tokio::test]
-    async fn a_provider_key_is_set_listed_without_its_value_replaced_and_removed() {
-        let store = test_store().await;
-
-        store
-            .set_provider_key("openai", "Team key", "sk-first-value", USER, 100)
-            .await
-            .unwrap();
-        store
-            .set_provider_key("anthropic", "Main", "sk-ant-value", USER, 110)
-            .await
-            .unwrap();
-        let listed = store.list_provider_keys().await.unwrap();
-        assert_eq!(
-            listed,
-            [
-                ProviderKeyInfo {
-                    provider: "anthropic".into(),
-                    label: "Main".into(),
-                    created_at_secs: 110,
-                    last_used_at_secs: None,
-                    users: Vec::new(),
-                },
-                ProviderKeyInfo {
-                    provider: "openai".into(),
-                    label: "Team key".into(),
-                    created_at_secs: 100,
-                    last_used_at_secs: None,
-                    users: Vec::new(),
-                },
-            ]
-        );
-        let text = serde_json::to_string(&listed).unwrap();
-        assert!(!text.contains("sk-first-value"));
-        assert!(!text.contains("sk-ant-value"));
-
-        store
-            .run("UPDATE provider_keys SET last_used_at_secs = 150 WHERE provider = 'openai'")
-            .await;
-        store
-            .set_provider_key("openai", "New key", "sk-second-value", USER, 200)
-            .await
-            .unwrap();
-        let replaced = &store.list_provider_keys().await.unwrap()[1];
-        assert_eq!(
-            (
-                replaced.label.as_str(),
-                replaced.created_at_secs,
-                replaced.last_used_at_secs
-            ),
-            ("New key", 200, None)
-        );
-        assert_eq!(
-            store.provider_key("openai").await.unwrap().as_deref(),
-            Some("sk-second-value")
-        );
-
-        store.delete_provider_key("openai").await.unwrap();
-        assert_eq!(store.provider_key("openai").await.unwrap(), None);
-        let error = store.delete_provider_key("openai").await.unwrap_err();
-        assert!(
-            matches!(error, StoreError::ProviderKeyNotFound { provider } if provider == "openai")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_provider_key_lists_the_users_who_made_model_calls_with_its_provider() {
-        let store = test_store().await;
-        store
-            .set_provider_key("openai", "Team key", "sk-value", USER, 100)
-            .await
-            .unwrap();
-        for (provider, user) in [
-            ("openai", "'user-b'"),
-            ("openai", "'user-a'"),
-            ("openai", "'user-b'"),
-            ("openai", "NULL"),
-            ("anthropic", "'user-c'"),
-        ] {
-            store
-                .run(&format!(
-                    "INSERT INTO model_calls
-                       (team_id, session_id, model, provider, kind, started_at_secs, user_id)
-                     VALUES
-                       (current_setting('app.team_id'), 's', 'm', '{provider}', 'turn', 0, {user})"
-                ))
-                .await;
-        }
-
-        let listed = store.list_provider_keys().await.unwrap();
-
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].users, ["user-a", "user-b"]);
-    }
-
-    #[tokio::test]
-    async fn setting_a_provider_key_returns_it_without_its_value() {
-        let store = test_store().await;
-        let stored = store
-            .set_provider_key("openai", "Team key", "sk-value", USER, 100)
-            .await
-            .unwrap();
-        assert_eq!(stored, store.list_provider_keys().await.unwrap()[0]);
-        assert_eq!(stored.label, "Team key");
-    }
-
-    /// A session `s` of `store`, a team key for `openai` and connection
-    /// `proxy`, so a model call can go either way.
-    async fn session_with_a_key_and_a_connection(store: &TestStore) {
+    /// A session `s` of `store` and connection `proxy`.
+    async fn session_with_a_connection(store: &TestStore) {
         store.create_session(&session("s"), USER).await.unwrap();
-        store
-            .set_provider_key("openai", "Main", "sk-default", USER, 100)
-            .await
-            .unwrap();
         store
             .set_connection(
                 "proxy",
@@ -10540,9 +10271,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_call_through_a_connection_records_its_use_and_not_the_keys() {
+    async fn a_call_through_a_connection_records_its_use() {
         let store = test_store().await;
-        session_with_a_key_and_a_connection(&store).await;
+        session_with_a_connection(&store).await;
 
         call_through(&store, Some("proxy")).await;
 
@@ -10551,9 +10282,6 @@ mod tests {
                 .last_used_at_secs
                 .is_some()
         );
-        let key = &store.list_provider_keys().await.unwrap()[0];
-        assert_eq!(key.last_used_at_secs, None);
-        assert!(key.users.is_empty());
         let call = &store.model_calls("s").await.unwrap()[0];
         assert_eq!(call.model, "flash");
         assert_eq!(call.model_name.as_deref(), Some("gpt-small"));
@@ -10563,7 +10291,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_use_is_recorded_at_most_once_a_minute() {
         let store = test_store().await;
-        session_with_a_key_and_a_connection(&store).await;
+        session_with_a_connection(&store).await;
         let now = bosun_common::time::unix_secs(std::time::SystemTime::now());
         let last_used = async || store.list_connections().await.unwrap()[0].last_used_at_secs;
         let used_at = async |at: i64| {
@@ -10585,87 +10313,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_call_records_the_trees_user_and_the_keys_use() {
+    async fn a_model_call_records_the_trees_creator_as_its_user() {
         let store = test_store().await;
-        store.create_session(&session("a"), "user-z").await.unwrap();
-        store
-            .set_provider_key("anthropic", "Main", "sk-value", USER, 100)
+        store.create_session(&session("s"), "user-z").await.unwrap();
+
+        call_through(&store, None).await;
+
+        let user: String = store
+            .in_team(async |tx| {
+                Ok(tx
+                    .query_one(
+                        "SELECT user_id FROM model_calls WHERE session_id = 's'",
+                        &[],
+                    )
+                    .await?
+                    .try_get(0)?)
+            })
             .await
             .unwrap();
-        let before = bosun_common::time::unix_secs(SystemTime::now());
-
-        store
-            .append_model_call(
-                "a",
-                "claude",
-                "model-name",
-                "anthropic",
-                None,
-                "completion",
-                Some(1),
-                None,
-                Some(1),
-                None,
-            )
-            .await
-            .unwrap();
-
-        let key = &store.list_provider_keys().await.unwrap()[0];
-        assert_eq!(key.users, ["user-z"]);
-        assert!(key.last_used_at_secs.is_some_and(|at| at >= before));
-        assert_eq!(
-            store.model_calls("a").await.unwrap()[0].provider,
-            "anthropic"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_provider_key_is_stored_sealed() {
-        let store = test_store().await;
-        store
-            .set_provider_key("openai", "Team key", "sk-plain-value", USER, 100)
-            .await
-            .unwrap();
-
-        let server = connect_as_server(&store.database.database).await;
-        let stored: Vec<u8> = server
-            .query_one("SELECT value FROM provider_keys", &[])
-            .await
-            .unwrap()
-            .get(0);
-
-        assert!(!holds(&stored, "sk-plain-value"));
-    }
-
-    #[tokio::test]
-    async fn two_teams_keep_separate_provider_keys() {
-        let database = migrated_database().await;
-        let a = TeamStore::for_team(database.pool.clone(), &test_master_key(), team(TEAM_A));
-        let b = TeamStore::for_team(database.pool.clone(), &test_master_key(), team(TEAM_B));
-        a.set_provider_key("openai", "A", "sk-value-of-a", USER, 100)
-            .await
-            .unwrap();
-        b.set_provider_key("openai", "B", "sk-value-of-b", USER, 100)
-            .await
-            .unwrap();
-        a.set_provider_key("anthropic", "A", "sk-ant-of-a", USER, 100)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            a.provider_key("openai").await.unwrap().as_deref(),
-            Some("sk-value-of-a")
-        );
-        assert_eq!(
-            b.provider_key("openai").await.unwrap().as_deref(),
-            Some("sk-value-of-b")
-        );
-        assert_eq!(b.provider_key("anthropic").await.unwrap(), None);
-        b.delete_provider_key("openai").await.unwrap();
-        assert_eq!(
-            a.provider_key("openai").await.unwrap().as_deref(),
-            Some("sk-value-of-a")
-        );
-        assert!(b.list_provider_keys().await.unwrap().is_empty());
+        assert_eq!(user, "user-z");
     }
 }

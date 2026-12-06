@@ -5,7 +5,6 @@ import type {
   McpServer,
   NodeHealth,
   PersonaSummary,
-  ProviderKeys,
   SecretInfo,
   SessionChanges,
   SinceYouLeft,
@@ -107,15 +106,6 @@ export function useSecrets() {
   return usePoll(
     "secrets",
     () => api.get<SecretInfo[]>("/secrets"),
-    SETUP_INTERVAL_MS,
-  );
-}
-
-export function useProviderKeys() {
-  const api = useApi();
-  return usePoll(
-    "keys",
-    () => api.get<ProviderKeys>("/keys"),
     SETUP_INTERVAL_MS,
   );
 }

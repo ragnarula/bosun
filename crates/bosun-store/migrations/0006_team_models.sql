@@ -1,3 +1,7 @@
+-- A team sends model calls only through its own connections, so it keeps no
+-- key per provider.
+DROP TABLE provider_keys;
+
 -- The endpoints a team sends model calls to. `kind` is the provider API the
 -- endpoint speaks; an empty `base_url` means that provider's public API. The
 -- key is sealed with the team's key.
@@ -23,7 +27,7 @@ CREATE POLICY team_isolation ON model_connections
 
 -- A team's choice for one of the operator's model slots: the connection and
 -- the model name sent to it. A NULL price is unknown; a NULL budget comes
--- from the slot's default.
+-- from the slot's entry in serve.toml.
 CREATE TABLE team_models (
   team_id TEXT NOT NULL,
   slot TEXT NOT NULL,
@@ -47,7 +51,6 @@ CREATE POLICY team_isolation ON team_models
   WITH CHECK (team_id = current_setting('app.team_id', true));
 
 -- The model name sent to the endpoint, and the team connection the call went
--- through, which is NULL for a call through the operator's default. Rows from
--- before this migration have neither.
+-- through. Rows from before this migration have neither.
 ALTER TABLE model_calls ADD COLUMN model_name TEXT;
 ALTER TABLE model_calls ADD COLUMN connection TEXT;

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -121,7 +120,6 @@ use bosun_store::team_models::ConnectionFields;
 use bosun_store::team_models::ConnectionInfo;
 use bosun_store::team_models::TeamModel;
 use bosun_store::team_store::Directory;
-use bosun_store::team_store::ProviderKeyInfo;
 use bosun_store::team_store::TeamId;
 use bosun_store::team_store::TeamStore;
 use futures_util::Stream;
@@ -354,18 +352,6 @@ pub enum ApiError {
     NodeNotFound { node: String },
     #[error("only a team administrator can do this")]
     Forbidden,
-    #[error("provider {provider} is not the provider of any configured model")]
-    ProviderUnknown { provider: String },
-    #[error(
-        "a provider key is 1 to {MAX_PROVIDER_KEY_BYTES} bytes long and its label at most {MAX_PROVIDER_KEY_LABEL_CHARS} characters"
-    )]
-    ProviderKeyInvalid,
-    #[error("the team has no key for provider {provider}")]
-    ProviderKeyNotFound { provider: String },
-    #[error(
-        "the team has no key for provider {provider}; a team admin can add one in Setup, Models"
-    )]
-    ProviderKeyMissing { provider: String },
     #[error(
         "model {slot} is not set up for the team; a team admin can choose where it goes in Setup, Models"
     )]
@@ -379,7 +365,7 @@ pub enum ApiError {
     #[error("connection kind {kind} is not one of {}", SUPPORTED_PROVIDERS.join(", "))]
     ConnectionKindUnknown { kind: String },
     #[error(
-        "a connection key is 1 to {MAX_PROVIDER_KEY_BYTES} bytes long and its label at most {MAX_PROVIDER_KEY_LABEL_CHARS} characters"
+        "a connection key is 1 to {MAX_CONNECTION_KEY_BYTES} bytes long and its label at most {MAX_CONNECTION_LABEL_CHARS} characters"
     )]
     ConnectionKeyInvalid,
     #[error(transparent)]
@@ -433,9 +419,6 @@ impl From<StoreError> for ApiError {
             }
             StoreError::McpServerNotFound { name } => ApiError::McpServerNotFound { name },
             StoreError::SecretNotFound { name } => ApiError::SecretNotFound { name },
-            StoreError::ProviderKeyNotFound { provider } => {
-                ApiError::ProviderKeyNotFound { provider }
-            }
             StoreError::ConnectionNotFound { name } => ApiError::ConnectionNotFound { name },
             StoreError::ConnectionKeyMissing { name } => ApiError::ConnectionKeyMissing { name },
             StoreError::ConnectionInUse { name, slots } => {
@@ -479,9 +462,6 @@ impl ApiError {
             | ApiError::SecretNameInvalid { .. }
             | ApiError::NodeNameInvalid { .. }
             | ApiError::SecretValueInvalid
-            | ApiError::ProviderUnknown { .. }
-            | ApiError::ProviderKeyInvalid
-            | ApiError::ProviderKeyMissing { .. }
             | ApiError::ModelNotSetUp { .. }
             | ApiError::ConnectionKeyMissing { .. }
             | ApiError::ConnectionNameInvalid { .. }
@@ -530,7 +510,6 @@ impl ApiError {
             | ApiError::RepoNotFound { .. }
             | ApiError::McpServerNotFound { .. }
             | ApiError::SecretNotFound { .. }
-            | ApiError::ProviderKeyNotFound { .. }
             | ApiError::ConnectionNotFound { .. }
             | ApiError::ModelNotFound { .. }
             | ApiError::ProviderNotFound { .. }
@@ -630,10 +609,6 @@ impl ApiError {
             ApiError::NodeNameTaken { .. } => "node_name_taken",
             ApiError::NodeNotFound { .. } => "node_not_found",
             ApiError::Forbidden => "forbidden",
-            ApiError::ProviderUnknown { .. } => "provider_unknown",
-            ApiError::ProviderKeyInvalid => "provider_key_invalid",
-            ApiError::ProviderKeyNotFound { .. } => "provider_key_not_found",
-            ApiError::ProviderKeyMissing { .. } => "provider_key_missing",
             ApiError::ModelNotSetUp { .. } => "model_not_set_up",
             ApiError::ConnectionNotFound { .. } => "connection_not_found",
             ApiError::ConnectionNameInvalid { .. } => "connection_name_invalid",
@@ -743,19 +718,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The providers of the configured models, each once.
-    fn model_providers(&self) -> BTreeSet<&str> {
-        self.loops.models.providers()
-    }
-
-    /// Fails with `ProviderKeyMissing` when slot `model` goes to its default
-    /// and the team of `store` has no key for the default's provider, and
-    /// with `ModelNotSetUp` when the slot has neither a team model nor a
-    /// default, so a session that could never call its model is not started.
+    /// Fails with `ModelNotSetUp` when the team of `store` has no team model
+    /// for slot `model`, so a session that could never call its model is
+    /// not started.
     async fn check_model_ready(&self, store: &TeamStore, model: &str) -> Result<(), ApiError> {
         match self.loops.models.check_ready(store, model).await {
             Ok(()) => Ok(()),
-            Err(ConnectError::NoKey { provider }) => Err(ApiError::ProviderKeyMissing { provider }),
             Err(ConnectError::NotSetUp { slot }) => Err(ApiError::ModelNotSetUp { slot }),
             Err(error) => Err(ApiError::Internal(
                 anyhow::Error::from(error).context("failed to check the team's model"),
@@ -1276,9 +1244,6 @@ fn team_routes() -> Vec<ClientRoute> {
         route(Method::GET, "/secrets", secrets),
         route(Method::PUT, "/secrets/{name}", set_secret),
         route(Method::DELETE, "/secrets/{name}", remove_secret),
-        route(Method::GET, "/keys", provider_keys),
-        route(Method::PUT, "/keys/{provider}", set_provider_key),
-        route(Method::DELETE, "/keys/{provider}", remove_provider_key),
         route(Method::GET, "/connections", connections),
         route(Method::PUT, "/connections/{name}", set_connection),
         route(Method::DELETE, "/connections/{name}", remove_connection),
@@ -2889,84 +2854,10 @@ async fn remove_secret(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The longest provider key value, in bytes. Real keys are far shorter.
-pub(crate) const MAX_PROVIDER_KEY_BYTES: usize = 4096;
-/// The longest provider key label, in characters.
-pub(crate) const MAX_PROVIDER_KEY_LABEL_CHARS: usize = 200;
-
-/// The `{provider}` segment of a team route's path.
-#[derive(Deserialize)]
-pub(crate) struct ProviderPath {
-    provider: String,
-}
-
-/// The answer of `GET /api/v1/teams/{team}/keys`.
-#[derive(Serialize, JsonSchema)]
-pub(crate) struct ProviderKeys {
-    /// The providers of the configured models, in order: the providers a
-    /// team needs a key for.
-    providers: Vec<String>,
-    /// The team's stored keys, by provider.
-    keys: Vec<ProviderKeyInfo>,
-}
-
-#[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
-async fn provider_keys(
-    State(state): State<Arc<AppState>>,
-    caller: Caller,
-) -> Result<Json<ProviderKeys>, ApiError> {
-    Ok(Json(ProviderKeys {
-        providers: state
-            .model_providers()
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        keys: caller.store.list_provider_keys().await?,
-    }))
-}
-
-/// The body of `PUT /api/v1/teams/{team}/keys/{provider}`.
-#[derive(Deserialize, JsonSchema)]
-pub(crate) struct SetProviderKeyRequest {
-    label: String,
-    value: String,
-}
-
-// The value is never logged: the span records the provider only.
-#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, provider = %provider))]
-async fn set_provider_key(
-    State(state): State<Arc<AppState>>,
-    Admin(admin): Admin,
-    ApiPath(ProviderPath { provider }): ApiPath<ProviderPath>,
-    ApiJson(req): ApiJson<SetProviderKeyRequest>,
-) -> Result<Json<ProviderKeyInfo>, ApiError> {
-    if !state.model_providers().contains(provider.as_str()) {
-        return Err(ApiError::ProviderUnknown { provider });
-    }
-    if req.value.trim().is_empty()
-        || req.value.len() > MAX_PROVIDER_KEY_BYTES
-        || req.label.chars().count() > MAX_PROVIDER_KEY_LABEL_CHARS
-    {
-        return Err(ApiError::ProviderKeyInvalid);
-    }
-    let now = bosun_common::time::unix_secs(SystemTime::now());
-    let key = admin
-        .store
-        .set_provider_key(&provider, &req.label, &req.value, &admin.user_id, now)
-        .await?;
-    Ok(Json(key))
-}
-
-// A key whose provider no configured model uses any more can still be
-// removed, so this does not check the provider.
-#[instrument(skip_all, fields(team_id = %admin.team_id.as_str(), user_id = %admin.user_id, provider = %provider))]
-async fn remove_provider_key(
-    Admin(admin): Admin,
-    ApiPath(ProviderPath { provider }): ApiPath<ProviderPath>,
-) -> Result<StatusCode, ApiError> {
-    admin.store.delete_provider_key(&provider).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
+/// The longest connection key, in bytes. Real keys are far shorter.
+pub(crate) const MAX_CONNECTION_KEY_BYTES: usize = 4096;
+/// The longest connection label, in characters.
+pub(crate) const MAX_CONNECTION_LABEL_CHARS: usize = 200;
 
 /// The longest model name a team model sends, in characters. Real names
 /// are far shorter.
@@ -3007,8 +2898,8 @@ async fn set_connection(
     if req
         .key
         .as_deref()
-        .is_some_and(|key| key.trim().is_empty() || key.len() > MAX_PROVIDER_KEY_BYTES)
-        || req.label.chars().count() > MAX_PROVIDER_KEY_LABEL_CHARS
+        .is_some_and(|key| key.trim().is_empty() || key.len() > MAX_CONNECTION_KEY_BYTES)
+        || req.label.chars().count() > MAX_CONNECTION_LABEL_CHARS
     {
         return Err(ApiError::ConnectionKeyInvalid);
     }
@@ -3070,24 +2961,13 @@ pub(crate) struct SlotPath {
 pub(crate) struct TeamModelSlot {
     slot: String,
     description: String,
-    /// Where the slot's calls go when the team maps nothing, if anywhere.
-    default: Option<SlotDefault>,
     /// The team's mapping of the slot, if it has one.
     team_model: Option<TeamModelChoice>,
     state: SlotState,
 }
 
-/// The operator's default endpoint and model of a slot.
-#[derive(Serialize, JsonSchema)]
-pub(crate) struct SlotDefault {
-    provider: String,
-    name: String,
-    /// None for the provider's public API.
-    base_url: Option<String>,
-}
-
 /// A team's mapping of a slot. A price of None is unknown; a budget of None
-/// comes from the slot's default.
+/// comes from the slot's entry.
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct TeamModelChoice {
     connection: String,
@@ -3104,11 +2984,6 @@ impl From<TeamSlot<'_>> for TeamModelSlot {
         TeamModelSlot {
             slot: slot.name.to_string(),
             description: slot.slot.description.clone(),
-            default: slot.slot.default.as_ref().map(|default| SlotDefault {
-                provider: default.provider.clone(),
-                name: default.name.clone(),
-                base_url: default.base_url.clone(),
-            }),
             team_model: slot.team_model.map(|model| TeamModelChoice {
                 connection: model.connection,
                 model_name: model.model_name,
@@ -4229,7 +4104,6 @@ pub(crate) mod tests {
     use bosun_agent::provider::StreamEvent;
     use bosun_common::ask::Ask;
     use bosun_common::ask::Question;
-    use bosun_common::config::ModelDefault;
     use bosun_common::config::ModelSlot;
     use bosun_common::session::Event;
     use bosun_common::tool::ToolMsg;
@@ -14633,80 +14507,19 @@ pub(crate) mod tests {
         assert!(state.store.list_secrets().await.unwrap().is_empty());
     }
 
-    /// A state whose persona `coder` runs on `test`, an OpenAI model from
-    /// the catalogue, so a call needs the team's key.
-    async fn state_with_a_catalogue_model() -> TestState {
-        let models = Models::new(
-            HashMap::from([(
-                "test".to_string(),
-                ModelSlot {
-                    description: String::new(),
-                    default: Some(ModelDefault {
-                        provider: "openai".into(),
-                        name: "gpt-test".into(),
-                        base_url: Some("http://127.0.0.1:9".into()),
-                        price_input_per_mtok: 0.0,
-                        price_output_per_mtok: 0.0,
-                    }),
-                    max_output_tokens: None,
-                    thinking_budget_tokens: None,
-                },
-            )]),
-            client(),
-            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
-        );
-        let personas = HashMap::from([(
-            "coder".to_string(),
-            persona_config("test", Permission::ReadWrite, "*", None),
-        )]);
-        state_with_models_on(test_store().await, models, personas, Some("coder")).await
-    }
-
-    #[tokio::test]
-    async fn a_session_whose_model_has_no_key_is_refused_before_the_node_sees_a_command() {
-        let state = state_with_a_catalogue_model().await;
-        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
-        state.registry.upsert(
-            &state.team,
-            "n1",
-            "0.5.5",
-            UpdateStatus::default(),
-            SystemTime::now(),
-        );
-        let addr = serve(state.clone()).await;
-
-        let response = client()
-            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
-            .json(&json!({
-                "node": "n1",
-                "source": { "dir": { "path": "/tmp/x" } },
-                "persona": "coder"
-            }))
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(error_code(response).await, "provider_key_missing");
-        assert!(!state.commands.pending(&state.team, "n1"));
-        assert!(state.store.list_sessions().await.unwrap().is_empty());
-    }
-
-    /// A state whose persona `coder` runs on slot `bare`, which has no
-    /// default, so only a team model makes it usable.
-    async fn state_with_a_slot_without_a_default() -> TestState {
+    /// A state whose persona `coder` runs on slot `bare`, which the team
+    /// does not map.
+    async fn state_with_an_unmapped_slot() -> TestState {
         let models = Models::new(
             HashMap::from([(
                 "bare".to_string(),
                 ModelSlot {
                     description: String::new(),
-                    default: None,
                     max_output_tokens: None,
                     thinking_budget_tokens: None,
                 },
             )]),
-            client(),
-            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+            bosun_agent::model_url::TeamHttp::new(false).unwrap(),
         );
         let personas = HashMap::from([(
             "coder".to_string(),
@@ -14772,7 +14585,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_on_a_slot_that_is_not_set_up_is_refused_before_the_node_sees_a_command() {
-        let state = state_with_a_slot_without_a_default().await;
+        let state = state_with_an_unmapped_slot().await;
 
         let response = start_session_on_n1(&state).await;
 
@@ -14790,7 +14603,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_on_a_slot_the_team_maps_reaches_the_node() {
-        let state = state_with_a_slot_without_a_default().await;
+        let state = state_with_an_unmapped_slot().await;
         map_slot(&state.store, "bare").await;
 
         let request = tokio::spawn({
@@ -14807,11 +14620,11 @@ pub(crate) mod tests {
     }
 
     // A slot that is not set up is not a crash: the session's next call
-    // tells the user, as a missing key does.
+    // tells the user.
     #[tokio::test]
-    async fn recover_keeps_running_a_session_on_a_slot_without_a_default() {
+    async fn recover_keeps_running_a_session_on_a_slot_that_is_not_set_up() {
         for mapped in [true, false] {
-            let state = state_with_a_slot_without_a_default().await;
+            let state = state_with_an_unmapped_slot().await;
             if mapped {
                 map_slot(&state.store, "bare").await;
             }
@@ -14837,67 +14650,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_whose_model_has_a_key_reaches_the_node() {
-        let state = state_with_a_catalogue_model().await;
-        enrol_test_node(state.directory.pool(), TEST_TEAM, "n1").await;
-        state
-            .store
-            .set_provider_key("openai", "Team key", "sk-value", TEST_USER, 0)
-            .await
-            .unwrap();
-        state.registry.upsert(
-            &state.team,
-            "n1",
-            "0.5.5",
-            UpdateStatus::default(),
-            SystemTime::now(),
-        );
-        let addr = serve(state.clone()).await;
-
-        let request = tokio::spawn(
-            client()
-                .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
-                .json(&json!({
-                    "node": "n1",
-                    "source": { "dir": { "path": "/tmp/x" } },
-                    "persona": "coder"
-                }))
-                .send(),
-        );
-
-        wait_for("the node to receive the session's command", || {
-            let state = state.clone();
-            async move { state.commands.pending(&test_team(), "n1") }
-        })
-        .await;
-        request.abort();
-    }
-
-    #[tokio::test]
-    async fn a_persona_switch_to_a_model_with_no_key_is_refused_and_changes_nothing() {
-        let state = state_with_a_catalogue_model().await;
-        let store = state.store.clone();
-        let mut root = session("s1");
-        root.persona = Some("old".into());
-        store.create_session(&root, TEST_USER).await.unwrap();
-        let addr = serve(state.clone()).await;
-
-        let response = client()
-            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
-            .json(&json!({ "persona": "coder" }))
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(error_code(response).await, "provider_key_missing");
-        let stored = store.get_session("s1").await.unwrap().unwrap();
-        assert_eq!(stored.persona.as_deref(), Some("old"));
-    }
-
-    #[tokio::test]
     async fn a_persona_switch_to_a_slot_that_is_not_set_up_is_refused_and_changes_nothing() {
-        let state = state_with_a_slot_without_a_default().await;
+        let state = state_with_an_unmapped_slot().await;
         let store = state.store.clone();
         let mut root = session("s1");
         root.persona = Some("old".into());
@@ -14915,167 +14669,6 @@ pub(crate) mod tests {
         assert_eq!(error_code(response).await, "model_not_set_up");
         let stored = store.get_session("s1").await.unwrap().unwrap();
         assert_eq!(stored.persona.as_deref(), Some("old"));
-    }
-
-    /// A state whose one model, `test`, is an OpenAI model.
-    async fn state_with_an_openai_model() -> TestState {
-        let unused: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        state_with_catalog(
-            HashMap::from([("test".to_string(), openai_provider(unused))]),
-            HashMap::new(),
-            None,
-        )
-        .await
-    }
-
-    #[tokio::test]
-    async fn a_provider_key_is_set_listed_without_its_value_replaced_and_deleted() {
-        let state = state_with_an_openai_model().await;
-        let addr = serve(state.clone()).await;
-        let client = client();
-        let url = format!("http://{addr}/api/v1/teams/team-a/keys/openai");
-
-        let set = client
-            .put(&url)
-            .json(&json!({ "label": "Team key", "value": "sk-first-value" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(set.status(), StatusCode::OK);
-        let set: Value = set.json().await.unwrap();
-        assert_eq!(set["provider"], "openai");
-        assert_eq!(set["label"], "Team key");
-        assert!(set.get("value").is_none());
-
-        let replaced = client
-            .put(&url)
-            .json(&json!({ "label": "New key", "value": "sk-second-value" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(replaced.status(), StatusCode::OK);
-
-        let listed = client
-            .get(format!("http://{addr}/api/v1/teams/team-a/keys"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_str(&listed).unwrap();
-        assert_eq!(body["providers"], json!(["openai"]));
-        assert_eq!(body["keys"].as_array().unwrap().len(), 1);
-        assert_eq!(body["keys"][0]["label"], "New key");
-        assert!(!listed.contains("sk-"), "the list holds a value: {listed}");
-        assert_eq!(
-            state.store.provider_key("openai").await.unwrap().as_deref(),
-            Some("sk-second-value")
-        );
-
-        let deleted = client.delete(&url).send().await.unwrap();
-        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-        let deleted = client.delete(&url).send().await.unwrap();
-        assert_eq!(
-            (deleted.status(), error_code(deleted).await),
-            (StatusCode::NOT_FOUND, "provider_key_not_found".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn a_member_who_is_not_an_admin_reads_the_keys_but_cannot_change_them() {
-        let state = state_with_an_openai_model().await;
-        state
-            .store
-            .set_provider_key("openai", "Team key", "sk-value", TEST_USER, 100)
-            .await
-            .unwrap();
-        signed_in_user(
-            &state.test_store.database.pool,
-            "user-2",
-            "team-b",
-            "token-b",
-        )
-        .await;
-        state
-            .test_store
-            .database
-            .pool
-            .get()
-            .await
-            .unwrap()
-            .execute(
-                "INSERT INTO members (team_id, user_id, role) VALUES ('team-a', 'user-2', 'member')",
-                &[],
-            )
-            .await
-            .unwrap();
-        let addr = serve(state.clone()).await;
-        let member = session_cookie("token-b");
-
-        for method in ["PUT", "DELETE"] {
-            let response = reqwest::Client::new()
-                .request(
-                    method.parse().unwrap(),
-                    format!("http://{addr}/api/v1/teams/team-a/keys/openai"),
-                )
-                .header(header::COOKIE, &member)
-                .json(&json!({ "label": "Mine", "value": "sk-member-value" }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                (response.status(), error_code(response).await),
-                (StatusCode::FORBIDDEN, "forbidden".to_string()),
-                "{method}"
-            );
-        }
-        let listed = reqwest::Client::new()
-            .get(format!("http://{addr}/api/v1/teams/team-a/keys"))
-            .header(header::COOKIE, &member)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(listed.status(), StatusCode::OK);
-        assert_eq!(
-            state.store.provider_key("openai").await.unwrap().as_deref(),
-            Some("sk-value")
-        );
-    }
-
-    #[tokio::test]
-    async fn an_unknown_provider_or_an_invalid_key_is_refused_before_writing() {
-        let state = state_with_an_openai_model().await;
-        let addr = serve(state.clone()).await;
-        let client = client();
-        let long_value = "k".repeat(MAX_PROVIDER_KEY_BYTES + 1);
-        let long_label = "l".repeat(MAX_PROVIDER_KEY_LABEL_CHARS + 1);
-
-        for (provider, label, value, code) in [
-            ("anthropic", "Key", "sk-value", "provider_unknown"),
-            ("openai", "Key", "", "provider_key_invalid"),
-            ("openai", "Key", "   ", "provider_key_invalid"),
-            ("openai", "Key", long_value.as_str(), "provider_key_invalid"),
-            (
-                "openai",
-                long_label.as_str(),
-                "sk-value",
-                "provider_key_invalid",
-            ),
-        ] {
-            let response = client
-                .put(format!("http://{addr}/api/v1/teams/team-a/keys/{provider}"))
-                .json(&json!({ "label": label, "value": value }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                (response.status(), error_code(response).await),
-                (StatusCode::BAD_REQUEST, code.to_string()),
-                "{provider} {value:.10}"
-            );
-        }
-        assert!(state.store.list_provider_keys().await.unwrap().is_empty());
     }
 
     /// Sends `method` to connection `name` of team A as the test user, with
@@ -15268,8 +14861,7 @@ pub(crate) mod tests {
     async fn a_connection_to_a_private_url_passes_when_the_operator_allows_it() {
         let models = Models::new(
             HashMap::new(),
-            client(),
-            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), true).unwrap(),
+            bosun_agent::model_url::TeamHttp::new(true).unwrap(),
         );
         let state = state_with_models_on(test_store().await, models, HashMap::new(), None).await;
         let addr = serve(state.clone()).await;
@@ -15294,8 +14886,8 @@ pub(crate) mod tests {
         let state = test_state().await;
         let addr = serve(state.clone()).await;
         let long_name = "n".repeat(MAX_NODE_NAME_BYTES + 1);
-        let long_key = "k".repeat(MAX_PROVIDER_KEY_BYTES + 1);
-        let long_label = "l".repeat(MAX_PROVIDER_KEY_LABEL_CHARS + 1);
+        let long_key = "k".repeat(MAX_CONNECTION_KEY_BYTES + 1);
+        let long_label = "l".repeat(MAX_CONNECTION_LABEL_CHARS + 1);
 
         for (name, kind, label, key, code) in [
             (
@@ -15472,36 +15064,21 @@ pub(crate) mod tests {
         );
     }
 
-    /// A slot with `provider`'s default, or with no default when `provider`
-    /// is None.
-    fn team_model_slot(provider: Option<&str>, description: &str) -> ModelSlot {
+    fn team_model_slot(description: &str) -> ModelSlot {
         ModelSlot {
             description: description.to_string(),
-            default: provider.map(|provider| ModelDefault {
-                provider: provider.to_string(),
-                name: format!("{provider}-default"),
-                base_url: Some(format!("https://{provider}.example/v1")),
-                price_input_per_mtok: 1.0,
-                price_output_per_mtok: 2.0,
-            }),
             max_output_tokens: None,
             thinking_budget_tokens: None,
         }
     }
 
-    /// A state whose slots are `deep` and `main` with an `anthropic`
-    /// default, `spare` with an `openai` default and `flash` with none, with
-    /// one persona per slot. The team has a key for `anthropic` and a
-    /// connection `work`, and maps `deep` to it.
+    /// A state whose slots are `deep`, `main` and `flash`, with one persona
+    /// per slot. The team has a connection `work` and maps `deep` to it.
     async fn team_model_state() -> TestState {
         team_model_state_with(HashMap::from([
-            ("deep".to_string(), team_model_slot(Some("anthropic"), "")),
-            (
-                "main".to_string(),
-                team_model_slot(Some("anthropic"), "For most work"),
-            ),
-            ("spare".to_string(), team_model_slot(Some("openai"), "")),
-            ("flash".to_string(), team_model_slot(None, "Fast and cheap")),
+            ("deep".to_string(), team_model_slot("")),
+            ("main".to_string(), team_model_slot("For most work")),
+            ("flash".to_string(), team_model_slot("Fast and cheap")),
         ]))
         .await
     }
@@ -15518,17 +15095,8 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        let models = Models::new(
-            slots,
-            client(),
-            bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
-        );
+        let models = Models::new(slots, bosun_agent::model_url::TeamHttp::new(false).unwrap());
         let test_store = test_store().await;
-        test_store
-            .store
-            .set_provider_key("anthropic", "Main", "sk-anthropic", TEST_USER, 0)
-            .await
-            .unwrap();
         test_store
             .store
             .set_connection(
@@ -15602,11 +15170,6 @@ pub(crate) mod tests {
                 {
                     "slot": "deep",
                     "description": "",
-                    "default": {
-                        "provider": "anthropic",
-                        "name": "anthropic-default",
-                        "base_url": "https://anthropic.example/v1"
-                    },
                     "team_model": {
                         "connection": "work",
                         "model_name": "gpt-deep",
@@ -15620,31 +15183,14 @@ pub(crate) mod tests {
                 {
                     "slot": "flash",
                     "description": "Fast and cheap",
-                    "default": null,
                     "team_model": null,
                     "state": "not_set_up"
                 },
                 {
                     "slot": "main",
                     "description": "For most work",
-                    "default": {
-                        "provider": "anthropic",
-                        "name": "anthropic-default",
-                        "base_url": "https://anthropic.example/v1"
-                    },
                     "team_model": null,
-                    "state": "default"
-                },
-                {
-                    "slot": "spare",
-                    "description": "",
-                    "default": {
-                        "provider": "openai",
-                        "name": "openai-default",
-                        "base_url": "https://openai.example/v1"
-                    },
-                    "team_model": null,
-                    "state": "default_without_key"
+                    "state": "not_set_up"
                 },
             ])
         );
@@ -15795,11 +15341,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn team_model_of_a_slot_the_operator_removed_can_be_removed_with_its_connection() {
-        let state = team_model_state_with(HashMap::from([(
-            "main".to_string(),
-            team_model_slot(Some("anthropic"), ""),
-        )]))
-        .await;
+        let state =
+            team_model_state_with(HashMap::from([("main".to_string(), team_model_slot(""))])).await;
         let addr = serve(state.clone()).await;
 
         let removed = team_model_request(addr, "DELETE", "deep", Value::Null).await;
@@ -15896,8 +15439,7 @@ pub(crate) mod tests {
             [
                 ("deep-persona", "team_model"),
                 ("flash-persona", "not_set_up"),
-                ("main-persona", "default"),
-                ("spare-persona", "default_without_key"),
+                ("main-persona", "not_set_up"),
             ]
         );
     }
@@ -18113,10 +17655,6 @@ pub(crate) mod tests {
             ApiError::NodeNameTaken { node: id() },
             ApiError::NodeNotFound { node: id() },
             ApiError::Forbidden,
-            ApiError::ProviderUnknown { provider: id() },
-            ApiError::ProviderKeyInvalid,
-            ApiError::ProviderKeyNotFound { provider: id() },
-            ApiError::ProviderKeyMissing { provider: id() },
             ApiError::ModelNotSetUp { slot: id() },
             ApiError::ConnectionNotFound { name: id() },
             ApiError::ConnectionNameInvalid { name: id() },
@@ -18210,10 +17748,6 @@ pub(crate) mod tests {
             | ApiError::NodeNameTaken { .. }
             | ApiError::NodeNotFound { .. }
             | ApiError::Forbidden
-            | ApiError::ProviderUnknown { .. }
-            | ApiError::ProviderKeyInvalid
-            | ApiError::ProviderKeyNotFound { .. }
-            | ApiError::ProviderKeyMissing { .. }
             | ApiError::ModelNotSetUp { .. }
             | ApiError::ConnectionNotFound { .. }
             | ApiError::ConnectionNameInvalid { .. }
@@ -18394,9 +17928,6 @@ pub(crate) mod tests {
         ("GET", "/secrets"),
         ("PUT", "/secrets/NAME"),
         ("DELETE", "/secrets/NAME"),
-        ("GET", "/keys"),
-        ("PUT", "/keys/openai"),
-        ("DELETE", "/keys/openai"),
         ("GET", "/connections"),
         ("PUT", "/connections/work"),
         ("DELETE", "/connections/work"),

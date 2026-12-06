@@ -1914,7 +1914,7 @@
           "type": "object"
         },
         {
-          "description": "A failure the loop reported to the user. `code` names the failure for\na client to branch on, as an API error's code does: a turn that could\nnot call the model because the team has no key for its provider has\n`provider_key_missing`.",
+          "description": "A failure the loop reported to the user. `code` names the failure for\na client to branch on, as an API error's code does: a turn that could\nnot call the model because the team has not mapped its slot has\n`model_not_set_up`.",
           "properties": {
             "at_ms": {
               "format": "uint64",
@@ -2584,7 +2584,7 @@
           "type": "object"
         },
         {
-          "description": "A failure the member's loop reported, such as a turn with no key for\nits model's provider. `code` is the event's code.",
+          "description": "A failure the member's loop reported, such as a turn on a slot that\nis not set up. `code` is the event's code.",
           "properties": {
             "code": {
               "type": "string"
@@ -2963,7 +2963,7 @@
           ]
         },
         "connection": {
-          "description": "The team connection the call went through; None for a call through\nthe slot's default.",
+          "description": "The team connection the call went through. None for calls recorded\nbefore `0006_team_models.sql`.",
           "type": [
             "string",
             "null"
@@ -3391,67 +3391,6 @@
           "type": "string"
         }
       ]
-    },
-    "ProviderKeyInfo": {
-      "description": "One of a team's model API keys as a client sees it. The value is never\npart of it.",
-      "properties": {
-        "created_at_secs": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "label": {
-          "type": "string"
-        },
-        "last_used_at_secs": {
-          "description": "When a model call last used the key, if one has.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "provider": {
-          "type": "string"
-        },
-        "users": {
-          "description": "The ids of the users whose trees have made model calls with this\nprovider, in order.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "provider",
-        "label",
-        "created_at_secs",
-        "users"
-      ],
-      "type": "object"
-    },
-    "ProviderKeys": {
-      "description": "The answer of `GET /api/v1/teams/{team}/keys`.",
-      "properties": {
-        "keys": {
-          "description": "The team's stored keys, by provider.",
-          "items": {
-            "$ref": "#/$defs/ProviderKeyInfo"
-          },
-          "type": "array"
-        },
-        "providers": {
-          "description": "The providers of the configured models, in order: the providers a\nteam needs a key for.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "providers",
-        "keys"
-      ],
-      "type": "object"
     },
     "PullRequest": {
       "description": "A branch's newest pull request.",
@@ -4334,22 +4273,6 @@
       ],
       "type": "object"
     },
-    "SetProviderKeyRequest": {
-      "description": "The body of `PUT /api/v1/teams/{team}/keys/{provider}`.",
-      "properties": {
-        "label": {
-          "type": "string"
-        },
-        "value": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "label",
-        "value"
-      ],
-      "type": "object"
-    },
     "SetSecretRequest": {
       "description": "The body of `PUT /api/v1/teams/{team}/secrets/{name}`.",
       "properties": {
@@ -4547,29 +4470,6 @@
       ],
       "type": "object"
     },
-    "SlotDefault": {
-      "description": "The operator's default endpoint and model of a slot.",
-      "properties": {
-        "base_url": {
-          "description": "None for the provider's public API.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "provider": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "provider",
-        "name"
-      ],
-      "type": "object"
-    },
     "SlotState": {
       "description": "Where a team's calls for one slot go, or why they cannot go anywhere.",
       "oneOf": [
@@ -4579,18 +4479,8 @@
           "type": "string"
         },
         {
-          "const": "default",
-          "description": "To the operator's default, with the team's key for its provider.",
-          "type": "string"
-        },
-        {
-          "const": "default_without_key",
-          "description": "The slot has a default, but the team has no key for its provider.",
-          "type": "string"
-        },
-        {
           "const": "not_set_up",
-          "description": "The slot has no default and the team has no team model for it.",
+          "description": "The team has no team model for the slot.",
           "type": "string"
         }
       ]
@@ -4686,7 +4576,7 @@
       "type": "object"
     },
     "TeamModelChoice": {
-      "description": "A team's mapping of a slot. A price of None is unknown; a budget of None\ncomes from the slot's default.",
+      "description": "A team's mapping of a slot. A price of None is unknown; a budget of None\ncomes from the slot's entry.",
       "properties": {
         "connection": {
           "type": "string"
@@ -4735,17 +4625,6 @@
     "TeamModelSlot": {
       "description": "One configured slot as a team has it, in the answer of\n`GET /api/v1/teams/{team}/models`.",
       "properties": {
-        "default": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SlotDefault"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Where the slot's calls go when the team maps nothing, if anywhere."
-        },
         "description": {
           "type": "string"
         },

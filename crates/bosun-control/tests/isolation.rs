@@ -11,7 +11,7 @@
 //!   `a_node_of_another_team_takes_none_of_the_commands_of_a_node_of_the_same_name`
 //!   (poll) and `a_tool_call_reaches_the_node_of_its_sessions_team` (tunnel)
 //!   in `src/api.rs`;
-//! - a turn in each team carries its own team's key:
+//! - a turn in each team carries its own connection's key:
 //!   `two_teams_reach_the_provider_with_their_own_keys` in
 //!   `bosun-agent/src/agent_loop.rs`.
 
@@ -23,7 +23,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use bosun_agent::adapters::Models;
-use bosun_common::config::ModelDefault;
 use bosun_common::config::ModelSlot;
 use bosun_common::config::PersonaConfig;
 use bosun_common::decision::DecisionMade;
@@ -232,13 +231,6 @@ const ROUTES: &[Route] = &[
         |_| json!({ "value": "a-new-secret-value-of-some-length" }),
     ),
     route("DELETE", "/teams/{team}/secrets/{name}"),
-    route("GET", "/teams/{team}/keys"),
-    with_body(
-        "PUT",
-        "/teams/{team}/keys/{provider}",
-        |_| json!({ "label": "New", "value": "sk-a-new-key-of-some-length" }),
-    ),
-    route("DELETE", "/teams/{team}/keys/{provider}"),
     route("GET", "/teams/{team}/connections"),
     with_body(
         "PUT",
@@ -294,7 +286,6 @@ struct Team {
     node: String,
     secret_name: String,
     secret_value: String,
-    key: String,
     connection_name: String,
     connection_key: String,
     model_name: String,
@@ -319,7 +310,6 @@ impl Team {
             node: format!("node-{tag}"),
             secret_name: format!("SECRET_{}", tag.to_uppercase()),
             secret_value: format!("secret-value-of-{tag}-0123456789"),
-            key: format!("sk-key-of-{tag}-0123456789"),
             connection_name: format!("connection-{tag}"),
             connection_key: format!("sk-connection-key-of-{tag}-0123456789"),
             model_name: format!("model-name-of-{tag}"),
@@ -348,7 +338,6 @@ impl Team {
             self.node.clone(),
             self.secret_name.clone(),
             self.secret_value.clone(),
-            self.key.clone(),
             self.connection_name.clone(),
             self.connection_key.clone(),
             self.model_name.clone(),
@@ -408,10 +397,6 @@ impl Team {
             .id;
         store
             .set_secret(&self.secret_name, &self.secret_value, 0)
-            .await
-            .unwrap();
-        store
-            .set_provider_key("anthropic", "Main", &self.key, self.user, 0)
             .await
             .unwrap();
         store
@@ -482,17 +467,9 @@ impl Team {
     }
 }
 
-/// A model the provider never answers for: no test turn reaches it.
 fn test_model() -> ModelSlot {
     ModelSlot {
         description: String::new(),
-        default: Some(ModelDefault {
-            provider: "anthropic".into(),
-            name: "test-model".into(),
-            base_url: Some("http://127.0.0.1:1".into()),
-            price_input_per_mtok: 0.0,
-            price_output_per_mtok: 0.0,
-        }),
         max_output_tokens: None,
         thinking_budget_tokens: None,
     }
@@ -548,7 +525,6 @@ fn fill(path: &str, path_team: &Team, ids: &Team) -> String {
         )
         .replace("/secrets/{name}", &format!("/secrets/{}", ids.secret_name))
         .replace("/skills/repos/{repo}", &format!("/skills/repos/{repo}"))
-        .replace("/keys/{provider}", "/keys/anthropic")
         .replace(
             "/connections/{name}",
             &format!("/connections/{}", ids.connection_name),
@@ -610,7 +586,7 @@ fn leaks(team_a: &Team, sent: &str, answer: &str) -> Vec<String> {
 /// Everything team A keeps, to compare before and after team B's calls.
 async fn snapshot(store: &TeamStore, directory: &Directory, team: &Team) -> String {
     format!(
-        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+        "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
         store.list_sessions().await.unwrap(),
         store.messages(&team.session, true).await.unwrap(),
         store.events_after(&team.session, 0).await.unwrap(),
@@ -618,8 +594,6 @@ async fn snapshot(store: &TeamStore, directory: &Directory, team: &Team) -> Stri
         store.get_decision(team.decision_id).await.unwrap(),
         store.list_secrets().await.unwrap(),
         store.secret_value(&team.secret_name).await.unwrap(),
-        store.list_provider_keys().await.unwrap(),
-        store.provider_key("anthropic").await.unwrap(),
         store.list_connections().await.unwrap(),
         store
             .connection(&team.connection_name)
@@ -676,8 +650,7 @@ impl TwoTeams {
             loops: Arc::new(AgentRegistry::new(
                 Models::new(
                     HashMap::from([("test-model".to_string(), test_model())]),
-                    reqwest::Client::new(),
-                    bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+                    bosun_agent::model_url::TeamHttp::new(false).unwrap(),
                 ),
                 HashMap::new(),
             )),
@@ -808,9 +781,8 @@ fn answer_on_other_teams_ids(route: &Route) -> Option<(StatusCode, Option<&'stat
         _ if path.contains("/nodes/{name}") => not_found("node_not_found"),
         _ if path.contains("/mcp/servers/{name}") => not_found("mcp_server_not_found"),
         _ if path.contains("/skills/repos/{repo}") => not_found("repo_not_found"),
-        // A provider such as `anthropic` is not one team's id, and the other
-        // routes name nothing of team A's in their paths. Their answers are
-        // checked for team A's values only.
+        // The other routes name nothing of team A's in their paths. Their
+        // answers are checked for team A's values only.
         _ => None,
     }
 }
@@ -821,8 +793,6 @@ fn answer_on_other_teams_ids(route: &Route) -> Option<(StatusCode, Option<&'stat
 const ADMIN_ROUTES: &[(&str, &str)] = &[
     ("POST", "/teams/{team}/nodes/enrolment"),
     ("DELETE", "/teams/{team}/nodes/{name}"),
-    ("PUT", "/teams/{team}/keys/{provider}"),
-    ("DELETE", "/teams/{team}/keys/{provider}"),
     ("PUT", "/teams/{team}/connections/{name}"),
     ("DELETE", "/teams/{team}/connections/{name}"),
     ("PUT", "/teams/{team}/models/{slot}"),
@@ -832,7 +802,6 @@ const ADMIN_ROUTES: &[(&str, &str)] = &[
 /// The routes that read a team's model setup. Every member may call them,
 /// and no answer carries a key.
 const MODEL_SETUP_READS: &[&str] = &[
-    "/teams/{team}/keys",
     "/teams/{team}/connections",
     "/teams/{team}/models",
     "/teams/{team}/personas",
@@ -1023,12 +992,10 @@ async fn a_member_who_is_not_an_admin_reads_the_model_setup_but_changes_nothing(
         let path = fill(route.path, a, a);
         let (status, answer) = call(two.addr, route, &path, Some(&cookie_b), &Value::Null).await;
         assert_eq!(status, StatusCode::OK, "GET {path}: {answer}");
-        for key in [&a.key, &a.connection_key] {
-            assert!(
-                !answer.contains(key.as_str()),
-                "GET {path} answered a key: {answer}"
-            );
-        }
+        assert!(
+            !answer.contains(a.connection_key.as_str()),
+            "GET {path} answered a key: {answer}"
+        );
     }
     let (_, connections) = call(
         two.addr,

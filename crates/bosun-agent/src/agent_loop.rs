@@ -446,7 +446,7 @@ async fn record_model_call(
             &turn.slot,
             turn.provider.model(),
             turn.provider.name(),
-            turn.route.connection(),
+            Some(turn.route.connection.as_str()),
             kind,
             Some(tokens.input),
             tokens.cached_input,
@@ -1620,12 +1620,8 @@ fn status_changes(
         .collect()
 }
 
-/// The code of the error a turn reports when the team has no key for the
-/// model's provider; the API's error for the same failure has this code too.
-pub const PROVIDER_KEY_MISSING: &str = "provider_key_missing";
-
-/// The code of the error a turn reports when the session's slot has neither
-/// a team model nor a default; the API's error has this code too.
+/// The code of the error a turn reports when the team has no team model for
+/// the session's slot; the API's error has this code too.
 pub const MODEL_NOT_SET_UP: &str = "model_not_set_up";
 
 /// The code of the error a turn reports when a team connection's base URL is
@@ -1651,16 +1647,10 @@ impl NotReady {
     }
 }
 
-/// The reason in `error`, from a call of `slot`, that a team admin fixes in
-/// Setup, or `error` itself when it is another failure.
-fn not_ready(error: ConnectError, slot: &str) -> Result<NotReady, ConnectError> {
+/// The reason in `error` that a team admin fixes in Setup, or `error` itself
+/// when it is another failure.
+fn not_ready(error: ConnectError) -> Result<NotReady, ConnectError> {
     match error {
-        ConnectError::NoKey { provider } => Ok(NotReady {
-            code: PROVIDER_KEY_MISSING,
-            text: format!(
-                "Model {slot} uses {provider}, and this team has no key for it. A team admin can add one in Setup, Models."
-            ),
-        }),
         ConnectError::NotSetUp { slot } => Ok(NotReady {
             code: MODEL_NOT_SET_UP,
             text: format!(
@@ -1672,15 +1662,11 @@ fn not_ready(error: ConnectError, slot: &str) -> Result<NotReady, ConnectError> 
     }
 }
 
-/// `error` as it may be logged for a call along `route`. A team
-/// connection's URL path is the team's, and a reqwest error shows it, so for
-/// a team call only the refusal's reason, or the host and the kind of
-/// failure, is logged.
+/// `error` as it may be logged for a call along `route`. A connection's URL
+/// path is the team's, and a reqwest error shows it, so only the refusal's
+/// reason, or the host and the kind of failure, is logged.
 fn loggable_error(error: &(dyn std::error::Error + 'static), route: &Route) -> String {
-    let Route::Connection { host, .. } = route else {
-        return error.display_chain();
-    };
-    let host = host.as_deref().unwrap_or("the public API");
+    let host = route.host.as_deref().unwrap_or("the public API");
     if let Some(reason) = refusal_in(error) {
         return format!("the request to {host} was refused: {reason}");
     }
@@ -1862,7 +1848,7 @@ async fn run_turn_inner(
             let turn = match deps.turn_model(&session.model).await {
                 Ok(turn) => turn,
                 Err(error) => {
-                    return Ok(TurnOutcome::NotReady(not_ready(error, &session.model)?));
+                    return Ok(TurnOutcome::NotReady(not_ready(error)?));
                 }
             };
             let messages: Vec<Message> = maybe_compact(
@@ -1988,11 +1974,10 @@ async fn run_turn_inner(
                     );
                     // The team client's resolver refuses a name that has come
                     // to resolve to a private address; the team fixes that.
-                    if let (Some(connection), Some(reason)) =
-                        (turn.route.connection(), refusal_in(error.as_ref()))
-                    {
+                    if let Some(reason) = refusal_in(error.as_ref()) {
                         return Ok(TurnOutcome::NotReady(NotReady::refused(
-                            connection, &reason,
+                            &turn.route.connection,
+                            &reason,
                         )));
                     }
                     return Ok(TurnOutcome::Failed);
@@ -2627,11 +2612,6 @@ async fn run_turn_inner(
                         Ok(()) => {}
                         Err(ConnectError::ModelNotConfigured { .. }) => {
                             anyhow::bail!("no provider for model {}", persona.model);
-                        }
-                        Err(ConnectError::NoKey { provider }) => {
-                            anyhow::bail!(
-                                "the team has no key for {provider}, the provider of persona {persona_name}'s model; a team admin can add one in Setup, Models"
-                            );
                         }
                         Err(ConnectError::NotSetUp { slot }) => {
                             anyhow::bail!(
@@ -4019,7 +3999,7 @@ async fn refresh_summary(
         Ok(turn) => turn,
         // The turn that needed the model already told the user.
         Err(error) => {
-            let reason = not_ready(error, &session.model)?;
+            let reason = not_ready(error)?;
             debug!(
                 session_id = %session_id,
                 code = %reason.code,
@@ -21933,27 +21913,20 @@ mod tests {
         (server, keys)
     }
 
-    /// Deps whose `mock-model` is an Anthropic model served by `server`, so
-    /// each call reads the team's key.
-    fn deps_with_catalogue(store: &TeamStore, server: &FakeProvider) -> LoopDeps {
+    /// Deps whose slots are `mock-model` and `bare`, each without budgets.
+    /// Team connections may reach loopback only with `allow_private`.
+    fn deps_with_slots(store: &TeamStore, allow_private: bool) -> LoopDeps {
+        let slot = bosun_common::config::ModelSlot {
+            description: String::new(),
+            max_output_tokens: None,
+            thinking_budget_tokens: None,
+        };
         let models = Models::new(
-            HashMap::from([(
-                "mock-model".to_string(),
-                bosun_common::config::ModelSlot {
-                    description: String::new(),
-                    default: Some(bosun_common::config::ModelDefault {
-                        provider: "anthropic".into(),
-                        name: "claude-test".into(),
-                        base_url: Some(server.url()),
-                        price_input_per_mtok: 0.0,
-                        price_output_per_mtok: 0.0,
-                    }),
-                    max_output_tokens: None,
-                    thinking_budget_tokens: None,
-                },
-            )]),
-            reqwest::Client::new(),
-            crate::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+            HashMap::from([
+                ("mock-model".to_string(), slot.clone()),
+                ("bare".to_string(), slot),
+            ]),
+            crate::model_url::TeamHttp::new(allow_private).unwrap(),
         );
         LoopDeps {
             models,
@@ -21967,7 +21940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_refuses_a_child_whose_model_the_team_has_no_key_for() {
+    async fn spawn_refuses_a_child_whose_model_is_not_set_up() {
         let answer = Arc::new(AtomicUsize::new(0));
         let server = FakeProvider::start(move |_| {
             if answer.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -22016,41 +21989,15 @@ mod tests {
             .create_session(&session("s-spawn-no-key"), TEST_USER)
             .await
             .unwrap();
-        store
-            .set_provider_key("anthropic", "Main", "sk-parent", TEST_USER, 0)
-            .await
-            .unwrap();
-        let mut catalogue = HashMap::new();
-        for (name, provider) in [("mock-model", "anthropic"), ("child-model", "openai")] {
-            catalogue.insert(
-                name.to_string(),
-                bosun_common::config::ModelSlot {
-                    description: String::new(),
-                    default: Some(bosun_common::config::ModelDefault {
-                        provider: provider.into(),
-                        name: "m".into(),
-                        base_url: Some(server.url()),
-                        price_input_per_mtok: 0.0,
-                        price_output_per_mtok: 0.0,
-                    }),
-                    max_output_tokens: None,
-                    thinking_budget_tokens: None,
-                },
-            );
-        }
+        map_slot(&store, "mock-model", &server.url(), "sk-parent").await;
         let spawner = Arc::new(FakeSpawner::ok("child-1"));
         let deps = LoopDeps {
-            models: Models::new(
-                catalogue,
-                reqwest::Client::new(),
-                crate::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
-            ),
             personas: HashMap::from([(
                 "coder".to_string(),
-                persona("child-model", Permission::ReadWrite),
+                persona("bare", Permission::ReadWrite),
             )]),
             spawner: Some(spawner.clone()),
-            ..deps_with_catalogue(&store, &server)
+            ..deps_with_slots(&store, true)
         };
         let handle = spawn_loop("s-spawn-no-key".into(), Arc::new(deps));
         handle.send(LoopEvent::Wake);
@@ -22098,46 +22045,45 @@ mod tests {
         );
         for (store, key, user) in [(&*a, "sk-team-a", TEST_USER), (&b, "sk-team-b", "user-b")] {
             store.create_session(&session("s"), user).await.unwrap();
-            store
-                .set_provider_key("anthropic", "Main", key, TEST_USER, 0)
-                .await
-                .unwrap();
-            let handle = spawn_loop("s".into(), Arc::new(deps_with_catalogue(store, &server)));
+            map_slot(store, "mock-model", &server.url(), key).await;
+            let handle = spawn_loop("s".into(), Arc::new(deps_with_slots(store, true)));
             handle.send(LoopEvent::Wake);
             wait_for_input(store, "s").await;
         }
 
         assert_eq!(*keys.lock().unwrap(), ["sk-team-a", "sk-team-b"]);
-        // Each call is recorded for the tree's user, under the provider.
-        for (store, user) in [(&*a, TEST_USER), (&b, "user-b")] {
-            let key = &store.list_provider_keys().await.unwrap()[0];
-            assert_eq!(key.users, [user]);
-            assert!(key.last_used_at_secs.is_some());
+        for store in [&*a, &b] {
+            assert!(
+                store.list_connections().await.unwrap()[0]
+                    .last_used_at_secs
+                    .is_some()
+            );
             let calls = store.model_calls("s").await.unwrap();
-            assert!(calls.iter().all(|call| call.provider == "anthropic"));
+            assert!(
+                calls
+                    .iter()
+                    .all(|call| call.connection.as_deref() == Some("work"))
+            );
         }
     }
 
     #[tokio::test]
-    async fn a_key_deleted_between_two_turns_is_not_used_by_the_second() {
+    async fn a_team_model_removed_between_two_turns_is_not_used_by_the_second() {
         let (server, keys) = key_recording_server().await;
         let store = test_store().await;
         store
             .create_session(&session("s-deleted-key"), TEST_USER)
             .await
             .unwrap();
-        store
-            .set_provider_key("anthropic", "Main", "sk-first", TEST_USER, 0)
-            .await
-            .unwrap();
+        map_slot(&store, "mock-model", &server.url(), "sk-first").await;
         let handle = spawn_loop(
             "s-deleted-key".into(),
-            Arc::new(deps_with_catalogue(&store, &server)),
+            Arc::new(deps_with_slots(&store, true)),
         );
         handle.send(LoopEvent::Wake);
         wait_for_input(&store, "s-deleted-key").await;
 
-        store.delete_provider_key("anthropic").await.unwrap();
+        store.delete_team_model("mock-model").await.unwrap();
         store
             .append_message(
                 "s-deleted-key",
@@ -22149,7 +22095,7 @@ mod tests {
             .await
             .unwrap();
         handle.send(LoopEvent::Wake);
-        wait_for("the turn to report the missing key", || {
+        wait_for("the turn to report the slot", || {
             let store = store.clone();
             async move { !error_events(&store, "s-deleted-key").await.is_empty() }
         })
@@ -22159,63 +22105,9 @@ mod tests {
         assert_eq!(*keys.lock().unwrap(), ["sk-first"]);
     }
 
-    #[tokio::test]
-    async fn a_turn_without_a_key_ends_with_an_error_event_and_waits_for_input() {
-        let (server, keys) = key_recording_server().await;
-        let store = test_store().await;
-        store
-            .create_session(&session("s-no-key"), TEST_USER)
-            .await
-            .unwrap();
-        let handle = spawn_loop(
-            "s-no-key".into(),
-            Arc::new(deps_with_catalogue(&store, &server)),
-        );
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the turn to report the missing key", || {
-            let store = store.clone();
-            async move { !error_events(&store, "s-no-key").await.is_empty() }
-        })
-        .await;
-        wait_for_input(&store, "s-no-key").await;
-
-        assert_eq!(
-            error_events(&store, "s-no-key").await,
-            [format!(
-                "Model {} uses anthropic, and this team has no key for it. A team admin can add one in Setup, Models.",
-                session("s-no-key").model
-            )]
-        );
-        assert!(keys.lock().unwrap().is_empty());
-        assert!(store.model_calls("s-no-key").await.unwrap().is_empty());
-    }
-
-    /// Deps whose slot `mock-model` goes by default to `server`, like
-    /// `deps_with_catalogue`, and whose slot `bare` has no default. Team
-    /// connections may reach loopback only with `allow_private`.
-    fn deps_with_slots(store: &TeamStore, server: &FakeProvider, allow_private: bool) -> LoopDeps {
-        let mut deps = deps_with_catalogue(store, server);
-        let default = deps.models.slot("mock-model").unwrap().clone();
-        let bare = bosun_common::config::ModelSlot {
-            default: None,
-            ..default.clone()
-        };
-        deps.models = Models::new(
-            HashMap::from([
-                ("mock-model".to_string(), default),
-                ("bare".to_string(), bare),
-            ]),
-            reqwest::Client::new(),
-            crate::model_url::TeamHttp::new(&reqwest::Client::new(), allow_private).unwrap(),
-        );
-        deps
-    }
-
     /// Maps `slot` of `store`'s team to an Anthropic connection `work` at
-    /// `base_url` with key `sk-work`, sending model `claude-team`, without
-    /// prices.
-    async fn map_slot(store: &TeamStore, slot: &str, base_url: &str) {
+    /// `base_url` with `key`, sending model `claude-team`, without prices.
+    async fn map_slot(store: &TeamStore, slot: &str, base_url: &str, key: &str) {
         store
             .set_connection(
                 "work",
@@ -22223,7 +22115,7 @@ mod tests {
                     kind: "anthropic",
                     base_url,
                     label: "Work",
-                    key: Some("sk-work"),
+                    key: Some(key),
                 },
                 TEST_USER,
                 0,
@@ -22280,15 +22172,8 @@ mod tests {
             .create_session(&session("s-team"), TEST_USER)
             .await
             .unwrap();
-        store
-            .set_provider_key("anthropic", "Main", "sk-default", TEST_USER, 0)
-            .await
-            .unwrap();
-        map_slot(&store, "mock-model", &server.url()).await;
-        let handle = spawn_loop(
-            "s-team".into(),
-            Arc::new(deps_with_slots(&store, &server, true)),
-        );
+        map_slot(&store, "mock-model", &server.url(), "sk-work").await;
+        let handle = spawn_loop("s-team".into(), Arc::new(deps_with_slots(&store, true)));
         handle.send(LoopEvent::Wake);
         wait_for_input(&store, "s-team").await;
 
@@ -22304,43 +22189,16 @@ mod tests {
                 .last_used_at_secs
                 .is_some()
         );
-        assert_eq!(
-            store.list_provider_keys().await.unwrap()[0].last_used_at_secs,
-            None
-        );
-
-        store.delete_team_model("mock-model").await.unwrap();
-        say_again(&store, "s-team").await;
-        handle.send(LoopEvent::Wake);
-        wait_for("the second call", || {
-            let store = store.clone();
-            async move { store.model_calls("s-team").await.unwrap().len() == 2 }
-        })
-        .await;
-
-        assert_eq!(*keys.lock().unwrap(), ["sk-work", "sk-default"]);
-        let call = &store.model_calls("s-team").await.unwrap()[1];
-        assert_eq!(call.model_name.as_deref(), Some("claude-test"));
-        assert_eq!(call.connection, None);
-        assert_eq!(call.cost, Some(0.0));
         handle.stop();
     }
 
     #[tokio::test]
     async fn a_turn_on_a_slot_that_is_not_set_up_names_the_slot_and_waits_for_input() {
-        let (server, keys) = key_recording_server().await;
         let store = test_store().await;
         let mut bare = session("s-bare");
         bare.model = "bare".into();
         store.create_session(&bare, TEST_USER).await.unwrap();
-        store
-            .set_provider_key("anthropic", "Main", "sk-default", TEST_USER, 0)
-            .await
-            .unwrap();
-        let handle = spawn_loop(
-            "s-bare".into(),
-            Arc::new(deps_with_slots(&store, &server, false)),
-        );
+        let handle = spawn_loop("s-bare".into(), Arc::new(deps_with_slots(&store, false)));
         handle.send(LoopEvent::Wake);
         wait_for("the turn to report the slot", || {
             let store = store.clone();
@@ -22357,7 +22215,7 @@ mod tests {
             "{}",
             errors[0].1
         );
-        assert!(keys.lock().unwrap().is_empty());
+        assert!(store.model_calls("s-bare").await.unwrap().is_empty());
         handle.stop();
     }
 
@@ -22376,11 +22234,8 @@ mod tests {
             format!("https://127.0.0.1:{port}"),
             format!("https://localhost:{port}"),
         ] {
-            map_slot(&store, "mock-model", &base_url).await;
-            let handle = spawn_loop(
-                "s-private".into(),
-                Arc::new(deps_with_slots(&store, &server, false)),
-            );
+            map_slot(&store, "mock-model", &base_url, "sk-work").await;
+            let handle = spawn_loop("s-private".into(), Arc::new(deps_with_slots(&store, false)));
             say_again(&store, "s-private").await;
             let before = error_codes(&store, "s-private").await.len();
             handle.send(LoopEvent::Wake);
@@ -22422,12 +22277,10 @@ mod tests {
             &store,
             "mock-model",
             &format!("https://localhost:{port}/{marker}"),
+            "sk-work",
         )
         .await;
-        let handle = spawn_loop(
-            "s-logged".into(),
-            Arc::new(deps_with_slots(&store, &server, false)),
-        );
+        let handle = spawn_loop("s-logged".into(), Arc::new(deps_with_slots(&store, false)));
         handle.send(LoopEvent::Wake);
         wait_for("the turn to report the refusal", || {
             let store = store.clone();
@@ -22448,8 +22301,8 @@ mod tests {
 
     #[test]
     fn a_team_calls_error_is_logged_without_its_url() {
-        let route = Route::Connection {
-            name: "work".into(),
+        let route = Route {
+            connection: "work".into(),
             host: Some("models.example".into()),
         };
         let refused = anyhow::Error::new(crate::model_url::ModelUrlRefused::RefusedAddress)
@@ -22474,6 +22327,5 @@ mod tests {
                 "models.example answered 500",
             ]
         );
-        assert!(loggable_error(failed.as_ref(), &Route::Default).contains("/secret/path"));
     }
 }

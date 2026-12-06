@@ -938,8 +938,8 @@ pub enum ItemBody {
     Decision {
         decision: Decision,
     },
-    /// A failure the member's loop reported, such as a turn with no key for
-    /// its model's provider. `code` is the event's code.
+    /// A failure the member's loop reported, such as a turn on a slot that
+    /// is not set up. `code` is the event's code.
     Error {
         code: String,
         text: String,
@@ -3992,8 +3992,8 @@ mod tests {
             "root",
             &Event::Error {
                 at_ms: Some(5),
-                code: "provider_key_missing".into(),
-                text: "This team has no key for anthropic.".into(),
+                code: "model_not_set_up".into(),
+                text: "Model flash is not set up for this team.".into(),
             },
         );
 
@@ -4003,8 +4003,8 @@ mod tests {
         assert_eq!(
             item.body,
             ItemBody::Error {
-                code: "provider_key_missing".into(),
-                text: "This team has no key for anthropic.".into(),
+                code: "model_not_set_up".into(),
+                text: "Model flash is not set up for this team.".into(),
             }
         );
     }

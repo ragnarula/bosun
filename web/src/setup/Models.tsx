@@ -2,36 +2,31 @@ import { useRef, useState, type FormEvent } from "react";
 import { useAccount } from "../account/account";
 import type {
   ConnectionInfo,
-  ProviderKeys,
   SetTeamModelRequest,
   TeamModelSlot,
 } from "../api/types";
 import { useApi } from "../platform/context";
+import { CONNECTIONS } from "./fixedInSetup";
 import { useFocusFirstControl, useFocusOnClose } from "./formFocus";
-import { hostText } from "./hostText";
-import { Keys } from "./Keys";
 import styles from "./Setup.module.css";
+import { SectionLink } from "./SetupLink";
 import { useAction } from "./useAction";
 
-/** The models agents name, one row per slot: where its calls go now and,
- * for a slot that cannot run, why. An administrator changes where a slot
- * goes, and adds the keys its default needs. */
+/** The models agents name, one row per slot: where its calls go, or that it
+ * cannot run. An administrator changes where a slot goes. */
 export function Models({
   slots,
   connections,
-  keys,
   reload,
 }: {
   slots: TeamModelSlot[] | undefined;
   connections: ConnectionInfo[] | undefined;
-  keys: ProviderKeys | undefined;
   reload: () => void;
 }) {
   const api = useApi();
   const { team } = useAccount();
   const { busy, error, run } = useAction(reload);
   const [editing, setEditing] = useState<string>();
-  const [editingKey, setEditingKey] = useState<string>();
   const admin = team.role === "admin";
   const changeButtons = useRef(new Map<string, HTMLButtonElement>());
   useFocusOnClose(editing, busy !== undefined, (slot) =>
@@ -40,10 +35,6 @@ export function Models({
 
   async function save(slot: TeamModelSlot, choice: SetTeamModelRequest | null) {
     const path = `/models/${encodeURIComponent(slot.slot)}`;
-    if (choice === null && !slot.team_model) {
-      setEditing(undefined);
-      return;
-    }
     const saved = await run(`Change ${slot.slot}`, () =>
       choice === null ? api.delete(path) : api.put(path, choice),
     );
@@ -58,8 +49,8 @@ export function Models({
             Models
           </h2>
           <p className={styles.lead}>
-            Agents name a model. Each model runs on its default, or on a
-            connection the team chooses.
+            Agents name a model. Each model runs on a connection the team
+            chooses.
             {!admin && " Only a team administrator can change them."}
           </p>
         </div>
@@ -73,90 +64,55 @@ export function Models({
         {slots?.length === 0 && (
           <li className={styles.empty}>No models are configured</li>
         )}
-        {slots?.map((slot) => {
-          const provider = slot.default?.provider;
-          return (
-            <li key={slot.slot} className={styles.row}>
-              <b className={styles.name}>{slot.slot}</b>
-              {slot.description && (
-                <span className={styles.detail}>{slot.description}</span>
-              )}
-              {slot.state !== "not_set_up" && (
-                <span className={styles.note}>{whereText(slot)}</span>
-              )}
-              {slot.state === "default_without_key" && (
-                <p className={styles.rowError}>
-                  Cannot run: the team has no {provider} key.
-                </p>
-              )}
-              {slot.state === "not_set_up" && (
-                <p className={styles.rowError}>
-                  Cannot run: it has no default.{" "}
-                  {admin
-                    ? "Choose a connection for it."
-                    : "Ask a team administrator to choose a connection."}
-                </p>
-              )}
-              {admin && slot.state === "default_without_key" && provider && (
-                <button
-                  type="button"
-                  className={styles.button}
-                  disabled={busy !== undefined}
-                  onClick={() => setEditingKey(provider)}
-                >
-                  Add {provider} key
-                </button>
-              )}
-              {admin && (
-                <button
-                  type="button"
-                  ref={(button) => {
-                    if (button) changeButtons.current.set(slot.slot, button);
-                    else changeButtons.current.delete(slot.slot);
-                  }}
-                  className={styles.button}
-                  disabled={busy !== undefined}
-                  aria-expanded={editing === slot.slot}
-                  onClick={() =>
-                    setEditing(editing === slot.slot ? undefined : slot.slot)
-                  }
-                >
-                  Change
-                </button>
-              )}
-              {editing === slot.slot && (
-                <ModelForm
-                  slot={slot}
-                  connections={connections ?? []}
-                  busy={busy !== undefined}
-                  onSave={(choice) => void save(slot, choice)}
-                />
-              )}
-            </li>
-          );
-        })}
+        {slots?.map((slot) => (
+          <li key={slot.slot} className={styles.row}>
+            <b className={styles.name}>{slot.slot}</b>
+            {slot.description && (
+              <span className={styles.detail}>{slot.description}</span>
+            )}
+            {slot.team_model && (
+              <span className={styles.note}>
+                {slot.team_model.model_name} via {slot.team_model.connection}
+              </span>
+            )}
+            {slot.state === "not_set_up" && (
+              <p className={styles.rowError}>
+                Cannot run: it has no connection.{" "}
+                {admin
+                  ? "Choose a connection for it."
+                  : "Ask a team administrator to choose a connection."}
+              </p>
+            )}
+            {admin && (
+              <button
+                type="button"
+                ref={(button) => {
+                  if (button) changeButtons.current.set(slot.slot, button);
+                  else changeButtons.current.delete(slot.slot);
+                }}
+                className={styles.button}
+                disabled={busy !== undefined}
+                aria-expanded={editing === slot.slot}
+                onClick={() =>
+                  setEditing(editing === slot.slot ? undefined : slot.slot)
+                }
+              >
+                Change
+              </button>
+            )}
+            {editing === slot.slot && (
+              <ModelForm
+                slot={slot}
+                connections={connections ?? []}
+                busy={busy !== undefined}
+                onSave={(choice) => void save(slot, choice)}
+              />
+            )}
+          </li>
+        ))}
       </ul>
-      <Keys
-        keys={keys}
-        reload={reload}
-        editing={editingKey}
-        onEdit={setEditingKey}
-      />
     </section>
   );
-}
-
-/** Where `slot`'s calls go now: the team model's name and connection, or
- * the default's name and host. */
-function whereText(slot: TeamModelSlot): string {
-  if (slot.team_model) {
-    return `${slot.team_model.model_name} via ${slot.team_model.connection} · team connection`;
-  }
-  if (slot.default) {
-    const host = hostText(slot.default.base_url, slot.default.provider);
-    return `${slot.default.name} at ${host} · default`;
-  }
-  return "";
 }
 
 /** A number field's value: undefined when empty, NaN when not a number. */
@@ -176,9 +132,9 @@ function text(value: number | null | undefined): string {
   return value == null ? "" : String(value);
 }
 
-/** The form that sends `slot` to its default, which `onSave` gets as null,
- * or to one of `connections` with a model name and optional prices and
- * budgets. */
+/** The form that sends `slot` to one of `connections` with a model name and
+ * optional prices and budgets, or removes its mapping, which `onSave` gets
+ * as null. */
 function ModelForm({
   slot,
   connections,
@@ -191,7 +147,6 @@ function ModelForm({
   onSave: (choice: SetTeamModelRequest | null) => void;
 }) {
   const stored = slot.team_model;
-  const [useDefault, setUseDefault] = useState(!stored && slot.default != null);
   const [chosen, setConnection] = useState(stored?.connection ?? "");
   const connection = chosen || connections[0]?.name || "";
   const form = useRef<HTMLFormElement>(null);
@@ -231,7 +186,7 @@ function ModelForm({
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    onSave(useDefault ? null : choice);
+    onSave(choice);
   }
 
   return (
@@ -241,28 +196,13 @@ function ModelForm({
       className={`${styles.form} ${styles.rowForm}`}
       onSubmit={submit}
     >
-      {slot.default && (
-        <div role="group" aria-label="Where" className={styles.segments}>
-          <button
-            type="button"
-            aria-pressed={useDefault}
-            onClick={() => setUseDefault(true)}
-          >
-            Use the default
-          </button>
-          <button
-            type="button"
-            aria-pressed={!useDefault}
-            onClick={() => setUseDefault(false)}
-          >
-            Use a connection
-          </button>
-        </div>
+      {connections.length === 0 && (
+        <p className={styles.note}>
+          Add a connection under Connections first.
+          <SectionLink section={CONNECTIONS} />
+        </p>
       )}
-      {!useDefault && connections.length === 0 && (
-        <p className={styles.note}>Add a connection under Connections first.</p>
-      )}
-      {!useDefault && connections.length > 0 && (
+      {connections.length > 0 && (
         <>
           <div role="group" aria-label="Connection" className={styles.segments}>
             {connections.map((each) => (
@@ -340,14 +280,14 @@ function ModelForm({
       <button
         type="submit"
         className={styles.primary}
-        disabled={busy || (!useDefault && !valid)}
+        disabled={busy || !valid}
       >
         Save
       </button>
-      {!slot.default && stored && (
+      {stored && (
         <>
           <p className={styles.note}>
-            Without the mapping, {slot.slot} has no default and does not run.
+            Without the mapping, {slot.slot} does not run.
           </p>
           <button
             type="button"

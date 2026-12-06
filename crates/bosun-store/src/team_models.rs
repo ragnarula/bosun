@@ -67,7 +67,7 @@ impl fmt::Debug for Connection {
 }
 
 /// A team's choice for one slot. A price of None is unknown; a budget of
-/// None comes from the slot's default.
+/// None comes from the slot's entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TeamModel {
     pub slot: String,

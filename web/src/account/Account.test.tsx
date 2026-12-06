@@ -219,7 +219,6 @@ describe("the account menu", () => {
       if (call.path === "/auth/signout") {
         return new Response(null, { status: 204 });
       }
-      if (call.path === "/keys") return json({ providers: [], keys: [] });
       return json([]);
     });
   }

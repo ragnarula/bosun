@@ -11,17 +11,11 @@ master_key = "env:BOSUN_MASTER_KEY"
 public_url = "http://127.0.0.1:8091"
 default_persona = "lead"
 
-# DeepSeek through the Vercel AI Gateway's OpenAI-compatible API. Add the
-# gateway key for openai in Setup, Models, Keys for the defaults.
+# The model slots personas name. Each team maps each slot to one of its own
+# connections in Setup, Connections and Setup, Models.
 [models.flash]
-provider = "openai"
-name = "deepseek/deepseek-v4.1-flash"
-base_url = "https://ai-gateway.vercel.sh/v1"
-price_input_per_mtok = 0.30
-price_output_per_mtok = 1.20
+description = "For most work."
 
-# A slot with no default. It runs only for a team that maps it to one of its
-# own connections in Setup, Models.
 [models.deep]
 description = "For hard problems, on a model the team chooses."
 

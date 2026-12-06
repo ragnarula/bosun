@@ -16,7 +16,7 @@ describe("Summary", () => {
             model: "opus",
             permission: "read_write",
             default: true,
-            state: "default",
+            state: "team_model",
           },
         ]}
         repos={[

@@ -4,7 +4,6 @@ import {
   useConnections,
   useMcpServers,
   usePersonas,
-  useProviderKeys,
   useSecrets,
   useSkillRepos,
   useTeamModels,
@@ -28,7 +27,6 @@ export function SetupScreen() {
   const repos = useSkillRepos();
   const servers = useMcpServers();
   const secrets = useSecrets();
-  const keys = useProviderKeys();
   const { hash } = useLocation();
   // A link to a section, such as an error's link to Setup, Models, names
   // the section's heading in the hash. The router does not scroll to it.
@@ -41,12 +39,11 @@ export function SetupScreen() {
   }, [hash]);
   const models = useTeamModels();
   const connections = useConnections();
-  // A change to a connection or a key can change a model's state, and a
-  // change to a model changes which connections are in use.
+  // A change to a connection can change a model's state, and a change to a
+  // model changes which connections are in use.
   function reloadModels() {
     models.reload();
     connections.reload();
-    keys.reload();
   }
   return (
     <Screen title="Setup">
@@ -69,7 +66,6 @@ export function SetupScreen() {
       <Models
         slots={models.data}
         connections={connections.data}
-        keys={keys.data}
         reload={reloadModels}
       />
       <Connections connections={connections.data} reload={reloadModels} />

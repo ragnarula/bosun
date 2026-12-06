@@ -73,17 +73,33 @@ async fn test_client(ca_path: &Path, database: &MigratedDatabase) -> reqwest::Cl
         .unwrap()
 }
 
-/// Adds the team's key for the test model's provider, which a session needs
-/// before it is created.
-async fn add_model_key(client: &reqwest::Client, team_url: &str) {
-    client
-        .put(format!("{team_url}/keys/openai"))
-        .json(&serde_json::json!({ "label": "e2e", "value": "x" }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+/// Maps the team's slot `test` to a connection at an address nothing
+/// answers on, which a session needs before it is created.
+async fn map_test_model(client: &reqwest::Client, team_url: &str) {
+    for (path, body) in [
+        (
+            "connections/e2e",
+            serde_json::json!({
+                "kind": "openai",
+                "base_url": "http://127.0.0.1:1",
+                "label": "e2e",
+                "key": "x",
+            }),
+        ),
+        (
+            "models/test",
+            serde_json::json!({ "connection": "e2e", "model_name": "test" }),
+        ),
+    ] {
+        client
+            .put(format!("{team_url}/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -130,11 +146,10 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
              tls_cert = \"{}\"\n\
              tls_key = \"{}\"\n\
              default_persona = \"test\"\n\
+             allow_private_model_urls = true\n\
              \n\
              [models.test]\n\
-             provider = \"openai\"\n\
-             name = \"test\"\n\
-             base_url = \"http://127.0.0.1:1\"\n\
+             description = \"test\"\n\
              \n\
              [personas.test]\n\
              model = \"test\"\n\
@@ -200,7 +215,7 @@ async fn clone_drive_and_stop_a_session_end_to_end() {
     )
     .await;
 
-    add_model_key(&client, &team_url).await;
+    map_test_model(&client, &team_url).await;
 
     // Clone a session.
     let request = serde_json::json!({
@@ -297,11 +312,10 @@ async fn dev_session_in_existing_directory_end_to_end() {
              tls_cert = \"{}\"\n\
              tls_key = \"{}\"\n\
              default_persona = \"test\"\n\
+             allow_private_model_urls = true\n\
              \n\
              [models.test]\n\
-             provider = \"openai\"\n\
-             name = \"test\"\n\
-             base_url = \"http://127.0.0.1:1\"\n\
+             description = \"test\"\n\
              \n\
              [personas.test]\n\
              model = \"test\"\n\
@@ -400,7 +414,7 @@ async fn dev_session_in_existing_directory_end_to_end() {
             .any(|e| e["name"] == "existing" && e["is_repo"] == true)
     );
 
-    add_model_key(&client, &team_url).await;
+    map_test_model(&client, &team_url).await;
 
     // Spawn a dev session in the existing directory.
     let request = serde_json::json!({

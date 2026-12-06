@@ -54,10 +54,9 @@ function signedIn(body: (path: string) => unknown = emptyLists) {
   });
 }
 
-/** No rows for each route: the keys route answers an object, the others a
- * list. */
-function emptyLists(path: string): unknown {
-  return path.endsWith("/keys") ? { providers: [], keys: [] } : [];
+/** No rows for each route. */
+function emptyLists(): unknown {
+  return [];
 }
 
 beforeEach(() => {

@@ -16,7 +16,7 @@ describe("Agents", () => {
             model: "opus",
             permission: "read_write",
             default: true,
-            state: "default",
+            state: "team_model",
           },
           {
             name: "reviewer",
@@ -24,7 +24,7 @@ describe("Agents", () => {
             model: "sonnet",
             permission: "read_only",
             default: false,
-            state: "default",
+            state: "team_model",
           },
         ]}
       />,

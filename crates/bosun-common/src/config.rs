@@ -398,15 +398,13 @@ impl Default for ControlConfig {
 }
 
 /// One `[models.*]` entry: a slot that personas, sessions and model calls
-/// name. It holds no key: each team stores its own key for each provider.
+/// name. Each team maps the slot to one of its own connections.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(try_from = "ModelEntry")]
+#[serde(deny_unknown_fields)]
 pub struct ModelSlot {
     /// What the slot is for, shown to the user.
+    #[serde(default)]
     pub description: String,
-    /// Where the slot's calls go when the team maps nothing. None means
-    /// only a team mapping makes the slot usable.
-    pub default: Option<ModelDefault>,
     /// Maximum output tokens per completion, counting reasoning tokens where
     /// the provider reports them. Defaults to 32768 so reasoning models keep
     /// room to think and still reply; lower it to bound a model's spend.
@@ -415,73 +413,6 @@ pub struct ModelSlot {
     /// as `thinking.budget_tokens`; clamped below the output budget so a
     /// reply always has room. Other providers ignore it.
     pub thinking_budget_tokens: Option<u32>,
-}
-
-/// The operator's endpoint and model for a slot.
-#[derive(Debug, Clone)]
-pub struct ModelDefault {
-    pub provider: String, // "anthropic" or "openai"
-    pub name: String,
-    pub base_url: Option<String>,
-    pub price_input_per_mtok: f64,
-    pub price_output_per_mtok: f64,
-}
-
-/// A `[models.*]` entry as `serve.toml` writes it. `api_key` is read only
-/// so that boot can refuse it: an operator's key left in the file must not
-/// look as if it were in use.
-#[derive(Deserialize)]
-struct ModelEntry {
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    base_url: Option<String>,
-    #[serde(default)]
-    api_key: Option<toml::Value>,
-    #[serde(default)]
-    price_input_per_mtok: f64,
-    #[serde(default)]
-    price_output_per_mtok: f64,
-    #[serde(default)]
-    max_output_tokens: Option<u32>,
-    #[serde(default)]
-    thinking_budget_tokens: Option<u32>,
-}
-
-impl TryFrom<ModelEntry> for ModelSlot {
-    type Error = String;
-
-    fn try_from(entry: ModelEntry) -> Result<Self, String> {
-        if entry.api_key.is_some() {
-            return Err(
-                "api_key is no longer used: remove it from this model. Each team \
-                 adds its own model key in Setup, Models"
-                    .to_string(),
-            );
-        }
-        let default = match (entry.provider, entry.name) {
-            (Some(provider), Some(name)) => Some(ModelDefault {
-                provider,
-                name,
-                base_url: entry.base_url,
-                price_input_per_mtok: entry.price_input_per_mtok,
-                price_output_per_mtok: entry.price_output_per_mtok,
-            }),
-            (None, None) => None,
-            (Some(_), None) => return Err("provider is set without name".to_string()),
-            (None, Some(_)) => return Err("name is set without provider".to_string()),
-        };
-        Ok(ModelSlot {
-            description: entry.description,
-            default,
-            max_output_tokens: entry.max_output_tokens,
-            thinking_budget_tokens: entry.thinking_budget_tokens,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1079,73 +1010,41 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_sets_api_key_is_refused() {
-        let parsed = toml::from_str::<ControlConfig>(
-            r#"
-            [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
-            api_key = "env:ANTHROPIC_API_KEY"
-            "#,
-        );
-        let error = parsed.unwrap_err().to_string();
-        assert!(error.contains("api_key is no longer used"), "{error}");
-    }
-
-    #[test]
-    fn a_model_with_provider_and_name_has_a_default() {
+    fn a_model_slot_loads_its_description_and_budgets() {
         let config: ControlConfig = toml::from_str(
             r#"
             [models.flash]
             description = "Fast and cheap"
-            provider = "openai"
-            name = "gpt-4o-mini"
-            price_input_per_mtok = 0.15
             max_output_tokens = 8192
-            "#,
-        )
-        .unwrap();
-        let flash = &config.models["flash"];
-        assert_eq!(flash.description, "Fast and cheap");
-        assert_eq!(flash.max_output_tokens, Some(8192));
-        let default = flash.default.as_ref().unwrap();
-        assert_eq!(default.provider, "openai");
-        assert_eq!(default.name, "gpt-4o-mini");
-        assert_eq!(default.price_input_per_mtok, 0.15);
-    }
-
-    #[test]
-    fn a_model_with_neither_provider_nor_name_has_no_default() {
-        let config: ControlConfig = toml::from_str(
-            r#"
-            [models.flash]
-            description = "Fast and cheap"
             thinking_budget_tokens = 4000
             "#,
         )
         .unwrap();
         let flash = &config.models["flash"];
         assert_eq!(flash.description, "Fast and cheap");
+        assert_eq!(flash.max_output_tokens, Some(8192));
         assert_eq!(flash.thinking_budget_tokens, Some(4000));
-        assert!(flash.default.is_none());
     }
 
     #[test]
-    fn a_model_with_only_one_of_provider_and_name_is_refused() {
-        for (field, problem) in [
-            ("provider = \"openai\"", "provider is set without name"),
-            ("name = \"gpt-4o-mini\"", "name is set without provider"),
+    fn a_model_slot_with_an_endpoint_field_is_refused() {
+        for field in [
+            "provider = \"openai\"",
+            "name = \"gpt-4o-mini\"",
+            "base_url = \"https://api.openai.com/v1\"",
+            "price_input_per_mtok = 0.15",
+            "price_output_per_mtok = 0.6",
+            "api_key = \"env:ANTHROPIC_API_KEY\"",
         ] {
-            let error = toml::from_str::<ControlConfig>(&format!("[models.flash]\n{field}\n"))
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(problem), "{error}");
-            assert!(error.contains("[models.flash]"), "{error}");
+            let loaded = toml::from_str::<ControlConfig>(&format!(
+                "[models.flash]\ndescription = \"Fast\"\n{field}\n"
+            ));
+            assert!(loaded.is_err(), "{field} was accepted");
         }
     }
 
     #[test]
-    fn a_persona_on_a_slot_without_a_default_loads() {
+    fn a_persona_on_a_slot_loads() {
         let config: ControlConfig = toml::from_str(
             r#"
             [models.flash]
@@ -1225,13 +1124,10 @@ mod tests {
             r#"
             default_persona = "coder"
             [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
-            base_url = "https://api.anthropic.com"
+            description = "Main"
 
             [models.cheap]
-            provider = "openai"
-            name = "gpt-4o-mini"
+            description = "Cheap"
 
             [personas.coder]
             model = "main"
@@ -1251,15 +1147,8 @@ mod tests {
         assert_eq!(config.personas.len(), 2);
         assert_eq!(config.default_persona.as_deref(), Some("coder"));
 
-        let main = config.models["main"].default.as_ref().unwrap();
-        assert_eq!(main.provider, "anthropic");
-        assert_eq!(main.name, "claude-sonnet-4-5");
-        assert_eq!(main.base_url.as_deref(), Some("https://api.anthropic.com"));
-
-        let cheap = config.models["cheap"].default.as_ref().unwrap();
-        assert_eq!(cheap.provider, "openai");
-        assert_eq!(cheap.name, "gpt-4o-mini");
-        assert_eq!(cheap.base_url, None);
+        assert_eq!(config.models["main"].description, "Main");
+        assert_eq!(config.models["cheap"].description, "Cheap");
 
         let coder = &config.personas["coder"];
         assert_eq!(coder.model, "main");
@@ -1283,8 +1172,7 @@ mod tests {
         let config: ControlConfig = toml::from_str(
             r#"
             [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
+            description = "Main"
 
             [personas.coder]
             model = "main"
@@ -1301,8 +1189,7 @@ mod tests {
             r#"
             default_persona = "coder"
             [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
+            description = "Main"
 
             [personas.coder]
             model = "main"
@@ -1341,8 +1228,7 @@ mod tests {
         let config: ControlConfig = toml::from_str(
             r#"
             [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
+            description = "Main"
 
             [personas.coder]
             model = "main"
@@ -1364,8 +1250,7 @@ mod tests {
             r#"
             default_persona = "ghost"
             [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
+            description = "Main"
 
             [personas.coder]
             model = "main"
@@ -1465,21 +1350,6 @@ mod tests {
         .unwrap();
         config.load_persona_prompts().unwrap();
         assert_eq!(config.personas["coder"].system_prompt, None);
-    }
-
-    #[test]
-    fn model_without_prices_defaults_to_zero() {
-        let config: ControlConfig = toml::from_str(
-            r#"
-            [models.main]
-            provider = "anthropic"
-            name = "claude-sonnet-4-5"
-            "#,
-        )
-        .unwrap();
-        let main = config.models["main"].default.as_ref().unwrap();
-        assert_eq!(main.price_input_per_mtok, 0.0);
-        assert_eq!(main.price_output_per_mtok, 0.0);
     }
 
     #[test]

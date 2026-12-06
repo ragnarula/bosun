@@ -178,8 +178,7 @@ async fn serve(store: &TestStore) -> SocketAddr {
         loops: Arc::new(AgentRegistry::new(
             Models::new(
                 model_slots(),
-                reqwest::Client::new(),
-                bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+                bosun_agent::model_url::TeamHttp::new(false).unwrap(),
             ),
             HashMap::new(),
         )),
@@ -201,15 +200,14 @@ async fn serve(store: &TestStore) -> SocketAddr {
     addr
 }
 
-/// One slot with no default for each Playwright project, so the projects,
-/// which share this control plane, each map their own.
+/// One slot for each Playwright project, so the projects, which share this
+/// control plane, each map their own.
 fn model_slots() -> HashMap<String, ModelSlot> {
     ["phone", "laptop"]
         .into_iter()
         .map(|project| {
             let slot = ModelSlot {
                 description: format!("the {project} check's model"),
-                default: None,
                 max_output_tokens: None,
                 thinking_budget_tokens: None,
             };

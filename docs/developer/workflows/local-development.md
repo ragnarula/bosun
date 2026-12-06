@@ -8,15 +8,14 @@ This guide covers running Bosun locally for development.
 cargo run -p bosun -- serve --config cmd/bosun/settings/serve.toml
 ```
 
-The control plane reads its config from `--config`. See [config.md](../config.md) for the fields. A control plane needs at least one configured model and one persona; set `[models.default]`, `[personas.coder]`, and `default_persona` in the config, for example:
+The control plane reads its config from `--config`. See [config.md](../config.md) for the fields. A control plane needs at least one configured model and one persona; set `[models.main]`, `[personas.coder]`, and `default_persona` in the config, for example:
 
 ```toml
-[models.default]
-provider = "anthropic"
-name = "claude-sonnet-4-5"
+[models.main]
+description = "For most work"
 
 [personas.coder]
-model = "default"
+model = "main"
 permission = "read_write"
 allowed_tools = "*"
 description = "Makes changes directly"
@@ -24,8 +23,9 @@ description = "Makes changes directly"
 default_persona = "coder"
 ```
 
-The config holds no model key. After you sign in, add a key for each provider
-in Setup, Models, under Keys for the defaults.
+The config holds no model endpoint and no key. After you sign in, add a
+connection with its key in Setup, Connections, and choose a connection and a
+model name for each model in Setup, Models.
 
 The control plane serves the web front end at `http://127.0.0.1:8090/`. The
 front end is built into the binary, so a change under `web/` needs a new

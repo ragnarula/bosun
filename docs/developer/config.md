@@ -118,44 +118,32 @@ each browser must turn push notifications on again.
 
 A `[models.<slot>]` entry is a slot, `ModelSlot` in the code. Personas,
 sessions and `model_calls.model` name the slot, such as `flash`. Only the
-operator defines slots. A slot may have a default, `ModelDefault`: the
-endpoint and model the slot's calls go to when the team maps nothing.
+operator defines slots. A slot has no endpoint and no key: each team maps
+each slot to one of its own connections, and a slot runs only for a team that
+maps it.
 
 | Field | Meaning |
 |---|---|
 | `description` | What the slot is for. Setup, Models shows it. Defaults to empty |
-| `provider` | The default's provider: `anthropic` or `openai` |
-| `name` | The default's model name at the provider |
-| `base_url` | The default's API root. Defaults to the provider's public API |
-| `price_input_per_mtok` | The default's cost per million input tokens, used by metering |
-| `price_output_per_mtok` | The default's cost per million output tokens, used by metering |
 | `max_output_tokens` | Output budget per completion, counting reasoning. Defaults to 32768 |
 | `thinking_budget_tokens` | Anthropic thinking budget, kept below the output budget |
 
-`provider` and `name` are set together or not at all. An entry with neither
-has no default, and runs only for a team that maps it. Boot fails, and the
-message names the entry, when an entry sets one of the two without the other,
-when `provider` is not `anthropic` or `openai`, and when an entry still sets
-`api_key`. A persona may name a slot with no default.
+Boot fails, and the message names the field, when an entry sets any other
+field, such as `provider`, `name`, `base_url` or `api_key`.
 
 ```toml
 [models.main]
 description = "For most work"
-provider = "anthropic"
-name = "claude-sonnet-4-5"
-price_input_per_mtok = 3
-price_output_per_mtok = 15
 
-[models.local]
-description = "The team's own model"
+[models.code]
+description = "For code, with room to think"
+max_output_tokens = 32768
 ```
-
-The operator's `base_url` is not checked: the operator chose it.
 
 ### Team connections and team models
 
-A slot entry holds no key. Each team sets up its slots in Setup, Models and
-Setup, Connections, through these routes:
+Each team sets up its slots in Setup, Connections and Setup, Models, through
+these routes:
 
 - A connection belongs to the team: a name, a kind (`anthropic` or
   `openai`), a base URL, a label and a key. The name follows the node-name
@@ -170,14 +158,10 @@ Setup, Connections, through these routes:
   name sent to that endpoint, with optional prices per million tokens and
   optional output and thinking budgets. A budget left empty comes from the
   slot's entry, and then from the built-in default.
-  `GET /api/v1/teams/{team}/models` lists every slot with its default, its
-  team model and its `state`: `team_model`, `default`,
-  `default_without_key` or `not_set_up`. `PUT` on `.../models/{slot}` maps a
-  slot, and `DELETE` puts it back on its default.
+  `GET /api/v1/teams/{team}/models` lists every slot with its team model
+  and its `state`: `team_model` or `not_set_up`. `PUT` on
+  `.../models/{slot}` maps a slot, and `DELETE` removes the mapping.
   `GET /api/v1/teams/{team}/personas` gives each persona its slot's `state`.
-- A team's key for each provider, in Setup, Models, Keys for the defaults,
-  is used for the slots that run on their default. Several slots share one
-  key.
 - Every member reads connections and team models, without keys. Only a team
   admin changes them.
 
@@ -186,17 +170,12 @@ Before every model call, the control plane resolves the slot for the team:
 1. When the team has a team model for the slot, the call goes to its
    connection's base URL with the connection's key and the team model's
    model name.
-2. Otherwise, when the slot has a default, the call goes to the default with
-   the team's key for the default's provider in `provider_keys`. Without that
-   key the call fails with `provider_key_missing`.
-3. A slot with neither a team model nor a default is not set up for the
-   team: `model_not_set_up`.
+2. Otherwise the slot is not set up for the team: `model_not_set_up`.
 
 So a change in Setup applies from the next call. A call through a team model
 that lacks either price records its cost as unknown: `cost` is null, the
 summary of `GET .../sessions/{id}/model-calls` counts such calls in
-`unknown_cost_calls`, and the front end shows the cost as unknown. A call
-through the default uses the default's prices.
+`unknown_cost_calls`, and the front end shows the cost as unknown.
 
 ### Base URL check
 
@@ -211,8 +190,8 @@ their own HTTP client, whose resolver refuses a name that has come to resolve
 to a refused address, and which follows no redirects and uses no proxy.
 
 `allow_private_model_urls = true` allows `http://` and refused addresses, and
-team calls then use the same HTTP client as the operator's defaults, which
-follows redirects and uses the proxy from the environment. User names,
+team calls then use a plain HTTP client, which follows redirects and uses the
+proxy from the environment. User names,
 passwords, queries and fragments are still refused. Set it only for a
 self-hosted installation whose teams you trust: with it, any team admin can
 make the control plane send requests, with the connection's key, to any
@@ -223,8 +202,7 @@ cloud metadata address.
 
 | Code | When |
 |---|---|
-| `provider_key_missing` | The slot runs on its default and the team has no key for the default's provider |
-| `model_not_set_up` | The slot has no team model and no default |
+| `model_not_set_up` | The team has no team model for the slot |
 | `model_url_refused` | A connection's base URL fails the base URL check, when it is saved or at a call. The message gives the reason |
 | `connection_not_found` | A team model or a route names a connection the team does not have |
 | `connection_name_invalid`, `connection_kind_unknown`, `connection_key_invalid` | A connection's name, kind, key or label is not valid |
@@ -234,10 +212,10 @@ cloud metadata address.
 | `team_model_invalid` | A team model's model name, prices or output budget are not valid |
 
 Session creation, forks, decision chats and persona switches fail with
-`provider_key_missing` or `model_not_set_up` before they start anything, and
-the `spawn` tool refuses a child whose slot is not ready for the team.
-A turn that cannot call its model records an error event with one of the
-first three codes, and the session waits for the reader.
+`model_not_set_up` before they start anything, and the `spawn` tool refuses a
+child whose slot is not set up for the team. A turn that cannot call its
+model records an error event with `model_not_set_up` or `model_url_refused`,
+and the session waits for the reader.
 
 ### Personas
 
@@ -414,16 +392,17 @@ machine joins the imported team with the name it had before.
    that owns the tables. `deploy/dev/compose.yaml` and
    `deploy/dev/postgres-init.sql` show one way.
 3. In `serve.toml`, set `database_url`, `database_owner_url`, `public_url`,
-   `master_key` and at least one entry in `identity_providers`. Remove
-   `api_key` from every model entry.
+   `master_key` and at least one entry in `identity_providers`. Remove every
+   field but `description`, `max_output_tokens` and `thinking_budget_tokens`
+   from every model entry.
 4. Before the first boot, run
    `bosun serve --config serve.toml admin import <old store.db>`. It prints
    the sign-in link for the imported team. Running it before the first boot
    keeps the push subscriptions working (see Importing a single-user store).
 5. Start `bosun serve --config serve.toml`.
 6. Open the printed link and sign in. You now own the imported team.
-7. In Setup, Models, under Keys for the defaults, add a key for each model
-   provider.
+7. In Setup, Connections, add a connection with its key for each model
+   endpoint. In Setup, Models, choose a connection for each model.
 8. In Setup, MCP servers, enter again each `bearer_token`, `oauth_client_id`
    or `oauth_client_secret` that the old store held as `env:VAR`. A team's
    credentials are now used exactly as entered, so the control plane does not
@@ -443,11 +422,15 @@ machine joins the imported team with the name it had before.
 
 ## Upgrading to team model connections
 
-An existing `serve.toml` keeps working: an entry with `provider` and `name`
-is a slot with that default, and each team's keys stay its keys for the
-defaults. The migration `0006_team_models.sql` adds the `model_connections`
-and `team_models` tables; boot applies it as it applies every migration (see
-`database_owner_url`). A `model_calls` row from before the upgrade holds the
+Remove every field but `description`, `max_output_tokens` and
+`thinking_budget_tokens` from each `[models.*]` entry in `serve.toml`; boot
+fails while an entry sets `provider`, `name`, `base_url` or a price. The
+migration `0006_team_models.sql` drops the `provider_keys` table, so every
+team key stored there is deleted, and adds the `model_connections` and
+`team_models` tables; boot applies it as it applies every migration (see
+`database_owner_url`). After the upgrade, each team adds a connection with
+its key in Setup, Connections and chooses a connection for each model in
+Setup, Models. A `model_calls` row from before the upgrade holds the
 provider's model name in `model`; a later row holds the slot there and the
 provider's model name in `model_name`. A client that read
 `GET /api/v1/personas` reads `GET /api/v1/teams/{team}/personas` instead.

@@ -4,7 +4,6 @@ import type { ConnectionInfo, SetConnectionRequest } from "../api/types";
 import { useNow } from "../data/useNow";
 import { useApi, usePlatform } from "../platform/context";
 import { useFocusFirstControl, useFocusOnClose } from "./formFocus";
-import { hostText } from "./hostText";
 import { lastUsedText, MINUTE_MS } from "./lastUsed";
 import { RowActions } from "./RowActions";
 import styles from "./Setup.module.css";
@@ -301,4 +300,14 @@ function ConnectionForm({
       </button>
     </form>
   );
+}
+
+/** The host of `baseUrl`. An empty one calls the provider's public API. */
+function hostText(baseUrl: string): string {
+  if (baseUrl === "") return "public API";
+  try {
+    return new URL(baseUrl).host;
+  } catch {
+    return baseUrl;
+  }
 }

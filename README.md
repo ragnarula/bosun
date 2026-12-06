@@ -16,11 +16,11 @@ out to the control plane, so no machine needs an open inbound port.
 Bosun is written in Rust. Sessions run on your control plane, tool calls execute
 on the node the session works on, and you drive sessions through the client API.
 People sign in through an identity provider, and each person works in their own
-team, with the team's own model keys, model connections and machines. The React
+team, with the team's own model connections and machines. The React
 web front end, served by the control plane, has two places. Work starts
 sessions, lists every tree, and opens a session's chat with the lead, its crew,
 its questions, its decisions and its edits. Setup shows the machines, the
-agents, the models with their connections and keys, the skill repositories, the
+agents, the models with their connections, the skill repositories, the
 MCP servers, the secrets and this device's notifications. Over HTTPS it
 installs as an app that opens offline.
 
@@ -38,14 +38,13 @@ Shipped so far:
   operator. Every client route that reads or changes team data is under
   `/api/v1/teams/{team}/`, and the store keeps every team's rows apart with
   row-level security in one Postgres database.
-- **Model keys per team.** Each team adds its own key for each model provider
-  in Setup, Models. Every model call uses the team's key, and no route returns
-  it. Keys and secrets are sealed at rest with a key for each team.
 - **Team model connections.** The operator defines the model slots that
-  agents name, with or without a default endpoint. A team can add its own
-  connections, each a provider kind, a base URL and a key, and map each slot
-  to a connection and a model name in Setup, Models. A team's base URL must
-  reach a public address, unless the operator sets
+  agents name, without an endpoint or a key. Each team adds its own
+  connections in Setup, Connections, each a provider kind, a base URL and a
+  key, and maps each slot to a connection and a model name in Setup, Models.
+  Every model call uses the team's connection, and no route returns its key.
+  Keys and secrets are sealed at rest with a key for each team. A team's base
+  URL must reach a public address, unless the operator sets
   `allow_private_model_urls`. A call through a team model without prices has
   an unknown cost.
 - **Machines per team.** A team enrols a machine with a one-time token, and
@@ -195,8 +194,9 @@ The control plane needs:
   made with `openssl rand -base64 32`.
 - `public_url` and at least one `[[identity_providers]]` entry, OpenID
   Connect or GitHub, so people can sign in.
-- At least one model slot and one persona. A slot holds no API key: each
-  team adds its own in Setup, Models.
+- At least one model slot and one persona. A slot holds no endpoint and no
+  key: each team adds a connection in Setup, Connections and maps each slot
+  to it in Setup, Models.
 
 ```sh
 # 1. Control plane.

@@ -27,32 +27,19 @@ master_key = "env:BOSUN_MASTER_KEY"
 # lets a team make the control plane send requests into its network.
 # allow_private_model_urls = false
 
-# Models are the slots personas name. provider and name together give a slot
-# its default; a team may map a slot to one of its own connections instead,
-# in Setup, Models. A model holds no key: each team adds its own key for the
-# default's provider in Setup, Models, Keys for the defaults.
+# Models are the slots personas name. A slot holds no endpoint and no key:
+# each team maps each slot to one of its own connections in Setup,
+# Connections and Setup, Models.
 # [models.default]
 # description = "For most work"
-# provider = "anthropic"
-# name = "claude-sonnet-4-5"
-# price_input_per_mtok = 3
-# price_output_per_mtok = 15
 # max_output_tokens = 32768  # output budget per completion, counting reasoning
 #                            # (default 32768; lower it to bound a model's spend)
 # thinking_budget_tokens = 16000  # Anthropic thinking budget, clamped below the
 #                                 # output budget so a reply always has room
 
-# A reasoning model behind an OpenAI-compatible gateway, with room to think.
 # [models.code]
-# provider = "openai"
-# name = "code"
-# base_url = "http://switchyard:4000/v1"
+# description = "For code, with room to think"
 # max_output_tokens = 32768
-
-# A slot with no default: it runs only for a team that maps it to one of its
-# own connections.
-# [models.local]
-# description = "The team's own model"
 
 # Personas are what sessions run under: a model binding, a permission mode,
 # and the tools the session may use ("*" for every canonical tool, or a list

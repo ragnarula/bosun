@@ -9,7 +9,8 @@ export function SetupLink({ code }: { code: string | undefined }) {
   return section === undefined ? null : <SectionLink section={section} />;
 }
 
-function SectionLink({ section }: { section: SetupSection }) {
+/** A link to `section` of Setup, after a space. */
+export function SectionLink({ section }: { section: SetupSection }) {
   const paths = usePaths();
   return (
     <>

@@ -90,8 +90,7 @@ async fn control_plane() -> (SocketAddr, TestStore, Arc<TunnelRegistry>) {
         loops: Arc::new(AgentRegistry::new(
             Models::new(
                 HashMap::new(),
-                reqwest::Client::new(),
-                bosun_agent::model_url::TeamHttp::new(&reqwest::Client::new(), false).unwrap(),
+                bosun_agent::model_url::TeamHttp::new(false).unwrap(),
             ),
             HashMap::new(),
         )),

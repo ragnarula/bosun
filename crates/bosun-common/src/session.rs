@@ -449,8 +449,8 @@ pub enum Event {
     },
     /// A failure the loop reported to the user. `code` names the failure for
     /// a client to branch on, as an API error's code does: a turn that could
-    /// not call the model because the team has no key for its provider has
-    /// `provider_key_missing`.
+    /// not call the model because the team has not mapped its slot has
+    /// `model_not_set_up`.
     Error {
         at_ms: Option<u64>,
         code: String,
