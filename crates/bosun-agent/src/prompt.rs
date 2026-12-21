@@ -1,10 +1,17 @@
 //! The layered system prompt: the fixed harness contract, the persona role,
 //! and the session's live context.
 
+use std::collections::HashMap;
+
+use bosun_common::session::Block;
+use bosun_common::session::Message;
+use bosun_common::session::Role;
 use bosun_common::session::SessionState;
+use bosun_common::time::utc_minute;
 use serde_json::Value;
 
 use crate::skills::Skill;
+use crate::standards::WorkingCopyFacts;
 
 /// The fixed harness contract, included at compile time. It is the first text
 /// of every request and no persona or untrusted input changes it.
@@ -49,7 +56,8 @@ fn skill_ad_line(skill: &Skill) -> String {
 /// Context that changes during a session belongs in [`session_context`].
 pub(crate) fn system_prompt(
     persona: Option<&str>,
-    repo_standards: &[String],
+    place: &Place,
+    working_copy: &WorkingCopyFacts,
     skills: &[Skill],
     catalog: Option<Vec<(String, String)>>,
 ) -> String {
@@ -58,11 +66,16 @@ pub(crate) fn system_prompt(
         prompt.push_str("\n\n");
         prompt.push_str(persona);
     }
-    if !repo_standards.is_empty() {
+    if let Some(line) = environment_line(place, working_copy) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&line);
+    }
+    if !working_copy.standards.is_empty() {
         prompt.push_str(&format!(
             "\n\nRepo standards present: {}. The contents are not in this context; \
-             read the files with the file tools when your task needs them.",
-            repo_standards.join(", ")
+             read the files with the file tools before you change any file, \
+             unless you have already read them.",
+            working_copy.standards.join(", ")
         ));
     }
     if let Some(catalog) = catalog {
@@ -82,6 +95,88 @@ pub(crate) fn system_prompt(
         }
     }
     prompt
+}
+
+/// Whether a message is an input that wakes the session: a message to it, or
+/// an event a child wrote into its thread.
+fn is_wake_input(message: &Message) -> bool {
+    matches!(
+        (&message.role, &message.block),
+        (Role::User, Block::Text { .. }) | (_, Block::ChildEvent { .. })
+    )
+}
+
+/// The ids of the window's wake inputs, whose times the loop reads.
+pub(crate) fn wake_input_ids(window: &[(i64, Message)]) -> Vec<i64> {
+    window
+        .iter()
+        .filter(|(_, message)| is_wake_input(message))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// The window's messages, with each wake input's text opened by the time it
+/// was written, such as `[2026-12-21 14:03 UTC]`. An input with no stored
+/// time is left as it is. Tool results and the model's own messages carry no
+/// time: they arrive within a turn, and a time on each would cost tokens on
+/// every request for no meaning.
+pub(crate) fn stamp_wake_inputs(
+    window: &[(i64, Message)],
+    times: &HashMap<i64, u64>,
+) -> Vec<Message> {
+    window
+        .iter()
+        .map(|(id, message)| {
+            let mut message = message.clone();
+            if let Some(at_ms) = times.get(id).filter(|_| is_wake_input(&message)) {
+                let stamp = format!("[{}]", utc_minute(*at_ms));
+                match &mut message.block {
+                    Block::Text { text } | Block::ChildEvent { text, .. } => {
+                        *text = format!("{stamp} {text}");
+                    }
+                    _ => {}
+                }
+            }
+            message
+        })
+        .collect()
+}
+
+/// Where a session works: its working directory and the node that holds it.
+pub(crate) struct Place<'a> {
+    pub(crate) dir: &'a str,
+    pub(crate) node: &'a str,
+}
+
+/// The line that tells the model where it works, or None when the session has
+/// no directory yet. A fact the node did not report is left out.
+fn environment_line(place: &Place, working_copy: &WorkingCopyFacts) -> Option<String> {
+    if place.dir.is_empty() {
+        return None;
+    }
+    let mut line = format!("Working directory: {}", place.dir);
+    if !place.node.is_empty() {
+        line.push_str(&format!(" on node {}", place.node));
+    }
+    let details: Vec<&str> = [
+        working_copy.os.as_deref(),
+        working_copy.arch.as_deref(),
+        working_copy.git.map(|git| {
+            if git {
+                "git repository"
+            } else {
+                "not a git repository"
+            }
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !details.is_empty() {
+        line.push_str(&format!(" ({})", details.join(", ")));
+    }
+    line.push('.');
+    Some(line)
 }
 
 /// The heading of the session context block. It says who wrote the block,
@@ -126,6 +221,7 @@ pub(crate) fn session_context(todos: &[Value], live: &[LiveChild]) -> Option<Str
 
 #[cfg(test)]
 mod tests {
+    use bosun_common::session::ChildEventKind;
     use serde_json::json;
 
     use super::*;
@@ -136,6 +232,141 @@ mod tests {
             description: "Does things".into(),
             package: None,
         }
+    }
+
+    fn text(role: Role, text: &str) -> Message {
+        Message {
+            role,
+            block: Block::Text { text: text.into() },
+        }
+    }
+
+    fn texts(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|message| match &message.block {
+                Block::Text { text } | Block::ChildEvent { text, .. } => text.clone(),
+                Block::ToolResult { content, .. } => content.to_string(),
+                other => panic!("unexpected block {other:?}"),
+            })
+            .collect()
+    }
+
+    // 2026-12-21 14:03 UTC.
+    const AT: u64 = 1_797_861_780_000;
+
+    #[test]
+    fn wake_inputs_open_with_the_time_they_were_written() {
+        let window = vec![
+            (1, text(Role::User, "fix the login test")),
+            (
+                2,
+                Message {
+                    role: Role::User,
+                    block: Block::ChildEvent {
+                        child_id: "c-12".into(),
+                        kind: ChildEventKind::Report,
+                        text: "done".into(),
+                        origin: None,
+                    },
+                },
+            ),
+        ];
+        assert_eq!(wake_input_ids(&window), [1, 2]);
+        let times = HashMap::from([(1, AT), (2, AT + 3 * 3_600_000)]);
+        assert_eq!(
+            texts(&stamp_wake_inputs(&window, &times)),
+            [
+                "[2026-12-21 14:03 UTC] fix the login test",
+                "[2026-12-21 17:03 UTC] done"
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_results_and_the_models_own_messages_carry_no_time() {
+        let window = vec![
+            (1, text(Role::Assistant, "reading the file")),
+            (
+                2,
+                Message {
+                    role: Role::User,
+                    block: Block::ToolResult {
+                        id: "call-1".into(),
+                        name: "file_read".into(),
+                        content: serde_json::json!("fn main() {}"),
+                        is_error: false,
+                    },
+                },
+            ),
+        ];
+        assert!(wake_input_ids(&window).is_empty());
+        // Even a time stored for them is not shown.
+        let times = HashMap::from([(1, AT), (2, AT)]);
+        assert_eq!(
+            texts(&stamp_wake_inputs(&window, &times)),
+            texts(&window.into_iter().map(|(_, m)| m).collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn an_input_without_a_stored_time_is_unchanged() {
+        let window = vec![(1, text(Role::User, "hello"))];
+        assert_eq!(
+            texts(&stamp_wake_inputs(&window, &HashMap::new())),
+            ["hello"]
+        );
+    }
+
+    const NOWHERE: Place = Place { dir: "", node: "" };
+
+    fn no_facts() -> WorkingCopyFacts {
+        WorkingCopyFacts::default()
+    }
+
+    #[test]
+    fn the_environment_line_states_every_fact_the_node_reported() {
+        let place = Place {
+            dir: "/work/s1",
+            node: "egadd",
+        };
+        let facts = WorkingCopyFacts {
+            standards: Vec::new(),
+            os: Some("linux".into()),
+            arch: Some("x86_64".into()),
+            git: Some(true),
+        };
+        assert_eq!(
+            environment_line(&place, &facts).as_deref(),
+            Some("Working directory: /work/s1 on node egadd (linux, x86_64, git repository).")
+        );
+        let plain = WorkingCopyFacts {
+            git: Some(false),
+            ..facts
+        };
+        assert_eq!(
+            environment_line(&place, &plain).as_deref(),
+            Some(
+                "Working directory: /work/s1 on node egadd (linux, x86_64, not a git repository)."
+            )
+        );
+    }
+
+    #[test]
+    fn an_older_node_leaves_its_facts_out_of_the_environment_line() {
+        let place = Place {
+            dir: "/work/s1",
+            node: "egadd",
+        };
+        assert_eq!(
+            environment_line(&place, &no_facts()).as_deref(),
+            Some("Working directory: /work/s1 on node egadd.")
+        );
+    }
+
+    #[test]
+    fn a_session_without_a_directory_has_no_environment_line() {
+        assert_eq!(environment_line(&NOWHERE, &no_facts()), None);
     }
 
     fn child(id: &str) -> LiveChild {
@@ -162,13 +393,13 @@ mod tests {
     #[test]
     fn a_persona_body_follows_the_contract() {
         let persona = "You are a reviewer.";
-        let prompt = system_prompt(Some(persona), &[], &[], None);
+        let prompt = system_prompt(Some(persona), &NOWHERE, &no_facts(), &[], None);
         assert!(prompt.starts_with(&format!("{HARNESS_CONTRACT}\n\n{persona}")));
     }
 
     #[test]
     fn no_persona_leaves_the_contract_alone() {
-        let prompt = system_prompt(None, &[], &[], None);
+        let prompt = system_prompt(None, &NOWHERE, &no_facts(), &[], None);
         assert_eq!(prompt, HARNESS_CONTRACT);
     }
 
@@ -176,18 +407,29 @@ mod tests {
     fn context_blocks_follow_the_persona() {
         let prompt = system_prompt(
             Some("You are a reviewer."),
-            &["STANDARDS.md".into()],
+            &Place {
+                dir: "/work/s1",
+                node: "egadd",
+            },
+            &WorkingCopyFacts {
+                standards: vec!["STANDARDS.md".into()],
+                ..no_facts()
+            },
             &[skill("checkout")],
             Some(vec![("coder".into(), "writes code".into())]),
         );
         let persona_at = prompt.find("You are a reviewer.").expect("persona text");
+        let environment_at = prompt.find("Working directory:").expect("environment");
         let standards_at = prompt.find("Repo standards present:").expect("standards");
         let catalog_at = prompt.find("Personas you may spawn:").expect("catalog");
         let skills_at = prompt
             .find("Skills available in this session:")
             .expect("skills");
         assert!(
-            persona_at < standards_at && standards_at < catalog_at && catalog_at < skills_at,
+            persona_at < environment_at
+                && environment_at < standards_at
+                && standards_at < catalog_at
+                && catalog_at < skills_at,
             "the context blocks follow the persona in order: {prompt}"
         );
     }

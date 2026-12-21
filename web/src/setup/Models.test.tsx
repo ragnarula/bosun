@@ -190,6 +190,67 @@ describe("Models", () => {
     expect(screen.queryByRole("form", { name: "Model local" })).toBeNull();
   });
 
+  it("sends the reasoning effort chosen for an OpenAI connection", async () => {
+    const calls = stubFetch(() => json(mapped));
+    const reload = renderModels([notSetUp]);
+
+    press("Change");
+    type("Model name", "deepseek-flash");
+    const effort = screen.getByRole("group", { name: "Reasoning effort" });
+    expect(
+      within(effort)
+        .getByRole("button", { name: "Default" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.click(within(effort).getByRole("button", { name: "Max" }));
+    press("Save");
+
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    expect(calls).toEqual([
+      {
+        method: "PUT",
+        path: "/models/local",
+        body: {
+          connection: "gpu",
+          model_name: "deepseek-flash",
+          reasoning_effort: "max",
+        },
+      },
+    ]);
+  });
+
+  it("opens with the stored reasoning effort pressed", () => {
+    renderModels([
+      slot("flash", {
+        state: "team_model",
+        team_model: {
+          connection: "gpu",
+          model_name: "deepseek-flash",
+          reasoning_effort: "low",
+        },
+      }),
+    ]);
+
+    press("Change");
+    const effort = screen.getByRole("group", { name: "Reasoning effort" });
+    expect(
+      within(effort)
+        .getByRole("button", { name: "Low" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+  });
+
+  it("offers no reasoning effort on an Anthropic connection", () => {
+    renderModels([notSetUp], {
+      connections: [{ ...gpu, name: "claude", kind: "anthropic" }],
+    });
+
+    press("Change");
+    expect(
+      screen.queryByRole("group", { name: "Reasoning effort" }),
+    ).toBeNull();
+  });
+
   it("says the cost will be unknown without both prices", async () => {
     const calls = stubFetch(() => json(mapped));
     renderModels([notSetUp]);

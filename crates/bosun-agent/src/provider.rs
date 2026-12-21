@@ -17,6 +17,12 @@ use crate::sse::sse_stream;
 /// generous enough that thinking and the reply both fit.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32768;
 
+/// The output-token budget of a model on a connection that speaks the OpenAI
+/// API, unless the model config sets one. It is larger than
+/// `DEFAULT_MAX_OUTPUT_TOKENS` because a thinking model such as DeepSeek
+/// counts its reasoning against it and defaults to 64K itself.
+pub const OPENAI_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 65_536;
+
 /// One canonical provider request. The provider adapter serializes it and
 /// parses the streamed response back into [`StreamEvent`].
 pub struct ProviderCall<'a> {

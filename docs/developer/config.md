@@ -125,7 +125,7 @@ maps it.
 | Field | Meaning |
 |---|---|
 | `description` | What the slot is for. Setup, Models shows it. Defaults to empty |
-| `max_output_tokens` | Output budget per completion, counting reasoning. Defaults to 32768 |
+| `max_output_tokens` | Output budget per completion, counting reasoning. Defaults to 32768 on an `anthropic` connection and 65536 on an `openai` one |
 | `thinking_budget_tokens` | Anthropic thinking budget, kept below the output budget |
 
 Boot fails, and the message names the field, when an entry sets any other
@@ -155,9 +155,13 @@ these routes:
   again, so a stored key never goes to an endpoint chosen by someone who did
   not enter it. A change of label alone keeps the stored key.
 - A team model maps one slot to one of the team's connections and the model
-  name sent to that endpoint, with optional prices per million tokens and
-  optional output and thinking budgets. A budget left empty comes from the
-  slot's entry, and then from the built-in default.
+  name sent to that endpoint, with optional prices per million tokens,
+  optional output and thinking budgets, and an optional reasoning effort. A
+  budget left empty comes from the slot's entry, and then from the built-in
+  default. The reasoning effort (`none`, `low`, `high` or `max`) goes as
+  `reasoning_effort` with each call on an `openai` connection; left empty, no
+  effort is sent and the provider's default applies. A provider refuses an
+  effort its model does not take.
   `GET /api/v1/teams/{team}/models` lists every slot with its team model
   and its `state`: `team_model` or `not_set_up`. `PUT` on
   `.../models/{slot}` maps a slot, and `DELETE` removes the mapping.
@@ -176,6 +180,11 @@ So a change in Setup applies from the next call. A call through a team model
 that lacks either price records its cost as unknown: `cost` is null, the
 summary of `GET .../sessions/{id}/model-calls` counts such calls in
 `unknown_cost_calls`, and the front end shows the cost as unknown.
+
+A session compacts its thread when the last call's input reaches the
+context window less the model's output budget and 32768 tokens for the next
+turn's new input. Bosun assumes a context window of one million tokens for
+every model. A larger output budget makes compaction start earlier.
 
 ### Base URL check
 

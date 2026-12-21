@@ -45,8 +45,16 @@ pub enum ToolError {
         "file {path} is too large to read in one call; pass offset and limit to read a range of lines"
     )]
     ReadTooLarge { path: String },
-    #[error("the text to replace was not found")]
+    #[error(
+        "the text to replace was not found; read the file again and copy the text exactly, including whitespace"
+    )]
     OldTextNotFound,
+    #[error(
+        "the text to replace occurs {count} times; include more of the lines around it so it occurs once"
+    )]
+    OldTextNotUnique { count: usize },
+    #[error("the text to replace is empty")]
+    OldTextEmpty,
     #[error("search exceeded {limit} matches")]
     TooManyMatches { limit: usize },
     #[error("search exceeded {limit} results")]
@@ -411,8 +419,15 @@ pub fn edit(session_dir: &Path, path: &str, old: &str, new: &str) -> Result<File
     }
     let content = std::fs::read_to_string(&resolved)
         .with_context(|| format!("failed to read {}", resolved.display()))?;
-    if !content.contains(old) {
-        return Err(ToolError::OldTextNotFound);
+    if old.is_empty() {
+        return Err(ToolError::OldTextEmpty);
+    }
+    // An edit changes one place. Text that occurs more than once names no one
+    // place, so the edit is refused rather than applied to the first copy.
+    match content.matches(old).count() {
+        0 => return Err(ToolError::OldTextNotFound),
+        1 => {}
+        count => return Err(ToolError::OldTextNotUnique { count }),
     }
     let updated = content.replacen(old, new, 1);
     std::fs::write(&resolved, updated)
@@ -1093,13 +1108,35 @@ mod tests {
     }
 
     #[test]
-    fn edit_replaces_first_occurrence() {
+    fn edit_replaces_text_that_occurs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        write_file(root, "f.txt", "a b c").unwrap();
+        edit(root, "f.txt", "b", "x").unwrap();
+        assert_eq!(read_all(root, "f.txt").unwrap(), "a x c");
+    }
+
+    #[test]
+    fn edit_refuses_text_that_occurs_more_than_once() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
         write_file(root, "f.txt", "a a a").unwrap();
-        edit(root, "f.txt", "a", "b").unwrap();
-        assert_eq!(read_all(root, "f.txt").unwrap(), "b a a");
+        let err = edit(root, "f.txt", "a", "b").unwrap_err();
+        assert!(matches!(err, ToolError::OldTextNotUnique { count: 3 }));
+        assert_eq!(read_all(root, "f.txt").unwrap(), "a a a");
+    }
+
+    #[test]
+    fn edit_refuses_empty_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        write_file(root, "f.txt", "a").unwrap();
+        let err = edit(root, "f.txt", "", "b").unwrap_err();
+        assert!(matches!(err, ToolError::OldTextEmpty));
+        assert_eq!(read_all(root, "f.txt").unwrap(), "a");
     }
 
     #[test]

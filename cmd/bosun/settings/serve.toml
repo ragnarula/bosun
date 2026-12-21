@@ -33,7 +33,8 @@ master_key = "env:BOSUN_MASTER_KEY"
 # [models.default]
 # description = "For most work"
 # max_output_tokens = 32768  # output budget per completion, counting reasoning
-#                            # (default 32768; lower it to bound a model's spend)
+#                            # (default 32768 on anthropic, 65536 on openai;
+#                            # lower it to bound a model's spend)
 # thinking_budget_tokens = 16000  # Anthropic thinking budget, clamped below the
 #                                 # output budget so a reply always has room
 

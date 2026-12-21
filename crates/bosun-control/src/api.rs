@@ -105,6 +105,7 @@ use bosun_common::types::NodeCommand;
 use bosun_common::types::NodeUpdateRequest;
 use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
+use bosun_common::types::ReasoningEffort;
 use bosun_common::types::SessionSource;
 use bosun_store::nodes::ENROLMENT_TOKEN_SECS;
 use bosun_store::nodes::EnrolledNode;
@@ -2977,6 +2978,9 @@ pub(crate) struct TeamModelChoice {
     price_output_per_mtok: Option<f64>,
     max_output_tokens: Option<u32>,
     thinking_budget_tokens: Option<u32>,
+    /// Sent with each call on a connection that speaks the OpenAI API. None
+    /// sends none, so the provider's default applies.
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl From<TeamSlot<'_>> for TeamModelSlot {
@@ -2991,6 +2995,7 @@ impl From<TeamSlot<'_>> for TeamModelSlot {
                 price_output_per_mtok: model.price_output_per_mtok,
                 max_output_tokens: model.max_output_tokens,
                 thinking_budget_tokens: model.thinking_budget_tokens,
+                reasoning_effort: model.reasoning_effort,
             }),
             state: slot.state,
         }
@@ -3022,6 +3027,8 @@ pub(crate) struct SetTeamModelRequest {
     max_output_tokens: Option<u32>,
     #[serde(default)]
     thinking_budget_tokens: Option<u32>,
+    #[serde(default)]
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl SetTeamModelRequest {
@@ -3069,6 +3076,7 @@ async fn set_team_model(
             price_output_per_mtok: req.price_output_per_mtok,
             max_output_tokens: req.max_output_tokens,
             thinking_budget_tokens: req.thinking_budget_tokens,
+            reasoning_effort: req.reasoning_effort,
             updated_by: admin.user_id.clone(),
             updated_at_secs: now,
         })
@@ -4094,6 +4102,7 @@ pub(crate) mod tests {
 
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use bosun_agent::adapters::ModelSettings;
     use bosun_agent::adapters::Models;
     use bosun_agent::adapters::provider_for;
     use bosun_agent::agent_loop::McpConnections;
@@ -6719,8 +6728,7 @@ pub(crate) mod tests {
                 "openai",
                 model,
                 Some(&base_url),
-                None,
-                None,
+                ModelSettings::default(),
                 "x",
                 &reqwest::Client::new(),
             )
@@ -12992,11 +13000,25 @@ pub(crate) mod tests {
                     .collect::<Vec<String>>()
             })
             .unwrap_or_default();
+        // A user's message opens with the time it was written.
+        let ends_with = |end: &str| carried.iter().any(|text| text.ends_with(end));
         assert!(
-            carried.iter().any(|text| text == "the task")
-                && carried.iter().any(|text| text == "the reply")
-                && carried.iter().any(|text| text == "take it further"),
+            ends_with("UTC] the task")
+                && ends_with("the reply")
+                && ends_with("UTC] take it further"),
             "the fork's first request carries the copied thread and the new message: {carried:?}"
+        );
+        // The copy keeps the time the original was written.
+        let first_time = |session: String| {
+            let store = state.store.clone();
+            async move {
+                let first = store.messages(&session, false).await.unwrap()[0].0;
+                store.message_times(&session, &[first]).await.unwrap()[0].1
+            }
+        };
+        assert_eq!(
+            first_time(fork.id.clone()).await,
+            first_time("original-1".into()).await
         );
     }
 
@@ -14554,6 +14576,7 @@ pub(crate) mod tests {
                 price_output_per_mtok: None,
                 max_output_tokens: None,
                 thinking_budget_tokens: None,
+                reasoning_effort: None,
                 updated_by: TEST_USER.to_string(),
                 updated_at_secs: 0,
             })
@@ -14971,6 +14994,7 @@ pub(crate) mod tests {
                 price_output_per_mtok: None,
                 max_output_tokens: None,
                 thinking_budget_tokens: None,
+                reasoning_effort: None,
                 updated_by: TEST_USER.to_string(),
                 updated_at_secs: 100,
             })
@@ -15122,6 +15146,7 @@ pub(crate) mod tests {
                 price_output_per_mtok: None,
                 max_output_tokens: Some(8000),
                 thinking_budget_tokens: None,
+                reasoning_effort: None,
                 updated_by: TEST_USER.to_string(),
                 updated_at_secs: 0,
             })
@@ -15176,7 +15201,8 @@ pub(crate) mod tests {
                         "price_input_per_mtok": 3.0,
                         "price_output_per_mtok": null,
                         "max_output_tokens": 8000,
-                        "thinking_budget_tokens": null
+                        "thinking_budget_tokens": null,
+                        "reasoning_effort": null
                     },
                     "state": "team_model"
                 },
@@ -15225,11 +15251,14 @@ pub(crate) mod tests {
                 "price_input_per_mtok": 0.5,
                 "price_output_per_mtok": 1.5,
                 "max_output_tokens": 4096,
-                "thinking_budget_tokens": 0
+                "thinking_budget_tokens": 0,
+                "reasoning_effort": "max"
             }),
         )
         .await;
         assert_eq!(changed.status(), StatusCode::OK);
+        let changed: Value = changed.json().await.unwrap();
+        assert_eq!(changed["team_model"]["reasoning_effort"], "max");
         let stored = state.store.list_team_models().await.unwrap();
         let flash = stored.iter().find(|model| model.slot == "flash").unwrap();
         assert_eq!(
@@ -15239,6 +15268,7 @@ pub(crate) mod tests {
                 flash.price_output_per_mtok,
                 flash.max_output_tokens,
                 flash.thinking_budget_tokens,
+                flash.reasoning_effort,
                 flash.updated_by.as_str(),
             ),
             (
@@ -15247,6 +15277,7 @@ pub(crate) mod tests {
                 Some(1.5),
                 Some(4096),
                 Some(0),
+                Some(ReasoningEffort::Max),
                 TEST_USER
             )
         );
@@ -15310,8 +15341,9 @@ pub(crate) mod tests {
         let long_name = "m".repeat(MAX_MODEL_NAME_CHARS + 1);
 
         let invalid = (StatusCode::BAD_REQUEST, "team_model_invalid");
-        // A negative budget does not fit the body's unsigned type.
-        let not_a_budget = (StatusCode::UNPROCESSABLE_ENTITY, "invalid_json");
+        // A negative budget, or an effort that is not one of the four, does
+        // not fit the body's type.
+        let wrong_type = (StatusCode::UNPROCESSABLE_ENTITY, "invalid_json");
         for (body, (status, code)) in [
             (json!({ "model_name": "" }), invalid),
             (json!({ "model_name": "   " }), invalid),
@@ -15322,8 +15354,11 @@ pub(crate) mod tests {
             (json!({ "price_input_per_mtok": -0.1 }), invalid),
             (json!({ "price_output_per_mtok": -1.0 }), invalid),
             (json!({ "max_output_tokens": 0 }), invalid),
-            (json!({ "max_output_tokens": -1 }), not_a_budget),
-            (json!({ "thinking_budget_tokens": -1 }), not_a_budget),
+            (json!({ "max_output_tokens": -1 }), wrong_type),
+            (json!({ "thinking_budget_tokens": -1 }), wrong_type),
+            // DeepSeek takes `medium`, but treats it as `high`.
+            (json!({ "reasoning_effort": "medium" }), wrong_type),
+            (json!({ "reasoning_effort": "HIGH" }), wrong_type),
         ] {
             let mut request = json!({ "connection": "work", "model_name": "gpt" });
             for (field, value) in body.as_object().unwrap() {

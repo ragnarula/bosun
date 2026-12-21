@@ -67,8 +67,11 @@ use crate::adapters::Models;
 use crate::adapters::Route;
 use crate::model_url::refusal_in;
 use crate::prompt::LiveChild;
+use crate::prompt::Place;
 use crate::prompt::session_context;
+use crate::prompt::stamp_wake_inputs;
 use crate::prompt::system_prompt;
+use crate::prompt::wake_input_ids;
 use crate::provider::AskRecipient;
 use crate::provider::ProviderCall;
 use crate::provider::ProviderError;
@@ -80,6 +83,7 @@ use crate::skills::fetch_working_skills;
 use crate::skills::read_working_skill;
 use crate::skills::referenced_paths;
 use crate::skills::resolve_remote;
+use crate::standards::WorkingCopyFacts;
 use crate::standards::fetch_repo_standards;
 
 // The session's skills, discovered once and reused across turns: the working
@@ -144,14 +148,22 @@ const SUMMARY_MAX_BYTES: usize = 200;
 /// window size, so compaction keys off a fixed assumption of one million.
 pub const CONTEXT_WINDOW_TOKENS: u64 = 1_000_000;
 
-/// Compaction fires when the last completion's input tokens reach this
-/// fraction of the assumed context window, leaving headroom for the next
-/// turn's new messages and its output.
-const COMPACT_AT_FRACTION: f64 = 0.95;
+/// The room compaction keeps for the input a turn adds before its next
+/// request: the model's reply and the results of its tool calls. A tool result
+/// larger than `SPILL_BYTE_LIMIT` is spilled to a file, so a few results fit.
+const NEXT_TURN_INPUT_RESERVE: u64 = 32_768;
 
-/// The input-token count of the last completion that triggers compaction.
-pub const COMPACT_AT_INPUT_TOKENS: u64 =
-    (CONTEXT_WINDOW_TOKENS as f64 * COMPACT_AT_FRACTION) as u64;
+/// The input-token count of the last completion at which compaction fires.
+/// The next request must fit in the context window with the turn's new input
+/// and the model's whole output budget, so the count is the window less both.
+/// `configured` caps it: the control plane passes the window, and a test
+/// passes a small count to make compaction fire early.
+pub(crate) fn compact_at_input_tokens(configured: u64, max_output_tokens: u32) -> u64 {
+    let fits = CONTEXT_WINDOW_TOKENS
+        .saturating_sub(u64::from(max_output_tokens))
+        .saturating_sub(NEXT_TURN_INPUT_RESERVE);
+    configured.min(fits)
+}
 
 pub enum LoopEvent {
     /// A turn should run: a user message or a child's authored event was
@@ -314,8 +326,9 @@ pub struct LoopDeps {
     pub models: Models,
     pub tools: Arc<dyn ToolExecutor>,
     pub delta_sink: Arc<dyn DeltaSink>,
-    /// The input-token count of the last completion that triggers a
-    /// compaction at the next turn.
+    /// The most input tokens the last completion may have before the next
+    /// turn compacts. Compaction fires earlier when the model's output budget
+    /// needs the room: see [`compact_at_input_tokens`].
     pub compact_at_input_tokens: u64,
     /// How long a wake's end must stay quiet before the loop refreshes the
     /// session's summary. The control plane passes `SUMMARY_IDLE_BEFORE`; a
@@ -362,7 +375,7 @@ struct LoopState {
     /// The repo-standard files present at the working-copy root, fetched once
     /// per session like the skills list. None until the first turn has
     /// fetched; a fetch that fails caches an empty list.
-    repo_standards_cache: Option<Vec<String>>,
+    repo_standards_cache: Option<WorkingCopyFacts>,
     /// The input-token count of the last completed completion, driving
     /// next-turn compaction. Zero until the first completion reports usage,
     /// and after a compaction consumed the headroom.
@@ -1851,7 +1864,7 @@ async fn run_turn_inner(
                     return Ok(TurnOutcome::NotReady(not_ready(error)?));
                 }
             };
-            let messages: Vec<Message> = maybe_compact(
+            maybe_compact(
                 deps,
                 &turn,
                 session_id,
@@ -1862,6 +1875,17 @@ async fn run_turn_inner(
                 state,
             )
             .await?;
+            // Each input that wakes the session carries the time it was
+            // written. The time is stored with the row, so a message
+            // serializes the same way on every request and the cached prefix
+            // holds.
+            let times: HashMap<i64, u64> = deps
+                .store
+                .message_times(session_id, &wake_input_ids(window))
+                .await?
+                .into_iter()
+                .collect();
+            let messages: Vec<Message> = stamp_wake_inputs(window, &times);
             // A successful ask's tool call has no tool result in the transcript — its
             // Ask block replaced the result — so it is dropped from the window or the
             // provider would reject the dangling tool_use on the next turn. A refused
@@ -1906,13 +1930,17 @@ async fn run_turn_inner(
                             session_id = %session_id,
                             error = %error.display_chain()
                         );
-                        Vec::new()
+                        WorkingCopyFacts::default()
                     });
                 state.repo_standards_cache = Some(present);
             }
 
             let system = system_prompt(
                 persona_system_prompt(deps, &session),
+                &Place {
+                    dir: &session.dir,
+                    node: &session.node,
+                },
                 state
                     .repo_standards_cache
                     .as_ref()
@@ -2048,7 +2076,17 @@ async fn run_turn_inner(
                 // would split the assistant message its calls are grouped into.
                 // An empty completion writes none: it is retried, and the retry
                 // sends an identical request.
-                append_context_note(deps, session_id, window, state.last_input_tokens).await?;
+                append_context_note(
+                    deps,
+                    session_id,
+                    window,
+                    state.last_input_tokens,
+                    compact_at_input_tokens(
+                        deps.compact_at_input_tokens,
+                        turn.provider.max_output_tokens(),
+                    ),
+                )
+                .await?;
                 return Ok(TurnOutcome::Finished { text });
             }
             calls
@@ -3647,6 +3685,7 @@ async fn append_context_note(
     session_id: &str,
     window: &mut Vec<(i64, Message)>,
     tokens: u64,
+    compact_at: u64,
 ) -> anyhow::Result<()> {
     if tokens < CONTEXT_NOTE_AT_TOKENS {
         return Ok(());
@@ -3659,7 +3698,7 @@ async fn append_context_note(
         &Block::ContextSize {
             tokens,
             window: CONTEXT_WINDOW_TOKENS,
-            compact_at: deps.compact_at_input_tokens,
+            compact_at,
         },
     )
     .await?;
@@ -3822,8 +3861,12 @@ async fn maybe_compact(
     wake_boundary: i64,
     ask_recipient: AskRecipient,
     state: &mut LoopState,
-) -> anyhow::Result<Vec<Message>> {
-    if state.last_input_tokens >= deps.compact_at_input_tokens {
+) -> anyhow::Result<()> {
+    let compact_at = compact_at_input_tokens(
+        deps.compact_at_input_tokens,
+        turn.provider.max_output_tokens(),
+    );
+    if state.last_input_tokens >= compact_at {
         let retireable = window
             .iter()
             .take_while(|(id, _)| *id <= wake_boundary)
@@ -3879,7 +3922,7 @@ async fn maybe_compact(
             }
         }
     }
-    Ok(window.iter().map(|(_, message)| message.clone()).collect())
+    Ok(())
 }
 
 /// Asks the provider to summarize the retired tail: the instruction plus the
@@ -4269,6 +4312,7 @@ mod tests {
 
     use super::*;
     use crate::anthropic::Anthropic;
+    use crate::provider::DEFAULT_MAX_OUTPUT_TOKENS;
     use crate::provider::Provider;
     use crate::provider::ProviderCall;
     use crate::provider::ProviderError;
@@ -4328,11 +4372,31 @@ mod tests {
     struct CapturedCall {
         model: String,
         system: String,
+        /// The request's messages with each wake input's time stamp taken
+        /// off, so a test can compare the text it wrote. `stamped_messages`
+        /// keeps them as sent.
         messages: Vec<Message>,
+        stamped_messages: Vec<Message>,
         /// The session context block, empty when the call carried none.
         session_context: String,
         tools: Vec<ToolSpec>,
         ask_recipient: AskRecipient,
+    }
+
+    /// `message` with the time stamp the loop opens a wake input with taken
+    /// off, when it has one.
+    fn unstamped(message: &Message) -> Message {
+        let mut message = message.clone();
+        if let Block::Text { text } | Block::ChildEvent { text, .. } = &mut message.block
+            && let Some(rest) = text
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(" UTC] "))
+                .filter(|(stamp, _)| stamp.len() == "2026-12-21 14:03".len())
+                .map(|(_, rest)| rest.to_string())
+        {
+            *text = rest;
+        }
+        message
     }
 
     /// One scripted `chat_stream` answer, item by item.
@@ -4402,7 +4466,8 @@ mod tests {
             self.calls.lock().unwrap().push(CapturedCall {
                 model: call.model.to_string(),
                 system: call.system.to_string(),
-                messages: call.messages.clone(),
+                messages: call.messages.iter().map(unstamped).collect(),
+                stamped_messages: call.messages.clone(),
                 session_context: call.session_context.unwrap_or_default().to_string(),
                 tools: call.tools.clone(),
                 ask_recipient: call.ask_recipient,
@@ -5534,6 +5599,34 @@ mod tests {
         );
 
         handle.stop();
+    }
+
+    #[test]
+    fn compaction_leaves_room_for_the_output_budget_and_the_next_input() {
+        // The next request, the turn's new input and the whole output budget
+        // fit in the window when compaction fires at the computed count.
+        for budget in [8_192, DEFAULT_MAX_OUTPUT_TOKENS, 65_536, 131_072] {
+            let at = compact_at_input_tokens(CONTEXT_WINDOW_TOKENS, budget);
+            assert_eq!(
+                at + u64::from(budget) + NEXT_TURN_INPUT_RESERVE,
+                CONTEXT_WINDOW_TOKENS
+            );
+        }
+        // A larger budget compacts earlier.
+        assert!(
+            compact_at_input_tokens(CONTEXT_WINDOW_TOKENS, 131_072)
+                < compact_at_input_tokens(CONTEXT_WINDOW_TOKENS, 65_536)
+        );
+    }
+
+    #[test]
+    fn a_configured_count_below_the_room_left_wins() {
+        assert_eq!(compact_at_input_tokens(1_000, 65_536), 1_000);
+    }
+
+    #[test]
+    fn a_budget_larger_than_the_window_compacts_at_once() {
+        assert_eq!(compact_at_input_tokens(CONTEXT_WINDOW_TOKENS, u32::MAX), 0);
     }
 
     #[tokio::test]
@@ -8714,7 +8807,10 @@ mod tests {
         let calls = provider.captured_calls();
         assert_eq!(
             calls[0].system,
-            crate::prompt::HARNESS_CONTRACT,
+            format!(
+                "{}\n\nWorking directory: /work on node node-1.",
+                crate::prompt::HARNESS_CONTRACT
+            ),
             "a persona without a prompt file adds no role text"
         );
 
@@ -21251,6 +21347,92 @@ mod tests {
     // it is younger than that.
 
     #[tokio::test]
+    async fn a_user_message_reaches_the_model_with_its_stored_time_on_every_request() {
+        let store = test_store().await;
+        store
+            .create_session(&session("s-stamp"), TEST_USER)
+            .await
+            .unwrap();
+        store
+            .append_message(
+                "s-stamp",
+                Role::User,
+                &Block::Text {
+                    text: "start".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::TextDelta("working".into()), stop(1, 1)],
+            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
+        ]));
+        let deps = Arc::new(test_deps(
+            &store,
+            provider.clone(),
+            Arc::new(MockTools::new(default_outcome())),
+            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
+        ));
+        let handle = spawn_loop("s-stamp".into(), deps);
+        handle.send(LoopEvent::Wake);
+        wait_for("the first turn to end", {
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                async move {
+                    store.get_session("s-stamp").await.unwrap().unwrap().state
+                        == SessionState::WaitingForInput
+                }
+            }
+        })
+        .await;
+        store
+            .append_message(
+                "s-stamp",
+                Role::User,
+                &Block::Text {
+                    text: "carry on".into(),
+                },
+            )
+            .await
+            .unwrap();
+        handle.send(LoopEvent::UserMessage);
+        wait_for("the second turn to run", {
+            let provider = provider.clone();
+            move || {
+                let provider = provider.clone();
+                async move { provider.captured_calls().len() == 2 }
+            }
+        })
+        .await;
+
+        let calls = provider.captured_calls();
+        let first = &calls[0].stamped_messages[0];
+        let Block::Text { text } = &first.block else {
+            panic!("the first message is the user's text: {first:?}");
+        };
+        let (stamp, rest) = text.split_once("] ").expect("the text opens with a stamp");
+        assert!(
+            stamp.starts_with('[') && stamp.ends_with(" UTC"),
+            "the stamp is a UTC time: {text}"
+        );
+        assert_eq!(rest, "start");
+        // The stamp comes from the stored row, so the message is the same on
+        // the next request and the provider's cached prefix holds.
+        let texts = |call: &CapturedCall| -> Vec<String> {
+            call.stamped_messages
+                .iter()
+                .map(|message| render_block(&message.block, call.ask_recipient))
+                .collect()
+        };
+        let second = texts(&calls[1]);
+        assert_eq!(second[0], texts(&calls[0])[0]);
+        // The model's own reply carries none.
+        assert_eq!(second[1], "working");
+        handle.stop();
+    }
+
+    #[tokio::test]
     async fn a_full_context_is_stated_in_the_transcript() {
         let store = test_store().await;
         store
@@ -21277,7 +21459,7 @@ mod tests {
             provider.clone(),
             Arc::new(MockTools::new(default_outcome())),
             Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-            COMPACT_AT_INPUT_TOKENS,
+            CONTEXT_WINDOW_TOKENS,
         ));
         let handle = spawn_loop("s-context".into(), deps);
 
@@ -21311,7 +21493,11 @@ mod tests {
             .collect();
         assert_eq!(
             noted,
-            [(600_000, CONTEXT_WINDOW_TOKENS, COMPACT_AT_INPUT_TOKENS)],
+            [(
+                600_000,
+                CONTEXT_WINDOW_TOKENS,
+                compact_at_input_tokens(CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS)
+            )],
             "the note states the completion's tokens, the window and the count that fires compaction"
         );
 
@@ -21338,10 +21524,12 @@ mod tests {
         .await;
 
         let carried = request_texts(&provider.captured_calls()[1]);
+        let note = format!(
+            "context: 600000 / 1000000 tokens (60%), compaction at {}",
+            compact_at_input_tokens(CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_OUTPUT_TOKENS)
+        );
         assert!(
-            carried
-                .iter()
-                .any(|text| text == "context: 600000 / 1000000 tokens (60%), compaction at 950000"),
+            carried.contains(&note),
             "the next request carries the note whole, percentage and compaction count included: {carried:?}"
         );
 
@@ -22131,6 +22319,7 @@ mod tests {
                 price_output_per_mtok: None,
                 max_output_tokens: None,
                 thinking_budget_tokens: None,
+                reasoning_effort: None,
                 updated_by: TEST_USER.to_string(),
                 updated_at_secs: 0,
             })

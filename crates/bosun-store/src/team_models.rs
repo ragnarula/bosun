@@ -7,6 +7,7 @@ use std::fmt;
 
 use anyhow::Context;
 use bosun_common::seal::SealedAt;
+use bosun_common::types::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -78,6 +79,8 @@ pub struct TeamModel {
     pub price_output_per_mtok: Option<f64>,
     pub max_output_tokens: Option<u32>,
     pub thinking_budget_tokens: Option<u32>,
+    /// None sends no effort, so the provider's default applies.
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub updated_by: String,
     pub updated_at_secs: i64,
 }
@@ -257,8 +260,8 @@ impl TeamStore {
             tx.execute(
                 "INSERT INTO team_models (team_id, slot, connection, model_name,
                    price_input_per_mtok, price_output_per_mtok, max_output_tokens,
-                   thinking_budget_tokens, updated_by, updated_at_secs)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                   thinking_budget_tokens, reasoning_effort, updated_by, updated_at_secs)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT (team_id, slot) DO UPDATE SET
                    connection = excluded.connection,
                    model_name = excluded.model_name,
@@ -266,6 +269,7 @@ impl TeamStore {
                    price_output_per_mtok = excluded.price_output_per_mtok,
                    max_output_tokens = excluded.max_output_tokens,
                    thinking_budget_tokens = excluded.thinking_budget_tokens,
+                   reasoning_effort = excluded.reasoning_effort,
                    updated_by = excluded.updated_by,
                    updated_at_secs = excluded.updated_at_secs",
                 &[
@@ -277,6 +281,7 @@ impl TeamStore {
                     &model.price_output_per_mtok,
                     &model.max_output_tokens.map(i64::from),
                     &model.thinking_budget_tokens.map(i64::from),
+                    &model.reasoning_effort.map(ReasoningEffort::as_str),
                     &model.updated_by,
                     &model.updated_at_secs,
                 ],
@@ -313,8 +318,8 @@ impl TeamStore {
 
 /// Selects the columns `team_model_from_row` reads from `team_models`.
 const TEAM_MODEL_COLUMNS: &str = "SELECT slot, connection, model_name, price_input_per_mtok,
-       price_output_per_mtok, max_output_tokens, thinking_budget_tokens, updated_by,
-       updated_at_secs
+       price_output_per_mtok, max_output_tokens, thinking_budget_tokens, reasoning_effort,
+       updated_by, updated_at_secs
      FROM team_models";
 
 /// Where a connection's key is sealed.
@@ -384,6 +389,13 @@ fn team_model_from_row(row: &Row) -> Result<TeamModel, anyhow::Error> {
         price_output_per_mtok: row.try_get("price_output_per_mtok")?,
         max_output_tokens: budget("max_output_tokens")?,
         thinking_budget_tokens: budget("thinking_budget_tokens")?,
+        reasoning_effort: row
+            .try_get::<_, Option<&str>>("reasoning_effort")?
+            .map(|value| {
+                ReasoningEffort::parse(value)
+                    .with_context(|| format!("reasoning_effort {value} is not an effort"))
+            })
+            .transpose()?,
         updated_by: row.try_get("updated_by")?,
         updated_at_secs: row.try_get("updated_at_secs")?,
     })
@@ -420,6 +432,7 @@ mod tests {
             price_output_per_mtok: None,
             max_output_tokens: Some(4096),
             thinking_budget_tokens: None,
+            reasoning_effort: None,
             updated_by: TEST_USER.to_string(),
             updated_at_secs: 300,
         }

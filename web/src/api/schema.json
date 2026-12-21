@@ -3571,6 +3571,16 @@
       ],
       "type": "object"
     },
+    "ReasoningEffort": {
+      "description": "How much a reasoning model thinks before it answers, sent as\n`reasoning_effort` to a connection that speaks the OpenAI API. Providers\naccept different sets: DeepSeek takes all four, and some models take no\n`max`. A provider refuses a value its model does not take.",
+      "enum": [
+        "none",
+        "low",
+        "high",
+        "max"
+      ],
+      "type": "string"
+    },
     "ReviewState": {
       "enum": [
         "approved",
@@ -4321,6 +4331,17 @@
             "null"
           ]
         },
+        "reasoning_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "thinking_budget_tokens": {
           "default": null,
           "format": "uint32",
@@ -4606,6 +4627,17 @@
             "number",
             "null"
           ]
+        },
+        "reasoning_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningEffort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sent with each call on a connection that speaks the OpenAI API. None\nsends none, so the provider's default applies."
         },
         "thinking_budget_tokens": {
           "format": "uint32",

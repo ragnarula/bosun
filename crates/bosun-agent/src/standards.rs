@@ -1,11 +1,13 @@
 //! Repo-standards discovery: the loop asks the node's executor which of
 //! `AGENTS.md` and `CLAUDE.md` the working copy holds at its root, so the
 //! system prompt can name them. The contents stay on the node; the model
-//! reads them on demand with the file tools.
+//! reads them on demand with the file tools. The same answer carries the
+//! node's platform and whether the working copy is a git repository.
 
 use std::time::Duration;
 
 use anyhow::Context;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -20,13 +22,27 @@ const REPO_STANDARDS_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// failure is retried briefly before giving up, like the skills fetch.
 const REPO_STANDARDS_FETCH_ATTEMPTS: usize = 4;
 
-/// Fetches the repo-standard files present at the working copy's root from
-/// the node's executor. Ok with an empty list when the working copy holds
-/// neither file.
+/// What the node reports about a session's working copy. Each fact holds for
+/// the whole session. A node older than a fact leaves it out, so each is
+/// optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct WorkingCopyFacts {
+    /// The repo-standard files present at the root, in canonical order.
+    #[serde(rename = "present")]
+    pub standards: Vec<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    /// Whether the working copy is a git repository.
+    pub git: Option<bool>,
+}
+
+/// Fetches the repo-standard files present at the working copy's root, and
+/// the other working-copy facts, from the node's executor. The standards list
+/// is empty when the working copy holds neither file.
 pub async fn fetch_repo_standards(
     tools: &dyn ToolExecutor,
     session_id: &str,
-) -> Result<Vec<String>, anyhow::Error> {
+) -> Result<WorkingCopyFacts, anyhow::Error> {
     let mut last_error = None;
     for _ in 0..REPO_STANDARDS_FETCH_ATTEMPTS {
         match fetch_repo_standards_once(tools, session_id).await {
@@ -43,7 +59,7 @@ pub async fn fetch_repo_standards(
 async fn fetch_repo_standards_once(
     tools: &dyn ToolExecutor,
     session_id: &str,
-) -> Result<Vec<String>, anyhow::Error> {
+) -> Result<WorkingCopyFacts, anyhow::Error> {
     let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
     let outcome = tokio::time::timeout(
         REPO_STANDARDS_CALL_TIMEOUT,
@@ -63,8 +79,8 @@ async fn fetch_repo_standards_once(
             outcome.content
         );
     }
-    let present = outcome.content.get("present").ok_or_else(|| {
-        anyhow::anyhow!("the node's repo-standards response has no \"present\" field")
-    })?;
-    Ok(serde_json::from_value(present.clone())?)
+    if outcome.content.get("present").is_none() {
+        anyhow::bail!("the node's repo-standards response has no \"present\" field");
+    }
+    Ok(serde_json::from_value(outcome.content)?)
 }

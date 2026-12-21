@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use bosun_common::config::ModelSlot;
+use bosun_common::types::ReasoningEffort;
 use bosun_store::store::StoreError;
 use bosun_store::team_models::TeamModel;
 use bosun_store::team_store::TeamStore;
@@ -19,11 +20,23 @@ use crate::model_url::ModelUrlRefused;
 use crate::model_url::TeamHttp;
 use crate::openai::OpenAi;
 use crate::provider::DEFAULT_MAX_OUTPUT_TOKENS;
+use crate::provider::OPENAI_DEFAULT_MAX_OUTPUT_TOKENS;
 use crate::provider::Provider;
 use crate::provider::ProviderError;
 
 /// The providers `provider_for` builds an adapter for.
 pub const SUPPORTED_PROVIDERS: [&str; 2] = ["anthropic", "openai"];
+
+/// How a model's completions are bounded and how much it thinks. Each value
+/// left None takes the adapter's default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelSettings {
+    pub max_output_tokens: Option<u32>,
+    /// Read by the Anthropic adapter.
+    pub thinking_budget_tokens: Option<u32>,
+    /// Read by the OpenAI adapter.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
 
 /// Build the adapter of provider `kind` for model `name` with `api_key`.
 /// The adapter sends its requests through `http`, so every call shares one
@@ -32,19 +45,24 @@ pub fn provider_for(
     kind: &str,
     name: &str,
     base_url: Option<&str>,
-    max_output_tokens: Option<u32>,
-    thinking_budget_tokens: Option<u32>,
+    settings: ModelSettings,
     api_key: &str,
     http: &reqwest::Client,
 ) -> Result<Box<dyn Provider>, ProviderError> {
-    let max_output_tokens = max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let ModelSettings {
+        max_output_tokens,
+        thinking_budget_tokens,
+        reasoning_effort,
+    } = settings;
     match kind {
+        // The Anthropic API reads no reasoning effort: the thinking budget
+        // sets how much the model thinks there.
         "anthropic" => Ok(Box::new(Anthropic::new(
             http.clone(),
             name,
             api_key,
             base_url,
-            max_output_tokens,
+            max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
             thinking_budget_tokens,
         ))),
         "openai" => Ok(Box::new(OpenAi::new(
@@ -52,7 +70,8 @@ pub fn provider_for(
             name,
             api_key,
             base_url,
-            max_output_tokens,
+            max_output_tokens.unwrap_or(OPENAI_DEFAULT_MAX_OUTPUT_TOKENS),
+            reasoning_effort,
         ))),
         other => Err(ProviderError::UnsupportedProvider {
             name: other.to_string(),
@@ -365,10 +384,13 @@ async fn connect_team_model(
         &connection.kind,
         &team_model.model_name,
         base_url.as_ref().map(|_| connection.base_url.as_str()),
-        team_model.max_output_tokens.or(slot.max_output_tokens),
-        team_model
-            .thinking_budget_tokens
-            .or(slot.thinking_budget_tokens),
+        ModelSettings {
+            max_output_tokens: team_model.max_output_tokens.or(slot.max_output_tokens),
+            thinking_budget_tokens: team_model
+                .thinking_budget_tokens
+                .or(slot.thinking_budget_tokens),
+            reasoning_effort: team_model.reasoning_effort,
+        },
         &connection.key,
         team_http.client(),
     )
@@ -421,8 +443,11 @@ mod tests {
             kind,
             name,
             None,
-            max_output_tokens,
-            thinking_budget_tokens,
+            ModelSettings {
+                max_output_tokens,
+                thinking_budget_tokens,
+                reasoning_effort: None,
+            },
             "sk-test",
             &reqwest::Client::new(),
         )
@@ -442,7 +467,12 @@ mod tests {
         let provider = build("openai", "gpt-test").unwrap();
         assert_eq!(provider.name(), "openai");
         assert_eq!(provider.model(), "gpt-test");
-        assert_eq!(provider.max_output_tokens(), DEFAULT_MAX_OUTPUT_TOKENS);
+        // A thinking model counts its reasoning against this budget, so an
+        // OpenAI-style model gets the larger default.
+        assert_eq!(
+            provider.max_output_tokens(),
+            OPENAI_DEFAULT_MAX_OUTPUT_TOKENS
+        );
     }
 
     #[test]
@@ -505,6 +535,7 @@ mod tests {
             price_output_per_mtok: None,
             max_output_tokens: None,
             thinking_budget_tokens: None,
+            reasoning_effort: None,
             updated_by: TEST_USER.to_string(),
             updated_at_secs: 0,
         };
@@ -619,6 +650,7 @@ mod tests {
             price_output_per_mtok: None,
             max_output_tokens: None,
             thinking_budget_tokens: None,
+            reasoning_effort: None,
             updated_by: TEST_USER.to_string(),
             updated_at_secs: 0,
         }
@@ -739,7 +771,7 @@ mod tests {
         assert_eq!(budgets("main", None, None).await, 8000);
         assert_eq!(
             budgets("flash", None, None).await,
-            DEFAULT_MAX_OUTPUT_TOKENS
+            OPENAI_DEFAULT_MAX_OUTPUT_TOKENS
         );
     }
 

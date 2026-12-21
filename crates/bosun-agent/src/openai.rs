@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions adapter: serializes the canonical call and parses
 //! the streamed response back into [`StreamEvent`]s.
 
+use bosun_common::types::ReasoningEffort;
 use futures_util::stream::BoxStream;
 use serde_json::Value;
 use serde_json::json;
@@ -26,6 +27,9 @@ const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 pub struct OpenAi {
     inner: ProviderAdapter,
     max_output_tokens: u32,
+    /// Sent as `reasoning_effort` when set; otherwise the provider's default
+    /// applies.
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl OpenAi {
@@ -35,10 +39,12 @@ impl OpenAi {
         api_key: &str,
         base_url: Option<&str>,
         max_output_tokens: u32,
+        reasoning_effort: Option<ReasoningEffort>,
     ) -> Self {
         Self {
             inner: ProviderAdapter::new(client, model, api_key, base_url, DEFAULT_BASE_URL),
             max_output_tokens,
+            reasoning_effort,
         }
     }
 
@@ -47,14 +53,18 @@ impl OpenAi {
         if let Some(context) = call.session_context {
             append_openai_session_context(&mut messages, context);
         }
-        json!({
+        let mut body = json!({
             "model": call.model,
             "max_tokens": call.max_tokens,
             "stream": true,
             "messages": messages,
             "tools": openai_tools(&call.tools),
             "stream_options": { "include_usage": true },
-        })
+        });
+        if let Some(effort) = self.reasoning_effort {
+            body["reasoning_effort"] = json!(effort.as_str());
+        }
+        body
     }
 }
 
@@ -306,6 +316,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -317,6 +328,11 @@ mod tests {
         let body = captured.body;
         assert_eq!(body["model"], "gpt-test");
         assert_eq!(body["max_tokens"], 100);
+        assert_eq!(
+            body.get("reasoning_effort"),
+            None,
+            "no effort set sends none, so the provider's default applies"
+        );
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"], json!({ "include_usage": true }));
         assert_eq!(
@@ -331,6 +347,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_set_reasoning_effort_is_sent_with_the_request() {
+        for (effort, sent) in [
+            (ReasoningEffort::None, "none"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            let server = FakeProvider::start(|_| sse_response(&[])).await;
+            let provider = OpenAi::new(
+                reqwest::Client::new(),
+                "deepseek-flash",
+                "sk-test",
+                Some(&server.url()),
+                crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+                Some(effort),
+            );
+            collect_stream(&provider, provider_call("deepseek-flash")).await;
+            assert_eq!(server.captured().body["reasoning_effort"], sent);
+        }
+    }
+
+    #[tokio::test]
     async fn the_session_context_ends_the_request_and_the_system_prompt_is_untouched() {
         let server = FakeProvider::start(|_| sse_response(&[])).await;
         let provider = OpenAi::new(
@@ -339,6 +377,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
         let mut call = provider_call("gpt-test");
         call.session_context = Some("[session context] todos");
@@ -414,6 +453,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -472,6 +512,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -511,6 +552,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -551,6 +593,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -603,6 +646,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -661,6 +705,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;
@@ -696,6 +741,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         assert_non_200_is_an_error_item(&provider, provider_call("gpt-test")).await;
@@ -760,6 +806,7 @@ mod tests {
             "sk-test",
             Some(&server.url()),
             crate::provider::DEFAULT_MAX_OUTPUT_TOKENS,
+            None,
         );
 
         let events = collect_stream(&provider, provider_call("gpt-test")).await;

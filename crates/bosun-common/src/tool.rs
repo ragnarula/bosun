@@ -210,7 +210,7 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".into(),
-            description: "Replace a single occurrence of `old` with `new` in a file.".into(),
+            description: "Replace `old` with `new` in a file. `old` must match the file exactly, including whitespace and indentation, and must occur exactly once: include enough of the lines around it to make it unique. The edit is refused when `old` is not found or occurs more than once.".into(),
             schema: json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}),
         },
         ToolSpec {

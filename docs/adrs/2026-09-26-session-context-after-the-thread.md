@@ -3,6 +3,8 @@
 **Date:** 2026-09-26
 **Author:** Raghav
 
+> Extended by `2026-12-21-time-and-place-in-the-model-request.md`: the system prompt also holds a line with the session's working directory, node and platform, and each wake input carries the time its row was written. Both stay the same from one request to the next. The session context block is unchanged.
+
 ## Context
 
 Every request the agent loop sends starts with the system prompt, then the thread. `2026-09-12-layered-system-prompt.md` put all of the session's context in the system prompt: the repo-standards notice, the persona catalog, the skill advertisements, the todo list, and the live-children manifest. `2026-09-06-mid-wake-child-visibility.md` rebuilds the manifest before every turn, so it reports each child's current state and latest authored message.

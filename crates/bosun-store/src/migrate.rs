@@ -36,6 +36,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 6,
         sql: include_str!("../migrations/0006_team_models.sql"),
     },
+    Migration {
+        version: 7,
+        sql: include_str!("../migrations/0007_message_times_and_effort.sql"),
+    },
 ];
 
 /// Any fixed number: every migrator takes this advisory lock, so two of them

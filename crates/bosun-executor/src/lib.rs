@@ -466,11 +466,24 @@ pub async fn run_call(
                 .map_err(ExecutorError::from)
                 .map(|diff| serde_json::to_value(diff).expect("a file diff serializes"))
         }
-        "repo_standards" => {
-            run_blocking_infallible(&state.session_dir, tools::repo_standards_present)
-                .await
-                .map(|present| json!({ "present": present }))
-        }
+        // Named for its first answer: the repo-standard files present. It also
+        // reports the facts about the working copy that hold for the whole
+        // session, which the control plane puts in the system prompt.
+        "repo_standards" => run_blocking_infallible(&state.session_dir, |dir| {
+            (
+                tools::repo_standards_present(dir),
+                dir.join(".git").exists(),
+            )
+        })
+        .await
+        .map(|(present, git)| {
+            json!({
+                "present": present,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "git": git,
+            })
+        }),
         _ => {
             return Err(ExecutorError::UnknownTool {
                 tool: tool.to_string(),
@@ -1733,7 +1746,7 @@ mod tests {
         let CallOutcome::Result { content } = outcome else {
             panic!("repo_standards must not stream");
         };
-        assert_eq!(content, json!({ "present": [] }), "neither file lists none");
+        assert_eq!(content["present"], json!([]), "neither file lists none");
 
         // One file at the root lists its name; the contents never travel.
         std::fs::write(root.join("CLAUDE.md"), "claude body").unwrap();
@@ -1743,7 +1756,7 @@ mod tests {
         let CallOutcome::Result { content } = outcome else {
             panic!("repo_standards must not stream");
         };
-        assert_eq!(content, json!({ "present": ["CLAUDE.md"] }));
+        assert_eq!(content["present"], json!(["CLAUDE.md"]));
         assert!(
             !content.to_string().contains("claude body"),
             "the response must carry presence, never contents"
@@ -1757,7 +1770,35 @@ mod tests {
         let CallOutcome::Result { content } = outcome else {
             panic!("repo_standards must not stream");
         };
-        assert_eq!(content, json!({ "present": ["AGENTS.md", "CLAUDE.md"] }));
+        assert_eq!(content["present"], json!(["AGENTS.md", "CLAUDE.md"]));
+    }
+
+    #[tokio::test]
+    async fn repo_standards_reports_the_platform_and_whether_the_copy_is_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = state(root, Permission::ReadWrite);
+        let content = |outcome| match outcome {
+            CallOutcome::Result { content } => content,
+            _ => panic!("repo_standards must not stream"),
+        };
+
+        let plain = content(
+            call(&state, "run-1", "repo_standards", json!({}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(plain["os"], json!(std::env::consts::OS));
+        assert_eq!(plain["arch"], json!(std::env::consts::ARCH));
+        assert_eq!(plain["git"], json!(false));
+
+        init_repo(root);
+        let repo = content(
+            call(&state, "run-2", "repo_standards", json!({}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(repo["git"], json!(true));
     }
 
     #[tokio::test]

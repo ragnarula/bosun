@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use bosun_agent::adapters::Models;
-use bosun_agent::agent_loop::COMPACT_AT_INPUT_TOKENS;
+use bosun_agent::agent_loop::CONTEXT_WINDOW_TOKENS;
 use bosun_agent::agent_loop::ChildSpawner;
 use bosun_agent::agent_loop::DeltaSink;
 use bosun_agent::agent_loop::LoopDeps;
@@ -147,7 +147,7 @@ impl AgentRegistry {
                 git_states: self.git_states.clone(),
             }),
             delta_sink: Arc::new(LiveSink { tx: sender }),
-            compact_at_input_tokens: COMPACT_AT_INPUT_TOKENS,
+            compact_at_input_tokens: CONTEXT_WINDOW_TOKENS,
             summary_idle_before: SUMMARY_IDLE_BEFORE,
             personas: self.personas.clone(),
             spawner: self.spawner.read().unwrap().clone(),

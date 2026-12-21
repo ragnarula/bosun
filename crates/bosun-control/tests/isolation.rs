@@ -422,6 +422,7 @@ impl Team {
                 price_output_per_mtok: None,
                 max_output_tokens: None,
                 thinking_budget_tokens: None,
+                reasoning_effort: None,
                 updated_by: self.user.to_string(),
                 updated_at_secs: 0,
             })

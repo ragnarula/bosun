@@ -991,8 +991,9 @@ impl TeamStore {
                 }));
             }
             insert_session(tx, self.team(), fork, created_by).await?;
-            for (_, message) in window {
-                insert_message(tx, self.team(), &self.key, &fork.id, message).await?;
+            for (source_id, message) in window {
+                let copy_id = insert_message(tx, self.team(), &self.key, &fork.id, message).await?;
+                copy_message_time(tx, *source_id, copy_id).await?;
             }
             copy_tool_calls(tx, self.team(), &fork.id, original_id, window).await?;
             Ok(window.len())
@@ -1500,6 +1501,37 @@ impl TeamStore {
                 .await
                 .context("failed to query messages")?;
             rows.iter().map(message_from_row).collect()
+        })
+        .await
+    }
+
+    /// When each of the session's messages `ids` was written, in unix
+    /// milliseconds UTC. A message written before the time was kept is left
+    /// out.
+    pub async fn message_times(
+        &self,
+        session_id: &str,
+        ids: &[i64],
+    ) -> Result<Vec<(i64, u64)>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.in_team(async |tx| {
+            let rows = tx
+                .query(
+                    "SELECT id, created_at_ms FROM messages
+                     WHERE session_id = $1 AND id = ANY($2) AND created_at_ms IS NOT NULL",
+                    &[&session_id, &ids],
+                )
+                .await
+                .context("failed to query message times")?;
+            rows.iter()
+                .map(|row| {
+                    let id: i64 = row.try_get(0).context("failed to read a message id")?;
+                    let at_ms: i64 = row.try_get(1).context("failed to read a message time")?;
+                    Ok((id, at_ms as u64))
+                })
+                .collect()
         })
         .await
     }
@@ -2366,8 +2398,9 @@ impl TeamStore {
                 return Ok(DecisionChatOpen::Exists { chat_id });
             }
             insert_session(tx, self.team(), chat, created_by).await?;
-            for (_, message) in window {
-                insert_message_row(tx, self.team(), &chat.id, message).await?;
+            for (source_id, message) in window {
+                let copy_id = insert_message_row(tx, self.team(), &chat.id, message).await?;
+                copy_message_time(tx, *source_id, copy_id).await?;
             }
             copy_tool_calls(tx, self.team(), &chat.id, &decision.session_id, window).await?;
             insert_message_row(
@@ -3913,6 +3946,25 @@ async fn insert_session(
     Ok(())
 }
 
+/// Gives the copy `copy_id` of message `source_id` the time the source was
+/// written, so a copied thread shows the model when its inputs arrived, not
+/// when it was copied. A source written before times were kept leaves the copy
+/// with none.
+async fn copy_message_time(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    copy_id: i64,
+) -> Result<(), anyhow::Error> {
+    tx.execute(
+        "UPDATE messages SET created_at_ms = (SELECT created_at_ms FROM messages WHERE id = $1)
+         WHERE id = $2",
+        &[&source_id, &copy_id],
+    )
+    .await
+    .context("failed to copy a message's time")?;
+    Ok(())
+}
+
 /// Appends one message row for a session, and the `message` event that carries
 /// it to the session's readers, so a stored line and a replayed one are the same
 /// line. Returns the row's id.
@@ -3969,13 +4021,15 @@ async fn insert_message_row(
 ) -> Result<i64, anyhow::Error> {
     let message_id = tx
         .query_one(
-            "INSERT INTO messages (team_id, session_id, role, block) VALUES ($1, $2, $3, $4)
+            "INSERT INTO messages (team_id, session_id, role, block, created_at_ms)
+             VALUES ($1, $2, $3, $4, $5)
              RETURNING id",
             &[
                 &team,
                 &session_id,
                 &serde_json::to_string(&message.role)?,
                 &serde_json::to_string(&message.block)?,
+                &(now_ms() as i64),
             ],
         )
         .await

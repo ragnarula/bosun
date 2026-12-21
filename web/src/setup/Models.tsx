@@ -132,6 +132,18 @@ function text(value: number | null | undefined): string {
   return value == null ? "" : String(value);
 }
 
+type Effort = NonNullable<SetTeamModelRequest["reasoning_effort"]>;
+
+/** The efforts a team may send, with their labels. Default sends none, so the
+ * provider's own default applies. */
+const EFFORTS: [Effort | undefined, string][] = [
+  [undefined, "Default"],
+  ["none", "None"],
+  ["low", "Low"],
+  ["high", "High"],
+  ["max", "Max"],
+];
+
 /** The form that sends `slot` to one of `connections` with a model name and
  * optional prices and budgets, or removes its mapping, which `onSave` gets
  * as null. */
@@ -164,6 +176,13 @@ function ModelForm({
   const [thinkingBudget, setThinkingBudget] = useState(
     text(stored?.thinking_budget_tokens),
   );
+  const [effort, setEffort] = useState<Effort | undefined>(
+    stored?.reasoning_effort ?? undefined,
+  );
+  // Only the OpenAI API reads an effort: on Anthropic the thinking budget
+  // sets how much the model thinks.
+  const takesEffort =
+    connections.find((each) => each.name === connection)?.kind === "openai";
 
   const choice: SetTeamModelRequest = {
     connection,
@@ -172,6 +191,7 @@ function ModelForm({
     price_output_per_mtok: numberOf(outputPrice),
     max_output_tokens: numberOf(outputBudget),
     thinking_budget_tokens: numberOf(thinkingBudget),
+    reasoning_effort: takesEffort ? effort : undefined,
   };
   const valid =
     connection !== "" &&
@@ -275,6 +295,30 @@ function ModelForm({
               onChange={(event) => setThinkingBudget(event.target.value)}
             />
           </label>
+          {takesEffort && (
+            <>
+              <div
+                role="group"
+                aria-label="Reasoning effort"
+                className={styles.segments}
+              >
+                {EFFORTS.map(([value, label]) => (
+                  <button
+                    key={label}
+                    type="button"
+                    aria-pressed={effort === value}
+                    onClick={() => setEffort(value)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className={styles.note}>
+                Reasoning effort. Default leaves it to the provider, which
+                refuses an effort its model does not take.
+              </p>
+            </>
+          )}
         </>
       )}
       <button

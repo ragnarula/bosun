@@ -3,6 +3,8 @@
 **Date:** 2026-09-12
 **Author:** Raghav
 
+> The contract no longer asks the model to keep it secret: it holds no secret, and the line kept the reader from asking why an agent acted as it did. It keeps the rule on credentials and secrets.
+
 > Superseded in part by `2026-09-26-session-context-after-the-thread.md`: the todo list and the live-children manifest leave the system prompt and follow the thread as a session context block. The contract, the persona role, the repo-standards notice, the persona catalog, and the skill advertisements stay in the system prompt as decided here.
 
 ## Context
