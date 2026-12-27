@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::secrets::SecretEnv;
 use crate::session::Permission;
 
 /// How much a reasoning model thinks before it answers, sent as
@@ -233,6 +234,10 @@ pub enum NodeCommand {
         #[serde(rename = "ref")]
         git_ref: Option<String>,
         permission: Permission,
+        /// Secrets for `git clone` only. With `GITHUB_TOKEN`, git answers
+        /// `https://github.com` with it.
+        #[serde(default, skip_serializing_if = "SecretEnv::is_empty")]
+        env: SecretEnv,
     },
     Dev {
         id: u64,
@@ -395,6 +400,9 @@ pub struct NodeCloneRequest {
     #[serde(rename = "ref")]
     pub git_ref: Option<String>,
     pub permission: Permission,
+    /// Secrets for `git clone` only, as `NodeCommand::Clone` carries them.
+    #[serde(default, skip_serializing_if = "SecretEnv::is_empty")]
+    pub env: SecretEnv,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -528,6 +536,7 @@ mod tests {
             repo_url: "https://example.com/repo".into(),
             git_ref: Some("main".into()),
             permission: Permission::ReadOnly,
+            env: SecretEnv::default(),
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["permission"], "read_only");

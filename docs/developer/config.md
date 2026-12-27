@@ -488,6 +488,16 @@ repository on it, and the session's tools run there from then on.
 provisioner's own Docker engine. A sandbox node runs only its own session. It
 is shown in Setup, Machines, and is never offered in the start box.
 
+A sandbox has no SSH key and no credentials of its own. It clones a GitHub
+SSH address, such as `git@github.com:owner/repo.git`, over https instead, and
+with the team's `GITHUB_TOKEN` secret when the team has one: git answers
+`https://github.com`, and no other host, with the token, for the clone only.
+The working copy's `.git/config` does not keep it. A private repository needs
+that secret, with read access to the repository. When a clone fails and the
+team has no `GITHUB_TOKEN`, `provision` says so. The sandbox stays up after a
+failed clone, so the next `provision` call clones again in it. A session on a
+machine still clones with that machine's own credentials.
+
 Stopping a session queues a destroy job for each of its sandboxes. A destroy
 that succeeds removes the sandbox's node, so its token stops working. A boot
 of the control plane queues a destroy for every sandbox whose session no

@@ -15,6 +15,28 @@ use crate::git_state::GitState;
 /// with.
 pub const GITHUB_TOKEN_SECRET: &str = "GITHUB_TOKEN";
 
+/// The git `-c` options that answer `https://github.com`, and no other host,
+/// with the `GITHUB_TOKEN` in git's environment. The empty helper first
+/// stops a helper the machine configures from answering for GitHub. Git does
+/// not write `-c` options into the repository's config.
+pub const GITHUB_CREDENTIAL_ARGS: [&str; 4] = [
+    "-c",
+    "credential.helper=",
+    "-c",
+    "credential.https://github.com.helper=!f() { echo username=x-access-token; echo \"password=$GITHUB_TOKEN\"; }; f",
+];
+
+/// The https form of a GitHub SSH address, such as
+/// `git@github.com:owner/repo.git` or `ssh://git@github.com/owner/repo`, so a
+/// machine with no SSH key can clone it with a token. None for any other
+/// address.
+pub fn github_https_url(url: &str) -> Option<String> {
+    let path = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    (!path.is_empty()).then(|| format!("https://github.com/{path}"))
+}
+
 /// What a session's changes are counted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -256,6 +278,19 @@ pub fn edit_message(path: &str, content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_github_ssh_address_has_an_https_form_and_no_other_address_does() {
+        for (url, https) in [
+            ("git@github.com:o/r.git", Some("https://github.com/o/r.git")),
+            ("ssh://git@github.com/o/r", Some("https://github.com/o/r")),
+            ("https://github.com/o/r.git", None),
+            ("git@gitlab.com:o/r.git", None),
+            ("git@github.com:", None),
+        ] {
+            assert_eq!(github_https_url(url).as_deref(), https, "{url}");
+        }
+    }
     use crate::crew::FileOp;
 
     fn commit(sha: &str, pushed: bool) -> CommitInfo {

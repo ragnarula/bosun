@@ -87,3 +87,7 @@ The requirements are in `docs/prds/sandboxes.md`. Fixed going in:
 - A template's provider needs credentials that the team wants to keep in Setup, Secrets instead of the provisioner's environment.
 - Provisioning a sandbox costs money a team wants a person to approve.
 - A provisioner needs to run several jobs at once.
+
+## Notes
+
+- 2026-12-27: a sandbox has no credentials of its own, so the clone changed after all. `NodeCommand::Clone` carries an `env` of secrets for `git clone` only. A sandbox's clone turns a GitHub SSH address into its https form (`github_https_url` in `crates/bosun-common/src/edits.rs`) and sends the team's `GITHUB_TOKEN`, which git gives to `https://github.com` only, through the credential helper `git_push` already used (`GITHUB_CREDENTIAL_ARGS`). A session on a machine sends no `env` and clones with the machine's own credentials.

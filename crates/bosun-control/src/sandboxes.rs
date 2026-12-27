@@ -20,7 +20,10 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use bosun_agent::agent_loop::ProvisionError;
 use bosun_agent::agent_loop::SandboxProvisioner;
+use bosun_common::edits::GITHUB_TOKEN_SECRET;
+use bosun_common::edits::github_https_url;
 use bosun_common::error::ErrorExt;
+use bosun_common::secrets::SecretEnv;
 use bosun_common::session::Permission;
 use bosun_common::types::ClaimJobResponse;
 use bosun_common::types::CommandResult;
@@ -196,13 +199,26 @@ async fn provision(
     };
 
     let sandbox = wait_until_joined(nodes, tunnels, store, &sandbox.id).await?;
+    // A sandbox has no SSH key and no credentials of its own: it clones a
+    // GitHub repository over https, with the team's GITHUB_TOKEN when the
+    // team has one.
+    let github_token = store
+        .secret_value(GITHUB_TOKEN_SECRET)
+        .await
+        .map_err(internal)?;
     let command = match &session.repo_url {
         Some(repo_url) => NodeCommand::Clone {
             id: commands.next_id(),
             session_id: session_id.to_string(),
-            repo_url: repo_url.clone(),
+            repo_url: github_https_url(repo_url).unwrap_or_else(|| repo_url.clone()),
             git_ref: session.git_ref.clone(),
             permission: session.permission,
+            env: SecretEnv(
+                github_token
+                    .iter()
+                    .map(|token| (GITHUB_TOKEN_SECRET.to_string(), token.clone()))
+                    .collect(),
+            ),
         },
         None => NodeCommand::Start {
             id: commands.next_id(),
@@ -211,7 +227,14 @@ async fn provision(
             permission: session.permission,
         },
     };
-    let dir = make_working_copy(commands, &team, &sandbox.node_name, command).await?;
+    let dir = make_working_copy(commands, &team, &sandbox.node_name, command)
+        .await
+        .map_err(|error| match (&error, &github_token, &session.repo_url) {
+            (ProvisionError::Failed(message), None, Some(_)) => failed(format!(
+                "{message}\nThe team has no GITHUB_TOKEN secret. A sandbox has no credentials of its own, so it clones a private GitHub repository with that secret: a team member can add it in Setup, Secrets. The sandbox stays up, so a later provision call clones again in it."
+            )),
+            _ => error,
+        })?;
     store
         .place_session(session_id, &sandbox.node_name, &dir)
         .await

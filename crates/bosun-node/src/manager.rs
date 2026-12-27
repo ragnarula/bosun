@@ -6,6 +6,8 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::Context;
+use bosun_common::edits::GITHUB_CREDENTIAL_ARGS;
+use bosun_common::edits::GITHUB_TOKEN_SECRET;
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Permission;
 use bosun_common::types::DirEntry;
@@ -124,14 +126,7 @@ impl NodeManager {
 
         let dir = self.work_dir.join(&req.session_id);
 
-        let mut command = tokio::process::Command::new("git");
-        command.arg("clone");
-        if let Some(git_ref) = &req.git_ref {
-            command.arg("--branch").arg(git_ref).arg("--single-branch");
-        }
-        let output = command
-            .arg(&req.repo_url)
-            .arg(&dir)
+        let output = clone_command(req, &dir)
             .output()
             .await
             .with_context(|| format!("failed to run git clone for session {}", req.session_id))?;
@@ -564,18 +559,74 @@ async fn cleanup(dir: &Path) {
     }
 }
 
+/// The `git clone` of `req` into `dir`. Git never prompts for a password. A
+/// machine with no credentials of its own, such as a sandbox, gets the team's
+/// GitHub token in `req.env` for this clone only; the working copy's config
+/// does not keep it.
+fn clone_command(req: &NodeCloneRequest, dir: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    if req.env.0.contains_key(GITHUB_TOKEN_SECRET) {
+        command.args(GITHUB_CREDENTIAL_ARGS);
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(&req.env.0)
+        .arg("clone");
+    if let Some(git_ref) = &req.git_ref {
+        command.arg("--branch").arg(git_ref).arg("--single-branch");
+    }
+    command.arg(&req.repo_url).arg(dir);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use bosun_common::secrets::SecretEnv;
     use bosun_common::session::Permission;
     use futures_util::StreamExt;
     use tempfile::tempdir;
 
     use super::*;
 
+    #[test]
+    fn a_clone_with_a_github_token_answers_github_with_it_and_without_one_uses_the_machines_own() {
+        let dir = Path::new("/work/s1");
+        let plain = clone_command(&request("s1", "https://github.com/o/r.git"), dir);
+        let args: Vec<_> = plain.as_std().get_args().collect();
+        assert_eq!(args, ["clone", "https://github.com/o/r.git", "/work/s1"]);
+
+        let mut with_token = request("s1", "https://github.com/o/r.git");
+        with_token.env =
+            SecretEnv([(GITHUB_TOKEN_SECRET.to_string(), "ghp_value123".to_string())].into());
+        let command = clone_command(&with_token, dir);
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[..4], GITHUB_CREDENTIAL_ARGS);
+        assert_eq!(
+            &args[4..],
+            ["clone", "https://github.com/o/r.git", "/work/s1"]
+        );
+        // The token is in git's environment, not in its arguments.
+        assert!(!args.iter().any(|arg| arg.contains("ghp_value123")));
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("GITHUB_TOKEN"),
+            Some(std::ffi::OsStr::new("ghp_value123"))
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("GIT_TERMINAL_PROMPT"),
+            Some(std::ffi::OsStr::new("0"))
+        )));
+    }
+
     fn request(session_id: &str, repo_url: &str) -> NodeCloneRequest {
         NodeCloneRequest {
+            env: Default::default(),
             session_id: session_id.into(),
             repo_url: repo_url.into(),
             git_ref: None,

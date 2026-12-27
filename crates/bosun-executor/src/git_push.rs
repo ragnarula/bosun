@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context;
+use bosun_common::edits::GITHUB_CREDENTIAL_ARGS;
 use bosun_common::edits::GITHUB_TOKEN_SECRET;
 use bosun_common::secrets::Redactor;
 use bosun_common::secrets::SecretEnv;
@@ -23,10 +24,6 @@ const MAX_PUSH_OUTPUT_BYTES: usize = 16 * 1024;
 /// `timeout(1)` reports it.
 const TIMED_OUT_EXIT_CODE: i32 = 124;
 
-/// The credential helper git runs for `https://github.com` only. It answers
-/// with the token from the environment git was given.
-const GITHUB_CREDENTIAL_HELPER: &str = "credential.https://github.com.helper=!f() { echo username=x-access-token; echo \"password=$GITHUB_TOKEN\"; }; f";
-
 #[derive(Debug, Serialize)]
 pub struct PushOutcome {
     /// What git printed, with each value of `env` replaced.
@@ -40,7 +37,7 @@ pub struct PushOutcome {
 fn push_args(with_github_token: bool) -> Vec<&'static str> {
     let mut args = Vec::new();
     if with_github_token {
-        args.extend(["-c", "credential.helper=", "-c", GITHUB_CREDENTIAL_HELPER]);
+        args.extend(GITHUB_CREDENTIAL_ARGS);
     }
     args.extend(["push", "-u", "origin", "HEAD"]);
     args

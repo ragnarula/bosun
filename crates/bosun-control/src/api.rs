@@ -76,6 +76,7 @@ use bosun_common::seal::MasterKey;
 use bosun_common::secrets::MAX_SECRET_NAME_BYTES;
 use bosun_common::secrets::MAX_SECRET_VALUE_BYTES;
 use bosun_common::secrets::MIN_SECRET_VALUE_CHARS;
+use bosun_common::secrets::SecretEnv;
 use bosun_common::secrets::SecretInfo;
 use bosun_common::secrets::secret_name_is_valid;
 use bosun_common::secrets::secret_value_is_valid;
@@ -2375,6 +2376,8 @@ async fn create_session(
             repo_url: repo_url.clone(),
             git_ref: git_ref.clone(),
             permission: config.permission,
+            // A machine clones with its own credentials.
+            env: SecretEnv::default(),
         },
         SessionSource::Dir { path } => NodeCommand::Dev {
             id: state.commands.next_id(),
@@ -2555,6 +2558,7 @@ async fn fork(
         repo_url,
         git_ref: original.git_ref.clone(),
         permission: original.permission,
+        env: SecretEnv::default(),
     };
     let node_session = enqueue_and_await(&state, &caller.team_id, &original.node, command)
         .await

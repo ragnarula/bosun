@@ -132,12 +132,14 @@ pub async fn execute(manager: &Arc<NodeManager>, command: NodeCommand) -> Comman
             repo_url,
             git_ref,
             permission,
+            env,
         } => {
             let request = NodeCloneRequest {
                 session_id,
                 repo_url,
                 git_ref,
                 permission,
+                env,
             };
             match manager.run_clone(&request).await {
                 Ok(record) => CommandResult::Session {
