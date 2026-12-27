@@ -350,6 +350,10 @@ without that server's tools and shows a warning.
 | `ca_cert` | none | PEM certificate the node trusts in addition to the system roots, for a control plane behind a private CA |
 | `update.enabled` | `true` | Whether the node fetches a released binary for the control plane's announced version and auto-updates to it |
 | `update.base_url` | none | Release feed the node fetches update archives from. Overrides `BOSUN_UPDATE_BASE_URL`, then GitHub Releases for this repository |
+| `provisioner.enabled` | `false` | Whether the node runs template jobs for its team's sandboxes |
+| `provisioner.only` | `false` | Whether the node only provisions. The control plane places no session on it, and the start box does not offer it |
+| `provisioner.labels` | none | Labels a template may require of the provisioner that runs it, such as `docker` or `london` |
+| `provisioner.tofu` | `tofu` | The OpenTofu binary: a path, or a name looked up on `PATH` |
 
 `browse_roots` confines every directory a caller names: the directory
 listing, a session's `dir` source, and the `dir` a `spawn` tool call places a
@@ -388,6 +392,73 @@ or its token is wrong, the node logs an error and exits with status 2. Set the
 service manager not to restart on that status, for example
 `RestartPreventExitStatus=2` in a systemd unit, and enrol the node again with
 `--join`.
+
+### Provisioners and sandboxes
+
+A session can start with no compute (`"sandbox": true` in
+`POST /api/v1/teams/{team}/sessions`, with a repository source and no node).
+Its agent calls the `provision` tool when it needs to run a command or touch
+files. The tool takes one of the team's templates, and with no template it
+lists them.
+
+A template is an OpenTofu module that a team admin saves in Setup,
+Templates (`PUT /api/v1/teams/{team}/templates/{name}`), with a description,
+an isolation level (`process`, `container` or `vm`) and the labels a
+provisioner must carry. Each save is a new version. A sandbox keeps the
+version that made it, and its destroy runs that version. A template that made
+a sandbox that still exists cannot be deleted.
+
+A save is refused with `template_invalid` when `main.tf` does not parse as
+HCL, when it declares a variable with no default that no job passes, or when
+it never uses `var.join_token`. The control plane checks this without
+running `tofu`, because `tofu` starts the providers a module names.
+
+Each provisioner that carries a template's labels then checks the newest
+version once: it runs `tofu init` and `tofu validate`, and makes nothing.
+`GET /api/v1/teams/{team}/templates` shows each check with its output. A
+provisioner whose check of a version failed gets no job of that version, and
+`provision` refuses a template when no provisioner that passed is up.
+
+`POST /api/v1/teams/{team}/templates/{name}/trials` (admins only) tries the
+newest version: it makes a sandbox, waits for it to join and make a working
+directory, and destroys it. `GET .../templates/{name}/trials` shows the
+newest ten trials with their jobs. A trial passed when it has `ready_at_secs`.
+
+`provision` writes a sandbox and queues its apply job. A node with
+`[provisioner] enabled` claims it on `POST /node/v1/jobs/claim`. It runs
+`tofu init` and `tofu apply` in `<work_dir>/provision/<job id>`, with the
+template as `main.tf` and the sandbox's last state, and posts the outcome,
+the new state and the end of the output to `POST /node/v1/jobs/{id}`. The
+control plane keeps the state sealed with the team's key, so the provisioner
+keeps nothing between jobs. A provisioner runs one job at a time, and stops a
+job after 15 minutes. A job it claimed and did not report is failed the next
+time it asks for one.
+
+Every job gets these variables in `bosun.auto.tfvars.json`. A template
+declares the ones it uses:
+
+| Variable | Value |
+|---|---|
+| `sandbox_id` | The sandbox's id |
+| `node_name` | The node name the sandbox joins as, `sandbox-<id>` |
+| `cp_url` | The control plane's `public_url`. With none set, `provision` refuses |
+| `bosun_version` | The control plane's version |
+| `join_token` | An enrolment token made for the sandbox, valid for one hour. Empty for a destroy |
+| `bosun_binary` | The path of the provisioner's own `bosun` binary |
+
+The template must start something that runs
+`bosun node --join <join_token>` with `cp_url` and `node_name`. That node is
+the sandbox. Once it is up, the control plane clones the session's
+repository on it, and the session's tools run there from then on.
+`deploy/templates/docker/main.tf` does this with a container on the
+provisioner's own Docker engine. A sandbox node runs only its own session. It
+is shown in Setup, Machines, and is never offered in the start box.
+
+Stopping a session queues a destroy job for each of its sandboxes. A destroy
+that succeeds removes the sandbox's node, so its token stops working. A boot
+of the control plane queues a destroy for every sandbox whose session no
+longer exists. A sandbox keeps nothing: work that must last is pushed to
+the branch.
 
 ## Upgrading from a single-user release
 

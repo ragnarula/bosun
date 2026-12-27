@@ -182,6 +182,32 @@ pub enum ApiError {
     #[error("a folder is on one node; name the node the folder is on")]
     FolderNeedsNode,
 
+    #[error("node {node} runs no sessions: it only provisions, or it is a sandbox")]
+    NodeRunsNoSessions { node: String },
+
+    #[error("a session in a sandbox works on a repository and names no node")]
+    SandboxNeedsRepository,
+
+    #[error("template {name} was not found")]
+    TemplateNotFound { name: String },
+
+    #[error("template {name} made a sandbox that still exists")]
+    TemplateInUse { name: String },
+
+    #[error("the template is not valid: {detail}")]
+    TemplateInvalid { detail: String },
+
+    #[error("job {id} was not found")]
+    JobNotFound { id: String },
+
+    #[error(
+        "session {id} works in a sandbox or has no compute; only a session on a machine can be forked"
+    )]
+    ForkNeedsMachine { id: String },
+
+    #[error("the trial cannot start: {detail}")]
+    TrialRefused { detail: String },
+
     #[error(
         "node {node} predates auto-update and cannot parse an Update command; upgrade it out of band"
     )]
@@ -434,6 +460,8 @@ impl From<StoreError> for ApiError {
                 address,
                 package_repo,
             },
+            StoreError::TemplateNotFound { name } => ApiError::TemplateNotFound { name },
+            StoreError::TemplateInUse { name } => ApiError::TemplateInUse { name },
             StoreError::Internal(error) => ApiError::Internal(error),
         }
     }
@@ -444,6 +472,10 @@ impl ApiError {
         match self {
             ApiError::NodeNotUp { .. }
             | ApiError::FolderNeedsNode
+            | ApiError::NodeRunsNoSessions { .. }
+            | ApiError::SandboxNeedsRepository
+            | ApiError::TemplateInvalid { .. }
+            | ApiError::ForkNeedsMachine { .. }
             | ApiError::NodePredatesAutoUpdate { .. }
             | ApiError::NoPersona
             | ApiError::PersonaNotFound { .. }
@@ -505,6 +537,8 @@ impl ApiError {
             | ApiError::RepoAlreadyExists { .. }
             | ApiError::McpServerAlreadyExists { .. }
             | ApiError::ConnectionInUse { .. }
+            | ApiError::TemplateInUse { .. }
+            | ApiError::TrialRefused { .. }
             | ApiError::NodeNameTaken { .. } => StatusCode::CONFLICT,
             ApiError::SessionNotFound { .. }
             | ApiError::DecisionNotFound { .. }
@@ -516,6 +550,8 @@ impl ApiError {
             | ApiError::ProviderNotFound { .. }
             | ApiError::TeamNotFound { .. }
             | ApiError::NodeNotFound { .. }
+            | ApiError::TemplateNotFound { .. }
+            | ApiError::JobNotFound { .. }
             | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             ApiError::McpOAuth(McpOAuthError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -550,6 +586,14 @@ impl ApiError {
             ApiError::NodeNotUp { .. } => "node_not_up",
             ApiError::NoNodeAvailable => "no_node_available",
             ApiError::FolderNeedsNode => "folder_needs_node",
+            ApiError::NodeRunsNoSessions { .. } => "node_runs_no_sessions",
+            ApiError::SandboxNeedsRepository => "sandbox_needs_repository",
+            ApiError::TemplateNotFound { .. } => "template_not_found",
+            ApiError::TemplateInUse { .. } => "template_in_use",
+            ApiError::TemplateInvalid { .. } => "template_invalid",
+            ApiError::JobNotFound { .. } => "job_not_found",
+            ApiError::ForkNeedsMachine { .. } => "fork_needs_machine",
+            ApiError::TrialRefused { .. } => "trial_refused",
             ApiError::NodePredatesAutoUpdate { .. } => "node_predates_auto_update",
             ApiError::NodeRejected { .. } => "node_rejected",
             ApiError::NodeUnreachable { .. } => "node_unreachable",
@@ -820,6 +864,8 @@ pub async fn recover(state: &Arc<AppState>) {
 }
 
 async fn recover_team(state: &Arc<AppState>, store: &TeamStore) {
+    // A stop that the restart cut short may have left sandboxes running.
+    crate::sandboxes::destroy_orphaned_sandboxes(store).await;
     let sessions = match store.list_sessions().await {
         Ok(sessions) => sessions,
         Err(error) => {
@@ -932,7 +978,8 @@ async fn recover_team(state: &Arc<AppState>, store: &TeamStore) {
             // The tunnel registry holds a node's tunnel only while it is
             // connected, so this is the same reachability the tool path needs.
             let deadline = tokio::time::Instant::now() + RESUME_TUNNEL_WAIT;
-            while !state.tunnels.has_tunnel(store.team_id(), &node) {
+            // A session with no compute yet has no node to wait for.
+            while !node.is_empty() && !state.tunnels.has_tunnel(store.team_id(), &node) {
                 if tokio::time::Instant::now() >= deadline {
                     warn!(
                         session_id = %session_id,
@@ -1051,6 +1098,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let node = Router::new()
         .route("/enrol", post(enrol))
         .route("/poll", post(poll))
+        .route("/jobs/claim", post(crate::sandboxes::claim_job))
+        .route("/jobs/{id}", post(crate::sandboxes::finish_job))
         .route("/tunnel/{node}", get(tunnel))
         .method_not_allowed_fallback(method_not_allowed);
     let mut app = Router::new()
@@ -1252,6 +1301,33 @@ fn team_routes() -> Vec<ClientRoute> {
         route(Method::PUT, "/models/{slot}", set_team_model),
         route(Method::DELETE, "/models/{slot}", remove_team_model),
         route(Method::GET, "/personas", personas),
+        route(Method::GET, "/templates", crate::sandboxes::templates),
+        route(Method::GET, "/templates/{name}", crate::sandboxes::template),
+        route(
+            Method::PUT,
+            "/templates/{name}",
+            crate::sandboxes::save_template,
+        ),
+        route(
+            Method::DELETE,
+            "/templates/{name}",
+            crate::sandboxes::delete_template,
+        ),
+        route(
+            Method::POST,
+            "/templates/{name}/trials",
+            crate::sandboxes::start_trial,
+        ),
+        route(
+            Method::GET,
+            "/templates/{name}/trials",
+            crate::sandboxes::trials,
+        ),
+        route(
+            Method::GET,
+            "/sessions/{id}/sandboxes",
+            crate::sandboxes::session_sandboxes,
+        ),
     ]
 }
 
@@ -1495,6 +1571,7 @@ async fn poll(
         &poll.node_name,
         &poll.version,
         poll.update_status,
+        poll.provisioner,
         SystemTime::now(),
     );
     ensure_still_enrolled(&state, &node).await?;
@@ -1563,6 +1640,7 @@ async fn nodes_with_sessions(
                 })
                 .count();
             node.sessions = u32::try_from(live).unwrap_or(u32::MAX);
+            node.sandbox_id = enrolled.sandbox_id;
             node
         })
         .collect();
@@ -1588,6 +1666,13 @@ async fn node_for(
                 .is_none()
             {
                 return Err(ApiError::NodeNotUp { node: node.clone() });
+            }
+            let runs_sessions = nodes_with_sessions(state, store)
+                .await?
+                .iter()
+                .any(|health| health.name == *node && health.runs_sessions());
+            if !runs_sessions {
+                return Err(ApiError::NodeRunsNoSessions { node: node.clone() });
             }
             Ok(node.clone())
         }
@@ -2234,6 +2319,9 @@ async fn create_session(
     caller: Caller,
     ApiJson(req): ApiJson<CreateSessionRequest>,
 ) -> Result<Json<Session>, ApiError> {
+    if req.sandbox {
+        return create_sandbox_session(&state, &caller, req).await;
+    }
     let node = node_for(&state, &caller.store, &req).await?;
     // Resolve the persona before the node does any work, so an unconfigured
     // persona rejects without leaving a cloned dir, executor, or tunnel
@@ -2312,6 +2400,55 @@ async fn create_session(
     Ok(Json(session))
 }
 
+/// Creates a root session with no compute: its agent provisions a sandbox
+/// with the `provision` tool when it needs one, and the repository is cloned
+/// into that sandbox then.
+async fn create_sandbox_session(
+    state: &Arc<AppState>,
+    caller: &Caller,
+    req: CreateSessionRequest,
+) -> Result<Json<Session>, ApiError> {
+    let SessionSource::Clone { repo_url, git_ref } = &req.source else {
+        return Err(ApiError::SandboxNeedsRepository);
+    };
+    if req.node.is_some() {
+        return Err(ApiError::SandboxNeedsRepository);
+    }
+    let (persona, config) = state.resolve_persona(&req.persona)?;
+    state
+        .check_model_ready(&caller.store, &config.model)
+        .await?;
+    let mcp_servers = resolve_mcp_servers(&caller.store, &req.mcp_servers).await?;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let session = Session {
+        id: session_id.clone(),
+        node: String::new(),
+        repo_url: Some(repo_url.clone()),
+        git_ref: git_ref.clone(),
+        dir: String::new(),
+        model: config.model.clone(),
+        persona: Some(persona),
+        parent_id: None,
+        owner_id: session_id,
+        permission: config.permission,
+        allowed_tools: config.allowed_tools.clone(),
+        mcp_servers,
+        state: SessionState::Creating,
+        interrupt_cause: None,
+        created_at_secs: now_secs(),
+        prompt: req.prompt.clone(),
+        summary: None,
+    };
+    start_session(state, &caller.store, &caller.user_id, &session).await?;
+    let session = caller
+        .store
+        .get_session(&session.id)
+        .await?
+        .expect("the session was just created");
+    info!(session_id = %session.id, "session created with no compute");
+    Ok(Json(session))
+}
+
 /// Forks a session's conversation into a new root session: a fresh clone of the
 /// original's recorded repository and ref on the same node, the original's
 /// persona, model, MCP selection and permission, and a copy of its active
@@ -2354,6 +2491,16 @@ async fn fork(
     state
         .check_model_ready(&caller.store, &original.model)
         .await?;
+    // A sandbox belongs to the one session it was made for and ends with it.
+    let in_sandbox = nodes_with_sessions(&state, &caller.store)
+        .await?
+        .iter()
+        .any(|node| node.name == original.node && node.sandbox_id.is_some());
+    if original.node.is_empty() || in_sandbox {
+        return Err(ApiError::ForkNeedsMachine {
+            id: original.id.clone(),
+        });
+    }
     if state
         .registry
         .node(&caller.team_id, &original.node, SystemTime::now())
@@ -2653,7 +2800,9 @@ async fn stop_session(
     };
 
     for session in subtree.iter().rev() {
-        if state
+        if session.node.is_empty() {
+            // A session that never got compute has nothing on any node.
+        } else if state
             .registry
             .node(&caller.team_id, &session.node, SystemTime::now())
             .is_some()
@@ -2694,6 +2843,8 @@ async fn stop_session(
 
     for session in subtree.iter().rev() {
         state.loops.stop(&caller.team_id, &session.id);
+        // The provisioner destroys the session's sandboxes after the stop.
+        crate::sandboxes::destroy_session_sandboxes(&caller.store, &session.id).await;
         // The chats about the session's decisions go with the decisions,
         // including a chat the reader opened during the stops above.
         for chat_id in caller.store.remove_session(&session.id).await? {
@@ -5477,6 +5628,7 @@ pub(crate) mod tests {
                 node,
                 "0.5.5",
                 UpdateStatus::default(),
+                None,
                 SystemTime::now(),
             );
         }
@@ -6322,6 +6474,7 @@ pub(crate) mod tests {
             "gamma",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -10242,6 +10395,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -10910,6 +11064,7 @@ pub(crate) mod tests {
             "n1",
             "1.0.0",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11462,6 +11617,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11495,6 +11651,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11528,6 +11685,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11780,6 +11938,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11813,6 +11972,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11850,6 +12010,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -11885,6 +12046,7 @@ pub(crate) mod tests {
             "n1",
             "",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let response = client
@@ -11905,6 +12067,7 @@ pub(crate) mod tests {
             "n2",
             "not-a-version",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let response = client
@@ -12517,6 +12680,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         // A dev session: it waits for input, and records no repository.
@@ -12677,6 +12841,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -12841,6 +13006,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -14591,6 +14757,7 @@ pub(crate) mod tests {
             "n1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -17299,6 +17466,7 @@ pub(crate) mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -17346,6 +17514,7 @@ pub(crate) mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             SystemTime::now(),
         );
         let addr = serve(state.clone()).await;
@@ -17715,6 +17884,14 @@ pub(crate) mod tests {
             },
             ApiError::NoNodeAvailable,
             ApiError::FolderNeedsNode,
+            ApiError::NodeRunsNoSessions { node: id() },
+            ApiError::SandboxNeedsRepository,
+            ApiError::TemplateNotFound { name: id() },
+            ApiError::TemplateInUse { name: id() },
+            ApiError::TemplateInvalid { detail: id() },
+            ApiError::JobNotFound { id: id() },
+            ApiError::ForkNeedsMachine { id: id() },
+            ApiError::TrialRefused { detail: id() },
             ApiError::Internal(anyhow::anyhow!("failed to read the sessions")),
         ]
     }
@@ -17725,6 +17902,14 @@ pub(crate) mod tests {
             ApiError::NodeNotUp { .. }
             | ApiError::NoNodeAvailable
             | ApiError::FolderNeedsNode
+            | ApiError::NodeRunsNoSessions { .. }
+            | ApiError::SandboxNeedsRepository
+            | ApiError::TemplateNotFound { .. }
+            | ApiError::TemplateInUse { .. }
+            | ApiError::TemplateInvalid { .. }
+            | ApiError::JobNotFound { .. }
+            | ApiError::ForkNeedsMachine { .. }
+            | ApiError::TrialRefused { .. }
             | ApiError::NodePredatesAutoUpdate { .. }
             | ApiError::NodeRejected { .. }
             | ApiError::NodeUnreachable { .. }

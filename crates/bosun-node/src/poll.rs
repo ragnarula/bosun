@@ -9,6 +9,7 @@ use bosun_common::types::NodeCommand;
 use bosun_common::types::NodeStatus;
 use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
+use bosun_common::types::ProvisionerInfo;
 use bosun_common::types::UpdateStatus;
 use bosun_common::version::compare;
 use rustls::ClientConfig;
@@ -47,6 +48,7 @@ pub async fn run_poll_loop(
     update_enabled: bool,
     update_base_url: Option<String>,
     update_retry_delay: Duration,
+    provisioner: Option<ProvisionerInfo>,
 ) -> Unauthenticated {
     let client = bosun_common::tls::reqwest_client_with_tls(tls_config.clone())
         .expect("failed to build the polling HTTP client");
@@ -87,6 +89,7 @@ pub async fn run_poll_loop(
                 update_in_flight,
                 outcome.as_ref(),
             ),
+            provisioner: provisioner.clone(),
         };
 
         let response: PollResponse = match client
@@ -383,6 +386,7 @@ mod tests {
             false,
             None,
             Duration::from_secs(5),
+            None,
         ));
         wait_until("a poll to arrive", || cp.polls.load(Ordering::Relaxed) > 0).await;
         assert_eq!(
@@ -421,6 +425,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_millis(100),
+            None,
         ));
 
         wait_until("the first update to reach the archive download", || {
@@ -476,6 +481,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_millis(100),
+            None,
         ));
 
         wait_until("the polls to report the failed update", || {
@@ -513,6 +519,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_millis(100),
+            None,
         ));
 
         wait_until("the polls to report the failed update", || {
@@ -554,6 +561,7 @@ mod tests {
             false,
             Some(feed.base_url()),
             Duration::from_secs(5),
+            None,
         ));
 
         wait_until("a disabled node to report disabled", || {
@@ -596,6 +604,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_secs(5),
+            None,
         ));
 
         wait_until("the polls to report the failed forced downgrade", || {
@@ -638,6 +647,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_secs(5),
+            None,
         ));
 
         wait_until("the polls to report the refused update", || {
@@ -688,6 +698,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_secs(5),
+            None,
         ));
 
         wait_until("the polls to report the refused update", || {
@@ -742,6 +753,7 @@ mod tests {
             true,
             Some(feed.base_url()),
             Duration::from_millis(100),
+            None,
         ));
 
         wait_until("the polls to report no release", || {

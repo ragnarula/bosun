@@ -213,6 +213,19 @@ describe("SessionPage", () => {
     expect(link.getAttribute("href")).toBe("/t/team-1/work/s/root/decisions");
   });
 
+  it("says when the session has no machine yet", () => {
+    renderPage(
+      "root",
+      crewOf({
+        members: [member("root", { name: "Lead", node: "", dir: "" })],
+      }),
+    );
+
+    expect(
+      within(screen.getByRole("banner")).getByText("No machine yet"),
+    ).toBeTruthy();
+  });
+
   it("goes back to Work from the transcript", () => {
     renderPage("root", crewOf({}));
 

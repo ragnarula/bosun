@@ -7,6 +7,7 @@ import {
   useSecrets,
   useSkillRepos,
   useTeamModels,
+  useTemplates,
 } from "../data/queries";
 import { Agents } from "../setup/Agents";
 import { Connections } from "../setup/Connections";
@@ -18,6 +19,7 @@ import { Secrets } from "../setup/Secrets";
 import setupStyles from "../setup/Setup.module.css";
 import { Skills } from "../setup/Skills";
 import { Summary } from "../setup/Summary";
+import { Templates } from "../setup/Templates";
 import { useShellData } from "../shell/shellData";
 import { Screen } from "./Screen";
 
@@ -27,6 +29,7 @@ export function SetupScreen() {
   const repos = useSkillRepos();
   const servers = useMcpServers();
   const secrets = useSecrets();
+  const templates = useTemplates();
   const { hash } = useLocation();
   // A link to a section, such as an error's link to Setup, Models, names
   // the section's heading in the hash. The router does not scroll to it.
@@ -57,6 +60,7 @@ export function SetupScreen() {
         secrets={secrets.data}
       />
       <Machines nodes={nodes} />
+      <Templates templates={templates.data} reload={templates.reload} />
       <Notifications />
       <Agents personas={personas.data} />
       <div className={setupStyles.pair}>

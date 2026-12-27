@@ -1178,6 +1178,40 @@ impl TeamStore {
     /// transcript message, so the thread and the model's context are
     /// untouched. No event is written: a client reads the summary from the
     /// session list it already fetches.
+    /// Puts a session that has no compute on `node`, in `dir`: where its
+    /// sandbox joined and made its working copy. A session that has a node
+    /// already is left as it is, so a session never moves between machines.
+    /// Answers whether it moved the session.
+    pub async fn place_session(&self, id: &str, node: &str, dir: &str) -> Result<bool, StoreError> {
+        self.in_session_write(id, async |tx, session_id| {
+            let placed = tx
+                .execute(
+                    "UPDATE sessions SET node = $1, dir = $2 WHERE id = $3 AND node = ''",
+                    &[&node, &dir, &session_id],
+                )
+                .await
+                .context("failed to place the session")?;
+            Ok(placed > 0)
+        })
+        .await
+    }
+
+    /// The user who started session `id`.
+    pub async fn session_created_by(&self, id: &str) -> Result<String, StoreError> {
+        self.in_session(id, async |tx, session_id| {
+            let row = tx
+                .query_one(
+                    "SELECT created_by FROM sessions WHERE id = $1",
+                    &[&session_id],
+                )
+                .await
+                .context("failed to read who started the session")?;
+            row.try_get("created_by")
+                .context("failed to read who started the session")
+        })
+        .await
+    }
+
     pub async fn set_summary(&self, id: &str, summary: &str) -> Result<(), StoreError> {
         self.in_session_write(id, async |tx, session_id| {
             tx.execute(

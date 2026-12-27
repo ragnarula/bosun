@@ -13,3 +13,11 @@ browse_roots = ["."]
 # [update]
 # enabled = false
 # base_url = "https://mirror.example/bosun"
+
+# Run template jobs for the team's sandboxes with OpenTofu. Off by default.
+# A node with only = true runs no sessions of its own.
+# [provisioner]
+# enabled = true
+# only = false
+# labels = ["docker"]
+# tofu = "tofu"

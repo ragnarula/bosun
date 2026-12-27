@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { memoryPlatform } from "../testing/fixtures";
-import { loadChoices, saveChoices, type StartChoices } from "./startChoices";
+import { memoryPlatform, node } from "../testing/fixtures";
+import {
+  loadChoices,
+  runsSessions,
+  saveChoices,
+  type StartChoices,
+} from "./startChoices";
 
 function stored(value: string) {
   const { storage } = memoryPlatform();
@@ -45,6 +50,19 @@ describe("loadChoices", () => {
     expect(loadChoices(storage, "team-1").machine).toEqual({ kind: "any" });
   });
 
+  it("reads back a sandbox", () => {
+    const { storage } = memoryPlatform();
+    saveChoices(storage, "team-1", {
+      machine: { kind: "sandbox" },
+      mcp: [],
+      recent: [],
+    });
+
+    expect(loadChoices(storage, "team-1").machine).toEqual({
+      kind: "sandbox",
+    });
+  });
+
   it("starts empty with nothing stored or a value that is not JSON", () => {
     expect(loadChoices(memoryPlatform().storage, "team-1")).toEqual({
       mcp: [],
@@ -87,5 +105,27 @@ describe("loadChoices", () => {
     for (const machine of ["dock-02", { kind: "node" }, { kind: "some" }]) {
       expect(stored(JSON.stringify({ machine })).machine).toBeUndefined();
     }
+  });
+});
+
+describe("runsSessions", () => {
+  const provisioner = (only: boolean) => ({
+    only,
+    labels: [],
+    platforms: [],
+  });
+
+  it("is true for a machine, and for one that also provisions", () => {
+    expect(runsSessions(node("dock-02"))).toBe(true);
+    expect(
+      runsSessions(node("dock-02", { provisioner: provisioner(false) })),
+    ).toBe(true);
+  });
+
+  it("is false for a node that only provisions and for a sandbox", () => {
+    expect(
+      runsSessions(node("builder", { provisioner: provisioner(true) })),
+    ).toBe(false);
+    expect(runsSessions(node("sandbox-1", { sandbox_id: "1" }))).toBe(false);
   });
 });

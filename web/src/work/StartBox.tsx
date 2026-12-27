@@ -11,13 +11,14 @@ import {
 import { useNavigate } from "react-router";
 import { ApiError } from "../api/client";
 import type { CreateSessionRequest, NodeHealth, Session } from "../api/types";
-import { useMcpServers, usePersonas } from "../data/queries";
+import { useMcpServers, usePersonas, useTemplates } from "../data/queries";
 import { useApi, usePlatform } from "../platform/context";
 import { SetupLink } from "../setup/SetupLink";
 import { FolderBrowser } from "./FolderBrowser";
 import styles from "./StartBox.module.css";
 import {
   loadChoices,
+  runsSessions,
   saveChoices,
   sourceName,
   sourceText,
@@ -30,6 +31,7 @@ import {
 type Panel = "source" | "machine" | "agent" | "mcp";
 
 const ANY_MACHINE = "Any free machine";
+const SANDBOX = "Sandbox (provisioned when needed)";
 const FOLDER_NOTE = "A folder is on one machine. Choose a machine first.";
 
 /** The goal and the choices a new session starts with. The choices are kept
@@ -42,6 +44,7 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
   const navigate = useNavigate();
   const { data: personas } = usePersonas();
   const { data: servers } = useMcpServers();
+  const { data: templates } = useTemplates();
   const [choices, setChoices] = useState(() => loadChoices(storage, team.id));
   const [goal, setGoal] = useState("");
   const [panel, setPanel] = useState<Panel | null>(null);
@@ -49,9 +52,12 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
   const [starting, setStarting] = useState(false);
 
   // A stored choice counts only while the machine, agent or server it names
-  // is still offered. `machine` is undefined for any free machine.
-  const upNodes = nodes?.filter((node) => node.up) ?? [];
+  // is still offered. `machine` is undefined for any free machine and for a
+  // sandbox, which the team offers while it has a template.
+  const upNodes = nodes?.filter((node) => node.up && runsSessions(node)) ?? [];
   const chosen = choices.machine;
+  const sandboxOffered = (templates?.length ?? 0) > 0;
+  const sandbox = chosen?.kind === "sandbox" && sandboxOffered;
   const machine =
     chosen?.kind === "node" && upNodes.some((node) => node.name === chosen.name)
       ? chosen.name
@@ -73,10 +79,13 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
   );
   // Until both lists load, the persona and the MCP selection are unknown,
   // and a start would send and store them empty.
+  // A sandbox needs a repository to clone, and a stored sandbox choice
+  // waits for the templates, so a start does not fall back to a machine.
   const ready =
     goal.trim() !== "" &&
-    upNodes.length > 0 &&
     !!source &&
+    (sandbox ? source.kind === "repo" : upNodes.length > 0) &&
+    (chosen?.kind !== "sandbox" || templates !== undefined) &&
     personas !== undefined &&
     servers !== undefined;
   const panelId = useId();
@@ -121,6 +130,7 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
     event.preventDefault();
     if (!ready || !source) return;
     const body: CreateSessionRequest = {
+      ...(sandbox && { sandbox: true }),
       ...(machine !== undefined && { node: machine }),
       source: toSessionSource(source),
       persona,
@@ -132,8 +142,9 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
     try {
       const session = await api.post<Session>("/sessions", body);
       choose({
-        machine:
-          machine === undefined
+        machine: sandbox
+          ? { kind: "sandbox" }
+          : machine === undefined
             ? { kind: "any" }
             : { kind: "node", name: machine },
         persona,
@@ -183,7 +194,7 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
         <Chip
           label="Machine"
           labelVisible
-          value={machine ?? ANY_MACHINE}
+          value={sandbox ? SANDBOX : (machine ?? ANY_MACHINE)}
           {...chip("machine")}
         />
         <Chip label="Agent" value={persona ?? "default"} {...chip("agent")} />
@@ -220,7 +231,7 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
             <p className={styles.note}>No machine is up</p>
           )}
           <Option
-            pressed={machine === undefined}
+            pressed={machine === undefined && !sandbox}
             disabled={source?.kind === "folder"}
             onPress={() => {
               choose({ machine: { kind: "any" } });
@@ -246,6 +257,24 @@ export function StartBox({ nodes }: { nodes: NodeHealth[] | undefined }) {
               {node.name}
             </Option>
           ))}
+          {sandboxOffered && (
+            <Option
+              pressed={sandbox}
+              disabled={source?.kind === "folder"}
+              onPress={() => {
+                choose({ machine: { kind: "sandbox" } });
+                closePanel();
+              }}
+            >
+              {SANDBOX}
+            </Option>
+          )}
+          {sandbox && (
+            <p className={styles.note}>
+              The session starts with no machine. Its agent makes a sandbox from
+              a template when it needs one. A sandbox needs a repository.
+            </p>
+          )}
         </ChoicePanel>
       )}
       {panel === "agent" && (

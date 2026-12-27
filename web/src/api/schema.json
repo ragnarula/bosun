@@ -827,6 +827,11 @@
             "null"
           ]
         },
+        "sandbox": {
+          "default": false,
+          "description": "Start with no compute: the agent provisions a sandbox from one of the\nteam's templates when it needs one. Needs a repository source and no\nnode.",
+          "type": "boolean"
+        },
         "source": {
           "$ref": "#/$defs/SessionSource"
         }
@@ -2312,6 +2317,26 @@
       ],
       "type": "object"
     },
+    "Isolation": {
+      "description": "How a sandbox is separated from the machine it runs on, as its template\nsays.",
+      "oneOf": [
+        {
+          "const": "process",
+          "description": "No separation: the sandbox shares the machine.",
+          "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "A container: a shared kernel.",
+          "type": "string"
+        },
+        {
+          "const": "vm",
+          "description": "A virtual machine: a kernel of its own.",
+          "type": "string"
+        }
+      ]
+    },
     "Item": {
       "description": "One item of the crew's threads.",
       "oneOf": [
@@ -2642,6 +2667,36 @@
         "threads"
       ],
       "type": "object"
+    },
+    "JobAction": {
+      "description": "What a template job does to its sandbox.",
+      "oneOf": [
+        {
+          "const": "apply",
+          "description": "`tofu apply`: make the sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "destroy",
+          "description": "`tofu destroy`: remove everything the template made.",
+          "type": "string"
+        },
+        {
+          "const": "validate",
+          "description": "`tofu validate`: check a template version, and make nothing.",
+          "type": "string"
+        }
+      ]
+    },
+    "JobStatus": {
+      "description": "Where a job is in its life.",
+      "enum": [
+        "queued",
+        "running",
+        "succeeded",
+        "failed"
+      ],
+      "type": "string"
     },
     "LiveDelta": {
       "description": "Live output the session's loop broadcast, which the store does not keep.",
@@ -3130,6 +3185,24 @@
         "name": {
           "type": "string"
         },
+        "provisioner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProvisionerInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the node offers as a provisioner, as its last poll said. None\nfor a node that does not provision."
+        },
+        "sandbox_id": {
+          "description": "The sandbox the node is, or None for a machine an administrator\nenrolled. The registry does not know it, so it leaves it None and\nthe nodes route fills it in from the store.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sessions": {
           "description": "How many sessions on the node have not stopped. The registry holds no\nsessions, so it leaves this 0 and the nodes route counts them from\nthe store.",
           "format": "uint32",
@@ -3392,6 +3465,49 @@
         }
       ]
     },
+    "ProvisionerInfo": {
+      "description": "What a provisioner tells the control plane about itself on every poll.",
+      "properties": {
+        "labels": {
+          "description": "The labels the operator gave the node.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "only": {
+          "description": "Whether the node only provisions and runs no sessions.",
+          "type": "boolean"
+        },
+        "platforms": {
+          "description": "The platforms the node can reach, such as `docker` or `kvm`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "problem": {
+          "description": "Why the node cannot run jobs, when it cannot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tofu_version": {
+          "description": "The OpenTofu version the node found, or None when it found none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "only",
+        "labels",
+        "platforms"
+      ],
+      "type": "object"
+    },
     "PullRequest": {
       "description": "A branch's newest pull request.",
       "properties": {
@@ -3594,6 +3710,258 @@
         "assistant"
       ],
       "type": "string"
+    },
+    "SandboxJob": {
+      "description": "A template job, as the team sees it.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/JobAction"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "finished_at_secs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "log": {
+          "description": "The end of the job's output.",
+          "type": "string"
+        },
+        "provisioner": {
+          "description": "The provisioner that claimed the job.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_id": {
+          "type": "string"
+        },
+        "started_at_secs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/JobStatus"
+        }
+      },
+      "required": [
+        "id",
+        "sandbox_id",
+        "action",
+        "status",
+        "log",
+        "created_at_secs"
+      ],
+      "type": "object"
+    },
+    "SandboxPurpose": {
+      "description": "What a sandbox is for.",
+      "oneOf": [
+        {
+          "const": "session",
+          "description": "A session's compute.",
+          "type": "string"
+        },
+        {
+          "const": "trial",
+          "description": "A test of a template: it is made, checked and destroyed.",
+          "type": "string"
+        }
+      ]
+    },
+    "SandboxStatus": {
+      "description": "Where a sandbox is in its life.",
+      "oneOf": [
+        {
+          "const": "provisioning",
+          "description": "Its apply job is queued or running, or it has not joined yet.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "It joined, and the session's tools run in it.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Its apply failed, or it never joined.",
+          "type": "string"
+        },
+        {
+          "const": "destroying",
+          "description": "Its destroy job is queued or running.",
+          "type": "string"
+        },
+        {
+          "const": "destroyed",
+          "description": "Its destroy job succeeded.",
+          "type": "string"
+        }
+      ]
+    },
+    "SandboxTemplate": {
+      "description": "One version of a template.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "isolation": {
+          "$ref": "#/$defs/Isolation"
+        },
+        "labels": {
+          "description": "The labels a provisioner must carry to run the template.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "main_tf": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "description",
+        "isolation",
+        "labels",
+        "main_tf",
+        "created_by",
+        "created_at_secs"
+      ],
+      "type": "object"
+    },
+    "SandboxWithJobs": {
+      "description": "A sandbox with its jobs, the oldest first.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "created_by": {
+          "description": "The user whose session or trial made the sandbox.",
+          "type": "string"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "jobs": {
+          "items": {
+            "$ref": "#/$defs/SandboxJob"
+          },
+          "type": "array"
+        },
+        "node_name": {
+          "description": "The node the sandbox joins the team as.",
+          "type": "string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/SandboxPurpose"
+        },
+        "ready_at_secs": {
+          "description": "When the sandbox joined and was ready. A trial that has it passed.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The session the sandbox is for. A trial's names no session.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/SandboxStatus"
+        },
+        "template": {
+          "type": "string"
+        },
+        "template_version": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "purpose",
+        "session_id",
+        "created_by",
+        "template",
+        "template_version",
+        "node_name",
+        "status",
+        "created_at_secs",
+        "updated_at_secs",
+        "jobs"
+      ],
+      "type": "object"
+    },
+    "SaveTemplateRequest": {
+      "description": "The body of `PUT /api/v1/teams/{team}/templates/{name}`: the next version\nof a template.",
+      "properties": {
+        "description": {
+          "description": "What the template makes, for the agent and the team.",
+          "type": "string"
+        },
+        "isolation": {
+          "$ref": "#/$defs/Isolation",
+          "description": "How the sandboxes it makes are separated from their machine."
+        },
+        "labels": {
+          "default": [],
+          "description": "The labels a provisioner must carry to run the template.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "main_tf": {
+          "description": "The OpenTofu module. Each job passes it the variables `sandbox_id`,\n`node_name`, `cp_url`, `bosun_version`, `join_token` and\n`bosun_binary`; it declares the ones it uses.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "description",
+        "isolation",
+        "main_tf"
+      ],
+      "type": "object"
     },
     "SecretInfo": {
       "description": "One stored secret as a client sees it. The value is never part of it.",
@@ -4682,6 +5050,127 @@
         "slot",
         "description",
         "state"
+      ],
+      "type": "object"
+    },
+    "TemplateCheck": {
+      "description": "One provisioner's check of one template version.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "finished_at_secs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "log": {
+          "description": "The end of `tofu init` and `tofu validate`'s output.",
+          "type": "string"
+        },
+        "provisioner": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/JobStatus"
+        },
+        "template": {
+          "type": "string"
+        },
+        "version": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "template",
+        "version",
+        "provisioner",
+        "status",
+        "log",
+        "created_at_secs"
+      ],
+      "type": "object"
+    },
+    "TemplateSummary": {
+      "description": "The newest version of a template, with the provisioners' checks of it.",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/TemplateCheck"
+          },
+          "type": "array"
+        },
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "created_by": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "isolation": {
+          "$ref": "#/$defs/Isolation"
+        },
+        "labels": {
+          "description": "The labels a provisioner must carry to run the template.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "main_tf": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "description",
+        "isolation",
+        "labels",
+        "main_tf",
+        "created_by",
+        "created_at_secs",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "TemplateVersions": {
+      "description": "A template with every version, the newest first, and the provisioners'\nchecks of the newest version.",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/TemplateCheck"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "versions": {
+          "items": {
+            "$ref": "#/$defs/SandboxTemplate"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "versions",
+        "checks"
       ],
       "type": "object"
     },

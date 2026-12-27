@@ -30,6 +30,7 @@ tracing.workspace = true
 [dev-dependencies]
 bosun-common = { workspace = true, features = ["test-support"] }
 bosun-store = { workspace = true, features = ["testing"] }
+futures-util.workspace = true
 lzma-rs.workspace = true
 rcgen.workspace = true
 semver.workspace = true

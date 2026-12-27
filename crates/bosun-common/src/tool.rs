@@ -274,6 +274,13 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
             description: "Send a message to one of your child sessions, named in your live-children manifest. A child waiting for input has asked you a question: answer it or deny it with a reason here, and the child resumes from its own thread. If you surfaced a child's question to the user and the user redirects instead of answering, message that child to cancel its pending question. You can also use it to ask a working child for detail or to redirect it.".into(),
             schema: json!({"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},"required":["id","text"]}),
         },
+        // Read-only sessions drop this one: a sandbox is new compute on a
+        // team's platform, which is more than reading.
+        ToolSpec {
+            name: "provision".into(),
+            description: "Start a sandbox for this session from one of the team's templates. A session starts with no compute, so `shell` and the file tools fail until a sandbox is ready; from then on they run in it, in a working copy of the session's repository. Call it with no `template` to list the templates, with their descriptions. It waits until the sandbox is ready or has failed, which can take minutes.".into(),
+            schema: json!({"type":"object","properties":{"template":{"type":"string"}}}),
+        },
         // Read-only sessions keep this tool: the answer is read from the
         // control-plane store, so the call changes nothing.
         ToolSpec {
@@ -293,7 +300,7 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
             .filter(|tool| {
                 !matches!(
                     tool.name.as_str(),
-                    "shell" | "file_write" | "edit" | "spawn"
+                    "shell" | "file_write" | "edit" | "spawn" | "provision"
                 )
             })
             .collect(),
@@ -394,6 +401,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_read_only_session_cannot_provision_a_sandbox() {
+        let names = |permission| {
+            canonical_tools(permission)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(Permission::ReadWrite).contains(&"provision".to_string()));
+        assert!(!names(Permission::ReadOnly).contains(&"provision".to_string()));
+    }
+
+    #[test]
     fn read_write_returns_all_tools_in_order() {
         let tools = canonical_tools(Permission::ReadWrite);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
@@ -415,6 +434,7 @@ mod tests {
                 "skill",
                 "spawn",
                 "message_child",
+                "provision",
                 "session_status",
             ]
         );

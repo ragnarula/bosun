@@ -67,6 +67,9 @@ pub struct EnrolledNode {
 pub struct TeamNode {
     pub name: String,
     pub enrolled_at_secs: i64,
+    /// The sandbox the node is, or None for a machine an administrator
+    /// enrolled.
+    pub sandbox_id: Option<String>,
 }
 
 impl Directory {
@@ -78,6 +81,19 @@ impl Directory {
         user_id: &str,
         expires_at_secs: i64,
     ) -> Result<EnrolmentToken, StoreError> {
+        self.create_enrolment_token_for(team_id, user_id, None, expires_at_secs)
+            .await
+    }
+
+    /// `create_enrolment_token` for the node of sandbox `sandbox_id`, when
+    /// one is given: the node that enrols with the token is that sandbox.
+    pub async fn create_enrolment_token_for(
+        &self,
+        team_id: &TeamId,
+        user_id: &str,
+        sandbox_id: Option<&str>,
+        expires_at_secs: i64,
+    ) -> Result<EnrolmentToken, StoreError> {
         let token = EnrolmentToken::generate()?;
         let client = self
             .pool()
@@ -86,13 +102,15 @@ impl Directory {
             .context("failed to take a database connection")?;
         client
             .execute(
-                "INSERT INTO enrolment_tokens (token_hash, team_id, created_by, expires_at_secs)
-                 VALUES ($1, $2, $3, $4)",
+                "INSERT INTO enrolment_tokens
+                   (token_hash, team_id, created_by, expires_at_secs, sandbox_id)
+                 VALUES ($1, $2, $3, $4, $5)",
                 &[
                     &token_hash(token.as_str()),
                     &team_id.as_str(),
                     &user_id,
                     &expires_at_secs,
+                    &sandbox_id,
                 ],
             )
             .await
@@ -126,7 +144,7 @@ impl Directory {
             .query_opt(
                 "UPDATE enrolment_tokens SET used_at_secs = $2
                  WHERE token_hash = $1 AND used_at_secs IS NULL AND expires_at_secs > $2
-                 RETURNING team_id",
+                 RETURNING team_id, sandbox_id",
                 &[&token_hash(token), &now_secs],
             )
             .await
@@ -137,12 +155,21 @@ impl Directory {
         let team_id: String = used
             .try_get("team_id")
             .context("failed to read the enrolment token's team")?;
+        let sandbox_id: Option<String> = used
+            .try_get("sandbox_id")
+            .context("failed to read the enrolment token's sandbox")?;
         let inserted = tx
             .execute(
-                "INSERT INTO nodes (team_id, name, token_hash, enrolled_at_secs)
-                 VALUES ($1, $2, $3, $4)
+                "INSERT INTO nodes (team_id, name, token_hash, enrolled_at_secs, sandbox_id)
+                 VALUES ($1, $2, $3, $4, $5)
                  ON CONFLICT (team_id, name) DO NOTHING",
-                &[&team_id, &name, &token_hash(node_token.as_str()), &now_secs],
+                &[
+                    &team_id,
+                    &name,
+                    &token_hash(node_token.as_str()),
+                    &now_secs,
+                    &sandbox_id,
+                ],
             )
             .await
             .context("failed to add the node")?;
@@ -234,7 +261,7 @@ impl Directory {
             .context("failed to take a database connection")?;
         let rows = client
             .query(
-                "SELECT name, enrolled_at_secs FROM nodes WHERE team_id = $1
+                "SELECT name, enrolled_at_secs, sandbox_id FROM nodes WHERE team_id = $1
                  ORDER BY name COLLATE \"C\"",
                 &[&team_id.as_str()],
             )
@@ -249,6 +276,9 @@ impl Directory {
                 enrolled_at_secs: row
                     .try_get("enrolled_at_secs")
                     .context("failed to read when a node was enrolled")?,
+                sandbox_id: row
+                    .try_get("sandbox_id")
+                    .context("failed to read a node's sandbox")?,
             });
         }
         Ok(nodes)

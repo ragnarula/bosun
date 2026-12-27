@@ -166,6 +166,7 @@ async fn serve(store: &TestStore) -> SocketAddr {
         NODE,
         "test",
         UpdateStatus::default(),
+        None,
         SystemTime::now(),
     );
     let state = Arc::new(AppState {

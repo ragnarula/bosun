@@ -32,6 +32,7 @@ clap = { version = "4", features = ["derive"] }
 bytes = "1"
 deadpool-postgres = "0.14"
 futures-util = "0.3"
+hcl-rs = "0.20"
 glob = "0.3"
 http-body-util = "0.1"
 hyper = "1"

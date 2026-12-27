@@ -17,6 +17,7 @@ pub mod mcp_manager;
 pub mod mcp_oauth;
 pub mod push;
 pub mod registry;
+pub mod sandboxes;
 mod schema;
 pub mod sign_in;
 pub mod skills_repos;

@@ -40,6 +40,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: include_str!("../migrations/0007_message_times_and_effort.sql"),
     },
+    Migration {
+        version: 8,
+        sql: include_str!("../migrations/0008_sandboxes.sql"),
+    },
 ];
 
 /// Any fixed number: every migrator takes this advisory lock, so two of them
@@ -193,6 +197,30 @@ mod tests {
             "INSERT INTO push_subscriptions (team_id, user_id, endpoint, p256dh, auth, origin,
                added_at_secs)
              VALUES ($1, 'u1', 'https://push.example/1', 'k', 'a', 'https://bosun.example', 0)",
+        ),
+        (
+            "sandbox_templates",
+            "INSERT INTO sandbox_templates (team_id, name, version, description, isolation,
+               labels, main_tf, created_by, created_at_secs)
+             VALUES ($1, 'docker', 1, 'd', 'container', '{}', '', 'u1', 0)",
+        ),
+        (
+            "sandboxes",
+            "INSERT INTO sandboxes (team_id, id, purpose, session_id, created_by, template,
+               template_version, node_name, status, created_at_secs, updated_at_secs)
+             VALUES ($1, 'sb1', 'session', 's1', 'u1', 'docker', 1, 'sandbox-sb1',
+               'provisioning', 0, 0)",
+        ),
+        (
+            "template_checks",
+            "INSERT INTO template_checks (team_id, id, template, version, provisioner, status,
+               created_at_secs)
+             VALUES ($1, 'c1', 'docker', 1, 'p1', 'running', 0)",
+        ),
+        (
+            "sandbox_jobs",
+            "INSERT INTO sandbox_jobs (team_id, id, sandbox_id, action, status, created_at_secs)
+             VALUES ($1, 'j1', 'sb1', 'apply', 'queued', 0)",
         ),
         (
             "tree_files",

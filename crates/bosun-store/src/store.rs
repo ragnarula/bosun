@@ -34,6 +34,10 @@ pub enum StoreError {
     ConnectionNotFound { name: String },
     #[error("connection {name} needs a key, because it is new or its kind or base URL changes")]
     ConnectionKeyMissing { name: String },
+    #[error("template {name} was not found")]
+    TemplateNotFound { name: String },
+    #[error("template {name} made a sandbox that still exists")]
+    TemplateInUse { name: String },
     #[error("connection {name} is used by the team models for {}", slots.join(", "))]
     ConnectionInUse { name: String, slots: Vec<String> },
     #[error(

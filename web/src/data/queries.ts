@@ -5,11 +5,13 @@ import type {
   McpServer,
   NodeHealth,
   PersonaSummary,
+  SandboxWithJobs,
   SecretInfo,
   SessionChanges,
   SinceYouLeft,
   SkillRepo,
   TeamModelSlot,
+  TemplateSummary,
   TreeCard,
 } from "../api/types";
 import { useApi } from "../platform/context";
@@ -25,6 +27,8 @@ const SINCE_INTERVAL_MS = 30_000;
 // four GitHub requests.
 const CHANGES_INTERVAL_MS = 15_000;
 const PULL_REQUEST_INTERVAL_MS = 60_000;
+// A sandbox takes from seconds to minutes to provision.
+const SANDBOXES_INTERVAL_MS = 10_000;
 const SEARCH_DELAY_MS = 250;
 
 export function useTrees() {
@@ -119,6 +123,17 @@ export function useTeamModels() {
   );
 }
 
+/** The newest version of each of the team's sandbox templates, with the
+ * provisioners' checks of it. */
+export function useTemplates() {
+  const api = useApi();
+  return usePoll(
+    "templates",
+    () => api.get<TemplateSummary[]>("/templates"),
+    SETUP_INTERVAL_MS,
+  );
+}
+
 export function useConnections() {
   const api = useApi();
   return usePoll(
@@ -152,5 +167,19 @@ export function usePullRequest(id: string) {
         `/sessions/${encodeURIComponent(id)}/pull-request`,
       ),
     PULL_REQUEST_INTERVAL_MS,
+  );
+}
+
+/** Session `id`'s sandboxes, the newest first. An `id` of `null` loads
+ * nothing. */
+export function useSandboxes(id: string | null) {
+  const api = useApi();
+  return usePoll(
+    id === null ? null : `sandboxes:${id}`,
+    () =>
+      api.get<SandboxWithJobs[]>(
+        `/sessions/${encodeURIComponent(id ?? "")}/sandboxes`,
+      ),
+    SANDBOXES_INTERVAL_MS,
   );
 }

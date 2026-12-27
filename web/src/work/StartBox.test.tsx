@@ -14,6 +14,7 @@ import type {
   McpServer,
   NodeHealth,
   PersonaSummary,
+  SandboxTemplate,
 } from "../api/types";
 import { PlatformContext } from "../platform/context";
 import type { Platform } from "../platform/platform";
@@ -69,9 +70,42 @@ function node(name: string, up = true): NodeHealth {
   return machine(name, { up });
 }
 
+/** An up node that only provisions sandboxes. */
+const provisioner = machine("builder", {
+  provisioner: {
+    only: true,
+    labels: [],
+    tofu_version: "1.9.0",
+    platforms: ["docker"],
+  },
+});
+
+/** An up node that is the sandbox of another session. */
+const sandboxNode = machine("sandbox-0123", { sandbox_id: "0123" });
+
+const dockerTemplate: SandboxTemplate = {
+  name: "docker",
+  version: 1,
+  description: "A Docker container",
+  isolation: "container",
+  labels: [],
+  main_tf: "",
+  created_by: "user-1",
+  created_at_secs: 0,
+};
+
+function machineOptions(): (string | null)[] {
+  return [
+    ...screen
+      .getByRole("group", { name: "Machine" })
+      .querySelectorAll("button"),
+  ].map((option) => option.textContent);
+}
+
 let posted: unknown[];
 let answer: () => Response;
 let personaList: PersonaSummary[];
+let templateList: SandboxTemplate[];
 /** Whether the persona and MCP server lists never answer. */
 let holdLists: boolean;
 
@@ -83,6 +117,7 @@ beforeEach(() => {
   posted = [];
   answer = () => json({ id: "new-session" });
   personaList = personas;
+  templateList = [];
   holdLists = false;
   vi.stubGlobal(
     "fetch",
@@ -105,6 +140,9 @@ beforeEach(() => {
       if (pathname === "/api/v1/teams/team-1/personas")
         return json(personaList);
       if (pathname === "/api/v1/teams/team-1/mcp/servers") return json(servers);
+      if (pathname === "/api/v1/teams/team-1/templates") {
+        return json(templateList);
+      }
       if (pathname === "/api/v1/teams/team-1/nodes/dock-03/dirs") {
         return json(
           searchParams.get("path") === "/home/u/repos" ? repos : roots,
@@ -305,7 +343,7 @@ describe("StartBox", () => {
   it("says when no agent is configured", async () => {
     personaList = [];
     renderBox(memoryPlatform(), [node("dock-02")]);
-    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
 
     press(/^Agent/);
     expect(await screen.findByText("No agents configured")).toBeTruthy();
@@ -444,5 +482,125 @@ describe("StartBox", () => {
 
     await screen.findByRole("alert");
     expect(screen.queryByRole("link", { name: /Open Setup/ })).toBeNull();
+  });
+
+  it("never offers a node that runs no sessions", async () => {
+    const platform = memoryPlatform();
+    platform.storage.set(
+      "start.choices.team-1",
+      JSON.stringify({
+        machine: { kind: "node", name: "builder" },
+        mcp: [],
+        recent: [],
+      }),
+    );
+    renderBox(platform, [provisioner, sandboxNode, node("dock-02")]);
+    await screen.findByRole("button", { name: /Agent: coder/ });
+
+    expect(
+      screen.getByRole("button", { name: /^Machine: Any free machine/ }),
+    ).toBeTruthy();
+    press(/^Machine/);
+    expect(machineOptions()).toEqual(["Any free machine", "dock-02"]);
+  });
+
+  it("waits for a machine that runs sessions", async () => {
+    renderBox(memoryPlatform(), [provisioner, sandboxNode]);
+    await screen.findByRole("button", { name: /Agent: coder/ });
+
+    type("What should get done?", "Fix it");
+    await chooseRepository("https://github.com/acme/bosun.git");
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Start" }).disabled,
+    ).toBe(true);
+    press(/^Machine/);
+    expect(screen.getByText("No machine is up")).toBeTruthy();
+  });
+
+  it("offers no sandbox while the team has no template", async () => {
+    renderBox(memoryPlatform(), [node("dock-02")]);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+
+    press(/^Machine/);
+    expect(machineOptions()).toEqual(["Any free machine", "dock-02"]);
+  });
+
+  it("starts a clone in a sandbox the agent provisions when it needs one", async () => {
+    templateList = [dockerTemplate];
+    const platform = memoryPlatform();
+    renderBox(platform, [provisioner, node("dock-02")]);
+    await screen.findByRole("button", { name: /Agent: coder/ });
+
+    type("What should get done?", "Build it");
+    await chooseRepository("https://github.com/acme/bosun.git");
+    press(/^Machine/);
+    await screen.findByRole("button", {
+      name: "Sandbox (provisioned when needed)",
+    });
+    expect(machineOptions()).toEqual([
+      "Any free machine",
+      "dock-02",
+      "Sandbox (provisioned when needed)",
+    ]);
+    press("Sandbox (provisioned when needed)");
+    expect(
+      screen.getByRole("button", {
+        name: /^Machine: Sandbox \(provisioned when needed\)/,
+      }),
+    ).toBeTruthy();
+    await start();
+
+    expect(posted).toEqual([
+      {
+        sandbox: true,
+        source: { clone: { repo_url: "https://github.com/acme/bosun.git" } },
+        persona: "coder",
+        prompt: "Build it",
+        mcp_servers: [],
+      },
+    ]);
+    expect(posted[0]).not.toHaveProperty("node");
+    expect(
+      JSON.parse(platform.storage.get("start.choices.team-1") ?? ""),
+    ).toMatchObject({ machine: { kind: "sandbox" } });
+  });
+
+  it("starts in a sandbox when no machine that runs sessions is up", async () => {
+    templateList = [dockerTemplate];
+    const platform = memoryPlatform();
+    platform.storage.set(
+      "start.choices.team-1",
+      JSON.stringify({ machine: { kind: "sandbox" }, mcp: [], recent: [] }),
+    );
+    renderBox(platform, [provisioner]);
+    await screen.findByRole("button", {
+      name: /^Machine: Sandbox \(provisioned when needed\)/,
+    });
+
+    type("What should get done?", "Build it");
+    await chooseRepository("https://github.com/acme/bosun.git");
+    await start();
+
+    expect(posted).toMatchObject([{ sandbox: true }]);
+  });
+
+  it("offers no sandbox for a folder", async () => {
+    templateList = [dockerTemplate];
+    renderBox(memoryPlatform(), [node("dock-03")]);
+    await screen.findByRole("button", { name: /Agent: coder/ });
+
+    press(/^Machine/);
+    press("dock-03");
+    press(/^Source/);
+    press("Folder");
+    fireEvent.click(await screen.findByRole("button", { name: "repos" }));
+    press("Use this folder");
+
+    press(/^Machine/);
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: "Sandbox (provisioned when needed)",
+      }).disabled,
+    ).toBe(true);
   });
 });

@@ -469,6 +469,34 @@ pub struct NodeConfig {
     pub browse_roots: Vec<PathBuf>,
     pub ca_cert: Option<PathBuf>,
     pub update: NodeUpdateConfig,
+    pub provisioner: ProvisionerConfig,
+}
+
+/// Whether the node runs template jobs, and what it tells the control plane
+/// about itself as a provisioner.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ProvisionerConfig {
+    /// Whether the node takes template jobs. Off unless the operator turns
+    /// it on.
+    pub enabled: bool,
+    /// Whether the node only provisions. Such a node runs no sessions.
+    pub only: bool,
+    /// The labels a template may require of the provisioner that runs it.
+    pub labels: Vec<String>,
+    /// The OpenTofu binary: a path, or a name looked up on `PATH`.
+    pub tofu: PathBuf,
+}
+
+impl Default for ProvisionerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            only: false,
+            labels: Vec::new(),
+            tofu: "tofu".into(),
+        }
+    }
 }
 
 impl Default for NodeConfig {
@@ -480,6 +508,7 @@ impl Default for NodeConfig {
             browse_roots: Vec::new(),
             ca_cert: None,
             update: NodeUpdateConfig::default(),
+            provisioner: ProvisionerConfig::default(),
         }
     }
 }
@@ -1362,6 +1391,21 @@ mod tests {
     #[test]
     fn load_missing_file_is_err() {
         assert!(load_config::<ControlConfig>(Path::new("/nonexistent/bosun.toml")).is_err());
+    }
+
+    #[test]
+    fn a_node_provisions_only_when_the_operator_turns_it_on() {
+        let config: NodeConfig = toml::from_str("").unwrap();
+        assert!(!config.provisioner.enabled);
+        assert!(!config.provisioner.only);
+        assert_eq!(config.provisioner.tofu, PathBuf::from("tofu"));
+        let config: NodeConfig = toml::from_str(
+            "[provisioner]\nenabled = true\nonly = true\nlabels = [\"docker\"]\ntofu = \"/opt/tofu\"\n",
+        )
+        .unwrap();
+        assert!(config.provisioner.enabled && config.provisioner.only);
+        assert_eq!(config.provisioner.labels, vec!["docker".to_string()]);
+        assert_eq!(config.provisioner.tofu, PathBuf::from("/opt/tofu"));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 **Date:** 2026-12-06
 **Author:** Raghav
 
+> Extended by `2026-12-27-sandboxes-from-templates.md`: the control plane also makes an enrolment token for each sandbox when a provisioner claims its apply job. `enrolment_tokens.sandbox_id` and `nodes.sandbox_id` record the sandbox, and a destroy that succeeds deletes that node's row.
+
 ## Context
 
 A node runs on a machine and dials the control plane only: it long-polls `POST /node/v1/poll` for commands and holds one tunnel at `GET /node/v1/tunnel/{node}` for tool calls (`2026-08-21-nodes-dial-out-only.md`, `2026-09-03-one-tunnel-per-node.md`). Before this decision a node named itself in the poll, and the control plane believed it. Anyone who could reach the control plane could poll as any node name, take its commands and answer its sessions' tool calls.

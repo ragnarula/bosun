@@ -358,6 +358,7 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         config.public_url.clone()
     };
     let sign_in = SignIn::new(identity_client, public_url)?;
+    let sandbox_cp_url = config.public_url.clone().unwrap_or_default();
 
     let state = Arc::new(AppState {
         registry: Arc::new(NodeRegistry::new(Duration::from_secs(
@@ -388,6 +389,17 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         state.commands.clone(),
         state.tunnels.clone(),
     );
+    // The loops' `provision` tool gives a session a sandbox through the
+    // team's templates; a sandbox reaches the control plane at public_url.
+    state
+        .loops
+        .attach_provisioner(bosun_control::sandboxes::TemplateProvisioner {
+            directory: state.directory.clone(),
+            nodes: state.registry.clone(),
+            commands: state.commands.clone(),
+            tunnels: state.tunnels.clone(),
+            cp_url: sandbox_cp_url,
+        });
     bosun_control::api::recover(&state).await;
     tokio::spawn(bosun_control::push::run(
         state.directory.clone(),
@@ -620,6 +632,46 @@ async fn run_node(args: NodeArgs) -> anyhow::Result<()> {
     // as it gets. Under Type=notify the unit is not started until this.
     bosun_node::notify::ready();
 
+    // A provisioner finds what it offers once, at start, and runs template
+    // jobs in a loop of its own, so a long job never holds up the poll.
+    let provisioner_info = if config.provisioner.enabled {
+        let info = bosun_node::provision::detect(&config.provisioner).await;
+        match &info.problem {
+            Some(problem) => tracing::error!(problem = %problem, "the provisioner cannot run jobs"),
+            None => info!(
+                tofu_version = info.tofu_version.as_deref().unwrap_or(""),
+                platforms = %info.platforms.join(","),
+                "provisioner ready"
+            ),
+        }
+        Some(info)
+    } else {
+        None
+    };
+    let provisioning = {
+        let ready = provisioner_info.as_ref().is_some_and(|info| info.ready());
+        let cp_url = config.cp_url.clone();
+        let node_name = config.node_name.clone();
+        let node_token = node_token.clone();
+        let tls_config = tls_config.clone();
+        let provisioner = config.provisioner.clone();
+        let work_dir = config.work_dir.clone();
+        async move {
+            if !ready {
+                return std::future::pending().await;
+            }
+            bosun_node::provision::run_provisioner_loop(
+                cp_url,
+                node_name,
+                node_token,
+                tls_config,
+                provisioner,
+                work_dir,
+            )
+            .await;
+            true
+        }
+    };
     let polling = manager.clone();
     let unauthenticated = tokio::select! {
         _ = bosun_node::poll::run_poll_loop(
@@ -631,7 +683,9 @@ async fn run_node(args: NodeArgs) -> anyhow::Result<()> {
             config.update.enabled,
             config.update.base_url.clone(),
             bosun_node::poll::UPDATE_RETRY_DELAY,
+            provisioner_info,
         ) => true,
+        unauthenticated = provisioning => unauthenticated,
         Ok(_) = tunnel => true,
         _ = shutdown_signal() => false,
     };

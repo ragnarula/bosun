@@ -3,6 +3,7 @@ use std::sync::RwLock;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use bosun_common::types::ProvisionerInfo;
 use bosun_common::types::UpdateStatus;
 use bosun_store::team_store::TeamId;
 use schemars::JsonSchema;
@@ -24,9 +25,31 @@ pub struct NodeHealth {
     /// sessions, so it leaves this 0 and the nodes route counts them from
     /// the store.
     pub sessions: u32,
+    /// What the node offers as a provisioner, as its last poll said. None
+    /// for a node that does not provision.
+    pub provisioner: Option<ProvisionerInfo>,
+    /// The sandbox the node is, or None for a machine an administrator
+    /// enrolled. The registry does not know it, so it leaves it None and
+    /// the nodes route fills it in from the store.
+    pub sandbox_id: Option<String>,
 }
 
 impl NodeHealth {
+    /// Whether a session may be placed on the node by name or by choice: a
+    /// node that only provisions runs none, and a sandbox runs only the
+    /// session it was made for.
+    pub fn runs_sessions(&self) -> bool {
+        self.sandbox_id.is_none() && !self.provisioner.as_ref().is_some_and(|info| info.only)
+    }
+
+    /// Whether the node can run a job of a template that needs `labels`.
+    pub fn can_provision(&self, labels: &[String]) -> bool {
+        self.up
+            && self.provisioner.as_ref().is_some_and(|info| {
+                info.ready() && labels.iter().all(|label| info.labels.contains(label))
+            })
+    }
+
     /// An enrolled node that has not polled since the control plane started:
     /// down, with no version.
     pub fn not_polled(name: String) -> Self {
@@ -38,6 +61,8 @@ impl NodeHealth {
             last_seen_at_secs: None,
             control_plane_version: bosun_common::version::VERSION.to_string(),
             sessions: 0,
+            provisioner: None,
+            sandbox_id: None,
         }
     }
 }
@@ -47,6 +72,7 @@ pub struct NodeRecord {
     pub last_seen: SystemTime,
     pub version: String,
     pub update_status: UpdateStatus,
+    pub provisioner: Option<ProvisionerInfo>,
 }
 
 /// Node names are unique within a team only, so each node is keyed by its
@@ -73,12 +99,14 @@ impl NodeRegistry {
         node_name: &str,
         version: &str,
         update_status: UpdateStatus,
+        provisioner: Option<ProvisionerInfo>,
         now: SystemTime,
     ) {
         let record = NodeRecord {
             last_seen: now,
             version: version.to_string(),
             update_status,
+            provisioner,
         };
         self.nodes
             .write()
@@ -126,6 +154,8 @@ impl NodeRegistry {
             last_seen_at_secs: Some(bosun_common::time::unix_secs(record.last_seen) as u64),
             control_plane_version: bosun_common::version::VERSION.to_string(),
             sessions: 0,
+            provisioner: record.provisioner.clone(),
+            sandbox_id: None,
         }
     }
 }
@@ -136,7 +166,7 @@ impl NodeRegistry {
 pub fn least_busy(nodes: &[NodeHealth]) -> Option<&NodeHealth> {
     nodes
         .iter()
-        .filter(|node| node.up)
+        .filter(|node| node.up && node.runs_sessions())
         .min_by(|a, b| (a.sessions, &a.name).cmp(&(b.sessions, &b.name)))
 }
 
@@ -173,6 +203,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         registry.upsert(
@@ -180,6 +211,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
 
@@ -197,6 +229,7 @@ mod tests {
             "alpha",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         registry.upsert(
@@ -204,6 +237,7 @@ mod tests {
             "alpha",
             "0.6.0",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         registry.upsert(
@@ -211,6 +245,7 @@ mod tests {
             "beta",
             "0.6.0",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
 
@@ -241,6 +276,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         let health = registry.list(&team(), epoch(110));
@@ -258,6 +294,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         let health = registry.list(&team(), epoch(110));
@@ -276,6 +313,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         let health = registry.list(&team(), epoch(200));
@@ -290,6 +328,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         registry.upsert(
@@ -297,6 +336,7 @@ mod tests {
             "node-1",
             "0.6.0",
             UpdateStatus::default(),
+            None,
             epoch(110),
         );
         let health = registry.list(&team(), epoch(120));
@@ -313,6 +353,7 @@ mod tests {
             "node-1",
             "0.9.0",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         let health = registry.list(&team(), epoch(110));
@@ -327,6 +368,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::Failed("checksum mismatch".into()),
+            None,
             epoch(100),
         );
         let health = registry.list(&team(), epoch(110));
@@ -344,6 +386,7 @@ mod tests {
             "node-b",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         registry.upsert(
@@ -351,6 +394,7 @@ mod tests {
             "node-a",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
         let health = registry.list(&team(), epoch(110));
@@ -368,6 +412,7 @@ mod tests {
             "node-1",
             "0.5.5",
             UpdateStatus::default(),
+            None,
             epoch(100),
         );
 
@@ -390,7 +435,49 @@ mod tests {
             last_seen_at_secs: Some(100),
             control_plane_version: bosun_common::version::VERSION.to_string(),
             sessions,
+            provisioner: None,
+            sandbox_id: None,
         }
+    }
+
+    fn provisioner(only: bool, labels: &[&str]) -> ProvisionerInfo {
+        ProvisionerInfo {
+            only,
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+            tofu_version: Some("1.13.13".into()),
+            platforms: vec!["docker".into()],
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn no_session_goes_to_a_node_that_only_provisions_or_is_a_sandbox() {
+        let mut only = health("node-a", true, 0);
+        only.provisioner = Some(provisioner(true, &[]));
+        let mut sandbox = health("node-b", true, 0);
+        sandbox.sandbox_id = Some("b1".into());
+        let mut both = health("node-c", true, 5);
+        both.provisioner = Some(provisioner(false, &[]));
+        let nodes = [only, sandbox, both];
+        assert_eq!(
+            least_busy(&nodes).map(|node| node.name.as_str()),
+            Some("node-c")
+        );
+    }
+
+    #[test]
+    fn a_node_provisions_a_template_only_with_every_label_and_a_working_tofu() {
+        let mut node = health("p", true, 0);
+        assert!(!node.can_provision(&[]));
+        node.provisioner = Some(provisioner(true, &["docker", "london"]));
+        assert!(node.can_provision(&[]));
+        assert!(node.can_provision(&["london".into()]));
+        assert!(!node.can_provision(&["gpu".into()]));
+        node.provisioner.as_mut().unwrap().problem = Some("no tofu".into());
+        assert!(!node.can_provision(&[]));
+        node.provisioner.as_mut().unwrap().problem = None;
+        node.up = false;
+        assert!(!node.can_provision(&[]));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use bosun_agent::agent_loop::LoopHandle;
 use bosun_agent::agent_loop::LoopMailbox;
 use bosun_agent::agent_loop::McpConnections;
 use bosun_agent::agent_loop::SUMMARY_IDLE_BEFORE;
+use bosun_agent::agent_loop::SandboxProvisioner;
 use bosun_agent::agent_loop::spawn_loop;
 use bosun_common::config::PersonaConfig;
 use bosun_store::team_store::TeamId;
@@ -29,6 +30,7 @@ use crate::commands::CommandQueue;
 use crate::git_state_cache::GitStateCache;
 use crate::mcp_manager::McpManagers;
 use crate::registry::NodeRegistry;
+use crate::sandboxes::TemplateProvisioner;
 use crate::spawn::ChildSessionSpawner;
 use crate::tools::TunnelToolExecutor;
 use crate::tunnel::TunnelRegistry;
@@ -69,6 +71,9 @@ pub struct AgentRegistry {
     /// the registry exists (it holds a weak reference back to it). None
     /// disables the `spawn` tool.
     spawner: RwLock<Option<Arc<dyn ChildSpawner>>>,
+    /// The sandbox provisioner, attached at boot. None disables the
+    /// `provision` tool and leaves provisioners without jobs.
+    provisioner: RwLock<Option<Arc<TemplateProvisioner>>>,
     /// The control plane's MCP connections of every team. Set at boot; None
     /// leaves every session with the canonical tools only.
     pub mcp: Option<Arc<McpManagers>>,
@@ -89,6 +94,7 @@ impl AgentRegistry {
             models,
             personas,
             spawner: RwLock::new(None),
+            provisioner: RwLock::new(None),
             mcp: None,
             nudge: true,
             git_states: Arc::default(),
@@ -111,6 +117,17 @@ impl AgentRegistry {
             commands,
             tunnels,
         }));
+    }
+
+    /// Attaches the sandbox provisioner. Called once at startup before any
+    /// loop runs.
+    pub fn attach_provisioner(&self, provisioner: TemplateProvisioner) {
+        *self.provisioner.write().unwrap() = Some(Arc::new(provisioner));
+    }
+
+    /// The sandbox provisioner, when one is attached.
+    pub fn provisioner(&self) -> Option<Arc<TemplateProvisioner>> {
+        self.provisioner.read().unwrap().clone()
     }
 
     /// Starts one loop task for the session of the store's team and
@@ -153,6 +170,9 @@ impl AgentRegistry {
             spawner: self.spawner.read().unwrap().clone(),
             mailbox: Some(self.mailbox(&team)),
             mcp,
+            provisioner: self
+                .provisioner()
+                .map(|provisioner| provisioner as Arc<dyn SandboxProvisioner>),
             nudge: self.nudge,
         };
         let handle = spawn_loop(session_id.to_string(), Arc::new(deps));

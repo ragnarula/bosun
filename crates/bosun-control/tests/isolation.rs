@@ -44,6 +44,8 @@ use bosun_control::registry::NodeRegistry;
 use bosun_control::sign_in::SESSION_COOKIE;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
+use bosun_store::sandboxes::Isolation;
+use bosun_store::sandboxes::TemplateFields;
 use bosun_store::store::PushSubscription;
 use bosun_store::team_models::ConnectionFields;
 use bosun_store::team_models::TeamModel;
@@ -246,6 +248,17 @@ const ROUTES: &[Route] = &[
     ),
     route("DELETE", "/teams/{team}/models/{slot}"),
     route("GET", "/teams/{team}/personas"),
+    route("GET", "/teams/{team}/templates"),
+    route("GET", "/teams/{team}/templates/{name}"),
+    with_body(
+        "PUT",
+        "/teams/{team}/templates/{name}",
+        |_| json!({ "description": "New", "isolation": "container", "main_tf": "# new" }),
+    ),
+    route("DELETE", "/teams/{team}/templates/{name}"),
+    route("POST", "/teams/{team}/templates/{name}/trials"),
+    route("GET", "/teams/{team}/templates/{name}/trials"),
+    route("GET", "/teams/{team}/sessions/{id}/sandboxes"),
     route("GET", "/push/key"),
     route("GET", "/me"),
     Route {
@@ -289,6 +302,7 @@ struct Team {
     connection_name: String,
     connection_key: String,
     model_name: String,
+    template_name: String,
     decision_id: i64,
     decision_title: String,
     mcp_name: String,
@@ -313,6 +327,7 @@ impl Team {
             connection_name: format!("connection-{tag}"),
             connection_key: format!("sk-connection-key-of-{tag}-0123456789"),
             model_name: format!("model-name-of-{tag}"),
+            template_name: format!("template-{tag}"),
             decision_id: 0,
             decision_title: format!("Decision of {tag}"),
             mcp_name: format!("mcp-{tag}"),
@@ -341,6 +356,7 @@ impl Team {
             self.connection_name.clone(),
             self.connection_key.clone(),
             self.model_name.clone(),
+            self.template_name.clone(),
             self.decision_title.clone(),
             self.mcp_name.clone(),
             self.mcp_url.clone(),
@@ -426,6 +442,20 @@ impl Team {
                 updated_by: self.user.to_string(),
                 updated_at_secs: 0,
             })
+            .await
+            .unwrap();
+        store
+            .save_template(
+                &self.template_name,
+                &TemplateFields {
+                    description: "A container",
+                    isolation: Isolation::Container,
+                    labels: &[],
+                    main_tf: "# module",
+                },
+                self.user,
+                0,
+            )
             .await
             .unwrap();
         store
@@ -531,6 +561,10 @@ fn fill(path: &str, path_team: &Team, ids: &Team) -> String {
             &format!("/connections/{}", ids.connection_name),
         )
         .replace("/models/{slot}", "/models/test-model")
+        .replace(
+            "/templates/{name}",
+            &format!("/templates/{}", ids.template_name),
+        )
         .replace("/auth/start/{provider}", "/auth/start/corp")
         .replace("/auth/callback/{provider}", "/auth/callback/corp")
         .replace("/invitations/{code}", "/invitations/no-such-code");
@@ -798,6 +832,9 @@ const ADMIN_ROUTES: &[(&str, &str)] = &[
     ("DELETE", "/teams/{team}/connections/{name}"),
     ("PUT", "/teams/{team}/models/{slot}"),
     ("DELETE", "/teams/{team}/models/{slot}"),
+    ("PUT", "/teams/{team}/templates/{name}"),
+    ("DELETE", "/teams/{team}/templates/{name}"),
+    ("POST", "/teams/{team}/templates/{name}/trials"),
 ];
 
 /// The routes that read a team's model setup. Every member may call them,

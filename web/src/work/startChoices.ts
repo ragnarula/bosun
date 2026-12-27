@@ -1,4 +1,4 @@
-import type { SessionSource } from "../api/types";
+import type { NodeHealth, SessionSource } from "../api/types";
 import type { PlatformStorage } from "../platform/platform";
 
 /** What a new session works on: a clone of a repository, or a folder that
@@ -8,8 +8,15 @@ export type Source =
   | { kind: "folder"; node: string; path: string };
 
 /** Where a new session runs: the machine the control plane finds least busy,
- * or one named machine. */
-export type Machine = { kind: "any" } | { kind: "node"; name: string };
+ * one named machine, or a sandbox its agent provisions when it needs one. */
+export type Machine =
+  { kind: "any" } | { kind: "node"; name: string } | { kind: "sandbox" };
+
+/** Whether `node` can run a session someone starts: a sandbox runs only the
+ * session that made it, and a node that only provisions runs none. */
+export function runsSessions(node: NodeHealth): boolean {
+  return !node.sandbox_id && node.provisioner?.only !== true;
+}
 
 /** The start box's choices, kept between visits. */
 export interface StartChoices {
@@ -64,6 +71,7 @@ function isMachine(value: unknown): value is Machine {
   if (!isRecord(value)) return false;
   return (
     value.kind === "any" ||
+    value.kind === "sandbox" ||
     (value.kind === "node" && typeof value.name === "string")
   );
 }

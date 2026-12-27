@@ -210,6 +210,58 @@ describe("Machines", () => {
     expect(screen.getByText("dock-02")).toBeTruthy();
   });
 
+  it("shows what a provisioner offers and why it cannot run jobs", () => {
+    renderMachines([
+      node("builder", {
+        provisioner: {
+          only: true,
+          labels: ["docker", "eu"],
+          tofu_version: "1.9.0",
+          platforms: ["docker", "kvm"],
+          problem: null,
+        },
+      }),
+      node("dock-02", {
+        sessions: 1,
+        provisioner: {
+          only: false,
+          labels: [],
+          tofu_version: null,
+          platforms: [],
+          problem: "tofu was not found on PATH",
+        },
+      }),
+    ]);
+
+    expect(row("builder").textContent).toContain("Up · runs no sessions");
+    expect(row("builder").textContent).toContain(
+      "Only provisions sandboxes · OpenTofu 1.9.0 · docker, kvm · labels docker, eu",
+    );
+    expect(row("builder").textContent).not.toContain("Cannot provision");
+    expect(row("dock-02").textContent).toContain("Up · 1 session");
+    expect(row("dock-02").textContent).toContain(
+      "Provisions sandboxes · no OpenTofu found",
+    );
+    expect(row("dock-02").textContent).toContain(
+      "Cannot provision: tofu was not found on PATH",
+    );
+  });
+
+  it("marks a sandbox with the start of its id", () => {
+    const id = "0123456789abcdef0123456789abcdef";
+    renderMachines([
+      node(`sandbox-${id}`, { sandbox_id: id, sessions: 1 }),
+      node("dock-02"),
+    ]);
+
+    expect(row("Sandbox 01234567").textContent).toContain("Up · 1 session");
+    expect(screen.queryByText(`sandbox-${id}`)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "More for Sandbox 01234567" }),
+    ).toBeTruthy();
+    expect(row("dock-02").textContent).not.toContain("Provisions");
+  });
+
   it("shows a member who is not an administrator no add or remove", () => {
     renderMachines([node("dock-02")], { account: memberAccount });
 

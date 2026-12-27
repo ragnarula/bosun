@@ -193,12 +193,16 @@ export function SessionHeader({
             <StatusDot state={root.status.state} />
             {root.status.word}
           </span>
-          <span
-            className={styles.folder}
-            title={`Working folder on ${root.node}`}
-          >
-            {root.node}:{root.dir}
-          </span>
+          {root.node === "" ? (
+            <span className={styles.folder}>No machine yet</span>
+          ) : (
+            <span
+              className={styles.folder}
+              title={`Working folder on ${root.node}`}
+            >
+              {root.node}:{root.dir}
+            </span>
+          )}
         </div>
         <Facts crew={crew} root={root} changes={changes} />
       </div>

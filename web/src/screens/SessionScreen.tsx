@@ -12,6 +12,7 @@ import { EditsView } from "../session/EditsView";
 import { FollowEnd } from "../session/FollowEnd";
 import { openQuestion } from "../session/openQuestion";
 import { LogView } from "../session/LogView";
+import { Sandboxes } from "../session/Sandboxes";
 import { SessionHeader } from "../session/SessionHeader";
 import { Thread } from "../session/Thread";
 import { ViewSwitch, type ThreadOrLog } from "../session/ViewSwitch";
@@ -92,6 +93,7 @@ export function SessionPage({
             ) : (
               <section aria-label="Chat with the lead" className={styles.chat}>
                 <DecisionsLink rootId={root.id} decisions={crew.decisions} />
+                <Sandboxes sessionId={root.id} node={root.node} />
                 <FollowEnd
                   dock={
                     ended

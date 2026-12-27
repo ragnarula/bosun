@@ -15,6 +15,7 @@ bosun-common.workspace = true
 bosun-store.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+hcl-rs.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

@@ -319,6 +319,29 @@ pub trait ChildSpawner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<String, SpawnError>> + Send>>;
 }
 
+/// Why a `provision` call did not give the session a sandbox. `Failed` is an
+/// answer the model can act on, such as a template that does not exist.
+#[derive(Debug, thiserror::Error)]
+pub enum ProvisionError {
+    #[error("{0}")]
+    Failed(String),
+    #[error("internal error")]
+    Internal(#[from] anyhow::Error),
+}
+
+/// Gives a session with no compute a sandbox from one of its team's
+/// templates, and answers what the model is told. The control plane
+/// implements it; the loop calls it from the `provision` tool. With no
+/// template it answers the team's templates.
+pub trait SandboxProvisioner: Send + Sync {
+    fn provision(
+        &self,
+        store: bosun_store::team_store::TeamStore,
+        session_id: String,
+        template: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<String, ProvisionError>> + Send>>;
+}
+
 pub struct LoopDeps {
     pub store: bosun_store::team_store::TeamStore,
     /// The configured models. Each model call builds its provider from here
@@ -349,6 +372,9 @@ pub struct LoopDeps {
     /// The control plane's shared MCP connections, for the servers the
     /// session chose. None leaves a session with the canonical tools only.
     pub mcp: Option<Arc<dyn McpConnections>>,
+    /// The control plane's sandbox provisioner. None disables the
+    /// `provision` tool, which the loop advertises only when one is attached.
+    pub provisioner: Option<Arc<dyn SandboxProvisioner>>,
     /// Whether the loop appends the `[harness nudge]` message when a turn
     /// ends with prose and no tool call. The control plane passes its
     /// configured `nudge`; false makes every session on it take the
@@ -1779,7 +1805,10 @@ async fn run_turn_inner(
             ),
         }
     }
-    if state.working_skills.is_none() {
+    // A session with no compute yet has no working copy to read: it is
+    // fetched on the first turn after the session gets a sandbox.
+    let has_compute = !session.node.is_empty();
+    if has_compute && state.working_skills.is_none() {
         match fetch_working_skills(&*deps.tools, session_id).await {
             Ok(skills) => state.working_skills = Some(skills),
             Err(error) => warn!(
@@ -1806,6 +1835,7 @@ async fn run_turn_inner(
             // list belongs to the tree owner, so children never see the tool.
             match tool.name.as_str() {
                 "spawn" => !deps.personas.is_empty() && deps.spawner.is_some(),
+                "provision" => deps.provisioner.is_some(),
                 "message_child" => deps.mailbox.is_some(),
                 "todowrite" => session.parent_id.is_none(),
                 _ => true,
@@ -1921,7 +1951,9 @@ async fn run_turn_inner(
             // like the skills list: the working copy does not change mid-session, and
             // the files' contents are read on demand with the file tools, so only the
             // presence notice enters the system prompt.
-            if state.repo_standards_cache.is_none() {
+            if !has_compute {
+                state.repo_standards_cache = None;
+            } else if state.repo_standards_cache.is_none() {
                 let present = fetch_repo_standards(&*deps.tools, session_id)
                     .await
                     .unwrap_or_else(|error| {
@@ -1944,7 +1976,7 @@ async fn run_turn_inner(
                 state
                     .repo_standards_cache
                     .as_ref()
-                    .expect("populated above"),
+                    .unwrap_or(&WorkingCopyFacts::default()),
                 &skills,
                 // The persona catalog is advertised only to sessions whose surface
                 // includes `spawn`: it is the list of personas they may spawn.
@@ -2841,6 +2873,68 @@ async fn run_turn_inner(
             // Records a decision the session made alone, for the reader to
             // keep or change. The record lives on the control plane, so the
             // call never reaches the node and the turn continues.
+            "provision" => {
+                let started = Instant::now();
+                append_activity(
+                    deps,
+                    session_id,
+                    ActivityPhase::ToolStarted {
+                        name: tool_name.clone(),
+                        target: target.clone(),
+                    },
+                )
+                .await?;
+                let template = args
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .filter(|template| !template.is_empty())
+                    .map(str::to_string);
+                let outcome = match &deps.provisioner {
+                    Some(provisioner) => {
+                        provisioner
+                            .provision(deps.store.clone(), session_id.to_string(), template)
+                            .await
+                    }
+                    None => Err(ProvisionError::Failed(
+                        "provision is not available on this control plane".into(),
+                    )),
+                };
+                let (content, is_error) = match outcome {
+                    Ok(answer) => (json!({ "result": answer }), false),
+                    Err(ProvisionError::Failed(reason)) => (json!({ "error": reason }), true),
+                    Err(ProvisionError::Internal(error)) => {
+                        warn!(
+                            msg = "provision failed",
+                            session_id = %session_id,
+                            error = %error.display_chain()
+                        );
+                        (json!({ "error": "provision failed" }), true)
+                    }
+                };
+                // The session may have moved onto its sandbox, so the next
+                // turn reads the new working copy's skills and standards.
+                if !is_error {
+                    state.working_skills = None;
+                    state.repo_standards_cache = None;
+                }
+                deps.store
+                    .complete_tool_call(session_id, &id, &content, is_error)
+                    .await?;
+                record_in_wake(
+                    deps,
+                    session_id,
+                    window,
+                    Role::User,
+                    &Block::ToolResult {
+                        id,
+                        name,
+                        is_error,
+                        content,
+                    },
+                )
+                .await?;
+                append_tool_finished(deps, session_id, &tool_name, started, !is_error).await?;
+            }
             "decide" => {
                 let started = Instant::now();
                 append_activity(
@@ -4980,6 +5074,7 @@ mod tests {
             spawner: None,
             mailbox: None,
             mcp: None,
+            provisioner: None,
             nudge: true,
         }
     }
@@ -5011,6 +5106,7 @@ mod tests {
             spawner: None,
             mailbox: None,
             mcp: None,
+            provisioner: None,
             nudge: true,
         }
     }
@@ -5057,6 +5153,7 @@ mod tests {
     ) -> LoopDeps {
         LoopDeps {
             mcp: Some(mcp),
+            provisioner: None,
             ..test_deps(store, provider, tools, sink)
         }
     }

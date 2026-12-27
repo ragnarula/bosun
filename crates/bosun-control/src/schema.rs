@@ -61,6 +61,10 @@ use crate::api::UpdateSessionRequest;
 use crate::identity::IdentityProviderSummary;
 use crate::push::SubscriptionBody;
 use crate::registry::NodeHealth;
+use crate::sandboxes::SandboxWithJobs;
+use crate::sandboxes::SaveTemplateRequest;
+use crate::sandboxes::TemplateSummary;
+use crate::sandboxes::TemplateVersions;
 use crate::sign_in::InvitationStatus;
 use crate::sign_in::Me;
 use crate::sign_in::SignInStartQuery;
@@ -96,6 +100,7 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<DiffQuery>();
     generator.subschema_for::<EditMessageRequest>();
     generator.subschema_for::<OpenPullRequestRequest>();
+    generator.subschema_for::<SaveTemplateRequest>();
 
     generator.subschema_for::<SessionWithStatus>();
     generator.subschema_for::<SessionView>();
@@ -124,6 +129,10 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<SecretInfo>();
     generator.subschema_for::<ConnectionInfo>();
     generator.subschema_for::<TeamModelSlot>();
+    generator.subschema_for::<bosun_store::sandboxes::SandboxTemplate>();
+    generator.subschema_for::<TemplateVersions>();
+    generator.subschema_for::<TemplateSummary>();
+    generator.subschema_for::<SandboxWithJobs>();
     generator.subschema_for::<PushPublicKey>();
     generator.subschema_for::<ErrorBody>();
 

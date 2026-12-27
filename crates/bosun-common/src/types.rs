@@ -73,6 +73,97 @@ pub struct PollRequest {
     pub version: String,
     #[serde(default)]
     pub update_status: UpdateStatus,
+    /// What the node offers as a provisioner. None for a node that does not
+    /// provision, and for a node from before provisioners.
+    #[serde(default)]
+    pub provisioner: Option<ProvisionerInfo>,
+}
+
+/// What a provisioner tells the control plane about itself on every poll.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ProvisionerInfo {
+    /// Whether the node only provisions and runs no sessions.
+    pub only: bool,
+    /// The labels the operator gave the node.
+    pub labels: Vec<String>,
+    /// The OpenTofu version the node found, or None when it found none.
+    pub tofu_version: Option<String>,
+    /// The platforms the node can reach, such as `docker` or `kvm`.
+    pub platforms: Vec<String>,
+    /// Why the node cannot run jobs, when it cannot.
+    pub problem: Option<String>,
+}
+
+impl ProvisionerInfo {
+    /// Whether the node can take jobs: it found OpenTofu and has no problem.
+    pub fn ready(&self) -> bool {
+        self.tofu_version.is_some() && self.problem.is_none()
+    }
+}
+
+/// What a template job does to its sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobAction {
+    /// `tofu apply`: make the sandbox.
+    Apply,
+    /// `tofu destroy`: remove everything the template made.
+    Destroy,
+    /// `tofu validate`: check a template version, and make nothing.
+    Validate,
+}
+
+impl JobAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobAction::Apply => "apply",
+            JobAction::Destroy => "destroy",
+            JobAction::Validate => "validate",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "apply" => Some(JobAction::Apply),
+            "destroy" => Some(JobAction::Destroy),
+            "validate" => Some(JobAction::Validate),
+            _ => None,
+        }
+    }
+}
+
+/// A template job a provisioner runs: everything it needs comes with it, so
+/// the provisioner keeps nothing between jobs. It has no `Debug`, because its
+/// variables hold a join token.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ProvisionJob {
+    pub id: String,
+    pub action: JobAction,
+    pub sandbox_id: String,
+    /// The template's `main.tf`.
+    pub main_tf: String,
+    /// The values for the template's variables.
+    pub variables: std::collections::BTreeMap<String, String>,
+    /// The OpenTofu state of the sandbox's last job, if it had one.
+    pub state: Option<String>,
+}
+
+/// The answer to `POST /node/v1/jobs/claim`.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ClaimJobResponse {
+    pub job: Option<ProvisionJob>,
+}
+
+/// The body of `POST /node/v1/jobs/{id}`: how a job ended. It has no `Debug`,
+/// because the state can hold secrets.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct JobOutcome {
+    pub ok: bool,
+    /// The OpenTofu state after the job, when the job got far enough to
+    /// write one.
+    pub state: Option<String>,
+    /// The end of the job's output.
+    pub log: String,
 }
 
 /// The body of `POST /node/v1/enrol`: an enrolment token from the team's
@@ -261,6 +352,11 @@ pub struct CreateSessionRequest {
     /// The MCP servers the session may borrow, by name. Defaults to none.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+    /// Start with no compute: the agent provisions a sandbox from one of the
+    /// team's templates when it needs one. Needs a repository source and no
+    /// node.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 // Lengths, not text, so a log line cannot hold what the reader wrote.
@@ -272,6 +368,7 @@ impl fmt::Debug for CreateSessionRequest {
             .field("persona", &self.persona)
             .field("prompt_len", &self.prompt.as_ref().map(String::len))
             .field("mcp_servers", &self.mcp_servers)
+            .field("sandbox", &self.sandbox)
             .finish()
     }
 }
@@ -454,6 +551,7 @@ mod tests {
             result: None,
             version: "0.9.0".into(),
             update_status: UpdateStatus::UpToDate,
+            provisioner: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["version"], "0.9.0");
@@ -483,6 +581,7 @@ mod tests {
             result: None,
             version: "0.9.0".into(),
             update_status: UpdateStatus::Failed("checksum mismatch".into()),
+            provisioner: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["update_status"]["failed"], "checksum mismatch");

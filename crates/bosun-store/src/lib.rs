@@ -7,6 +7,7 @@ pub mod import;
 pub mod invitation;
 pub mod migrate;
 pub mod nodes;
+pub mod sandboxes;
 pub mod store;
 pub mod team_models;
 pub mod team_store;

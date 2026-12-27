@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { useAccount } from "../account/account";
-import type { NodeEnrolment, NodeHealth, UpdateStatus } from "../api/types";
+import type {
+  NodeEnrolment,
+  NodeHealth,
+  ProvisionerInfo,
+  UpdateStatus,
+} from "../api/types";
 import { duration } from "../data/duration";
 import { useNow } from "../data/useNow";
 import { useApi, usePlatform } from "../platform/context";
@@ -107,10 +112,12 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
               className={`${styles.row} ${node.up ? "" : styles.down}`}
             >
               <StatusDot state={node.up ? "working" : "down"} />
-              <b className={styles.name}>{node.name}</b>
+              <b className={styles.name} title={node.name}>
+                {shownName(node)}
+              </b>
               <span className={styles.detail}>
                 {node.up
-                  ? `Up · ${node.sessions > 0 ? count(node.sessions, "session") : "idle"}`
+                  ? `Up · ${workText(node)}`
                   : `Down · ${lastSeen(now, node.last_seen_at_secs)}`}
               </span>
               <span className={styles.note}>{versionText(node, differs)}</span>
@@ -125,7 +132,7 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
                 </button>
               )}
               {admin && (
-                <RowActions name={node.name}>
+                <RowActions name={shownName(node)}>
                   <button
                     type="button"
                     className={styles.danger}
@@ -136,12 +143,53 @@ export function Machines({ nodes }: { nodes: NodeHealth[] | undefined }) {
                   </button>
                 </RowActions>
               )}
+              {node.provisioner && (
+                <span className={styles.wide}>
+                  {provisionerText(node.provisioner)}
+                </span>
+              )}
+              {node.provisioner?.problem && (
+                <p className={styles.rowError}>
+                  Cannot provision: {node.provisioner.problem}
+                </p>
+              )}
             </li>
           );
         })}
       </ul>
     </section>
   );
+}
+
+const SHORT_ID_CHARS = 8;
+
+/** A sandbox shows as one, with the start of its id; a machine shows its
+ * name. */
+function shownName(node: NodeHealth): string {
+  return node.sandbox_id
+    ? `Sandbox ${node.sandbox_id.slice(0, SHORT_ID_CHARS)}`
+    : node.name;
+}
+
+/** What an up node is doing. A node that only provisions runs no
+ * sessions. */
+function workText(node: NodeHealth): string {
+  if (node.sessions > 0) return count(node.sessions, "session");
+  return node.provisioner?.only ? "runs no sessions" : "idle";
+}
+
+/** What a provisioner offers: whether it only provisions, its OpenTofu, its
+ * platforms and its labels. */
+function provisionerText(info: ProvisionerInfo): string {
+  const parts = [
+    info.only ? "Only provisions sandboxes" : "Provisions sandboxes",
+    info.tofu_version ? `OpenTofu ${info.tofu_version}` : "no OpenTofu found",
+  ];
+  if (info.platforms.length > 0) parts.push(info.platforms.join(", "));
+  if (info.labels.length > 0) {
+    parts.push(`labels ${info.labels.join(", ")}`);
+  }
+  return parts.join(" · ");
 }
 
 function expiryText(nowMs: number, secs: number): string {

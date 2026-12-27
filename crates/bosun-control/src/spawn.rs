@@ -350,6 +350,7 @@ mod tests {
                 name,
                 bosun_common::version::VERSION,
                 UpdateStatus::UpToDate,
+                None,
                 *at,
             );
         }
@@ -547,7 +548,14 @@ mod tests {
     fn a_node_older_than_this_release_needs_a_directory() {
         let now = SystemTime::now();
         let registry = NodeRegistry::new(Duration::from_secs(10));
-        registry.upsert(&test_team(), "n1", "0.0.1", UpdateStatus::UpToDate, now);
+        registry.upsert(
+            &test_team(),
+            "n1",
+            "0.0.1",
+            UpdateStatus::UpToDate,
+            None,
+            now,
+        );
 
         let error = placement(
             &registry,
@@ -580,7 +588,14 @@ mod tests {
     fn a_node_whose_version_cannot_be_read_needs_a_directory() {
         let now = SystemTime::now();
         let registry = NodeRegistry::new(Duration::from_secs(10));
-        registry.upsert(&test_team(), "n1", "unknown", UpdateStatus::UpToDate, now);
+        registry.upsert(
+            &test_team(),
+            "n1",
+            "unknown",
+            UpdateStatus::UpToDate,
+            None,
+            now,
+        );
 
         let error = placement(
             &registry,
@@ -607,6 +622,7 @@ mod tests {
             "n2",
             bosun_common::version::VERSION,
             UpdateStatus::UpToDate,
+            None,
             now,
         );
         let error = placement(

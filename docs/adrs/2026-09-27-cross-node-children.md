@@ -3,6 +3,8 @@
 **Date:** 2026-09-27
 **Author:** Raghav
 
+> Changed by `2026-12-27-sandboxes-from-templates.md`: a session that starts with no compute is placed once, on its sandbox's node, when its sandbox is ready. A session that has a node still never moves.
+
 ## Context
 
 Sessions form a tree of full sessions: a parent's `spawn(persona, instructions)` starts a child that runs its own loop and executor, holds its own transcript, and reports to its parent by authoring an event. That is recorded in `2026-09-03-agent-tree.md`. The child always started on its parent's node, in the parent's working copy, because the node command that starts a child's executor (`NodeCommand::Start`) took the parent's directory and nothing else. Only the user could put work on another machine, through `bosun clone`, `bosun dev`, or the pane's new-session sheet.

@@ -141,6 +141,9 @@ const MODEL_SECRET_TOOLS: &[&str] = &["shell"];
 /// not a canonical tool, and this list keeps a secret off it if one came.
 const CONTROL_PLANE_SECRET_TOOLS: &[&str] = &["shell", "git_push"];
 
+/// What a tool that needs compute answers in a session that has none yet.
+pub const NO_COMPUTE: &str = "this session has no compute yet: call `provision` with a template to start a sandbox, or with no template to list the team's templates";
+
 #[allow(clippy::too_many_arguments)] // `secret_tools` says which caller this is
 async fn call_tool(
     tunnels: &TunnelRegistry,
@@ -178,6 +181,12 @@ async fn call_tool(
         SecretEnv::default()
     };
     let node = resolve_session_node(store, session_id).await?;
+    if node.is_empty() {
+        return Ok(ToolOutcome {
+            content: json!({ "error": NO_COMPUTE }),
+            is_error: true,
+        });
+    }
     let mut conn = open_connection(tunnels, store.team_id(), &node, session_id).await?;
     write_tool_frame(
         &mut conn,
