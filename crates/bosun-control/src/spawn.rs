@@ -206,6 +206,12 @@ fn placement(
                     .to_string(),
             ));
         }
+        if parent.node.is_empty() {
+            return Err(SpawnError::Failed(
+                "this session has no machine yet, so a child cannot start in its place; name a node for the child"
+                    .to_string(),
+            ));
+        }
         if nodes.node(team_id, &parent.node, now).is_none() {
             return Err(SpawnError::Failed(format!(
                 "node {} is not up",
@@ -446,6 +452,18 @@ mod tests {
         )
         .expect_err("a node that stopped reporting cannot host a child");
         assert_eq!(error.to_string(), "node n2 is not up");
+    }
+
+    #[test]
+    fn a_parent_with_no_machine_is_told_to_name_a_node() {
+        let now = SystemTime::now();
+        let registry = nodes(&[("n1", now)]);
+        let error = placement(&registry, &test_team(), &parent("", ""), None, None, now)
+            .expect_err("a child cannot start in the place of a session with no machine");
+        assert_eq!(
+            error.to_string(),
+            "this session has no machine yet, so a child cannot start in its place; name a node for the child"
+        );
     }
 
     #[test]

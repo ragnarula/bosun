@@ -148,9 +148,18 @@ pub(crate) struct Place<'a> {
     pub(crate) node: &'a str,
 }
 
-/// The line that tells the model where it works, or None when the session has
-/// no directory yet. A fact the node did not report is left out.
+/// What the model is told about a session that has no machine yet. The tools
+/// that need one say so in their descriptions, and the model's tool list
+/// shows whether it can provision one.
+const NO_MACHINE: &str = "This session has no machine yet: it has not been provisioned.";
+
+/// The line that tells the model where it works. A session with no node is
+/// told it has no machine. None when the session has a node but no directory
+/// yet. A fact the node did not report is left out.
 fn environment_line(place: &Place, working_copy: &WorkingCopyFacts) -> Option<String> {
+    if place.node.is_empty() && place.dir.is_empty() {
+        return Some(NO_MACHINE.to_string());
+    }
     if place.dir.is_empty() {
         return None;
     }
@@ -318,7 +327,11 @@ mod tests {
         );
     }
 
-    const NOWHERE: Place = Place { dir: "", node: "" };
+    /// A session on a node that has no directory yet.
+    const NOWHERE: Place = Place {
+        dir: "",
+        node: "egadd",
+    };
 
     fn no_facts() -> WorkingCopyFacts {
         WorkingCopyFacts::default()
@@ -367,6 +380,23 @@ mod tests {
     #[test]
     fn a_session_without_a_directory_has_no_environment_line() {
         assert_eq!(environment_line(&NOWHERE, &no_facts()), None);
+    }
+
+    #[test]
+    fn a_session_with_no_machine_is_told_it_has_not_been_provisioned() {
+        let unplaced = Place { dir: "", node: "" };
+        assert_eq!(
+            environment_line(&unplaced, &no_facts()).as_deref(),
+            Some("This session has no machine yet: it has not been provisioned.")
+        );
+        let prompt = system_prompt(
+            Some("You are an architect."),
+            &unplaced,
+            &no_facts(),
+            &[],
+            None,
+        );
+        assert!(prompt.ends_with(&format!("You are an architect.\n\n{NO_MACHINE}")));
     }
 
     fn child(id: &str) -> LiveChild {

@@ -192,7 +192,7 @@ pub struct ToolDelta {
 /// sessions drop the mutating tools from the model's schema; the executor
 /// refuses them regardless.
 pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
-    let all = vec![
+    let mut all = vec![
         ToolSpec {
             name: "shell".into(),
             description: "Run a command in the session's shell. Output streams until the command exits. Every run has a time limit and is killed when it passes: the default is 600 seconds, and `timeout_secs` raises or lowers it up to 3600. A killed run answers with exit code 124 and says it timed out. Raise the limit for a command you expect to be slow, such as a full build or test suite; do not disable a network call's own timeout and rely on this one. To use a secret the reader stored, list its name in `secrets` and write `$NAME` in the command: the command gets the value as that environment variable, and you never see it. Any value a result contains comes back as `[secret NAME]`.".into(),
@@ -266,7 +266,7 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
         // places work on a machine, in a directory, which is more than reading.
         ToolSpec {
             name: "spawn".into(),
-            description: "Create a child session under a configured persona and hand it a task. Returns the child session's id; the child runs on its own executor and reports back when done. `node` names the node to start the child on, any registered node that is up; without it the child starts on your own node in your working copy. `dir` names an existing directory on that node, inside its browse roots, and needs `node`; without a directory the target node starts the child in a fresh directory it chooses under its own work directory.".into(),
+            description: "Create a child session under a configured persona and hand it a task. Returns the child session's id; the child runs on its own executor and reports back when done. `node` names the node to start the child on, any registered node that is up; without it the child starts on your own node in your working copy, which needs this session to have a machine. `dir` names an existing directory on that node, inside its browse roots, and needs `node`; without a directory the target node starts the child in a fresh directory it chooses under its own work directory.".into(),
             schema: json!({"type":"object","properties":{"persona":{"type":"string"},"instructions":{"type":"string"},"node":{"type":"string"},"dir":{"type":"string"}},"required":["persona","instructions"]}),
         },
         ToolSpec {
@@ -278,7 +278,7 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
         // team's platform, which is more than reading.
         ToolSpec {
             name: "provision".into(),
-            description: "Start a sandbox for this session from one of the team's templates. A session starts with no compute, so `shell` and the file tools fail until a sandbox is ready; from then on they run in it, in a working copy of the session's repository. Call it with no `template` to list the templates, with their descriptions. It waits until the sandbox is ready or has failed, which can take minutes.".into(),
+            description: "Start a sandbox for this session from one of the team's templates. A session started without a machine has none until it is provisioned, so the tools that run on the session's machine fail until a sandbox is ready; from then on they run in it, in a working copy of the session's repository. Call it with no `template` to list the templates, with their descriptions. It waits until the sandbox is ready or has failed, which can take minutes.".into(),
             schema: json!({"type":"object","properties":{"template":{"type":"string"}}}),
         },
         // Read-only sessions keep this tool: the answer is read from the
@@ -289,6 +289,12 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
             schema: json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}),
         },
     ];
+    for tool in &mut all {
+        if MACHINE_TOOLS.contains(&tool.name.as_str()) {
+            tool.description.push(' ');
+            tool.description.push_str(NEEDS_MACHINE);
+        }
+    }
 
     match permission {
         Permission::ReadWrite => all,
@@ -306,6 +312,23 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
             .collect(),
     }
 }
+
+/// The tools that run on the session's machine, in its working copy. A session
+/// started with no machine has none until it is provisioned.
+pub const MACHINE_TOOLS: &[&str] = &[
+    "shell",
+    "file_read",
+    "file_write",
+    "edit",
+    "grep",
+    "glob",
+    "history_read",
+    "webfetch",
+];
+
+/// The sentence each machine tool's description ends with.
+const NEEDS_MACHINE: &str =
+    "It runs on the session's machine, so it fails in a session that has not been provisioned yet.";
 
 /// Whether `name` is a canonical tool, one a model may call. The executor's
 /// other operations, such as `git_state`, `git_diff` and `git_push`, are the
@@ -399,6 +422,23 @@ pub fn parse_allowed_tools(value: &str) -> Result<Option<Vec<String>>, UnknownTo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_tool_that_runs_on_the_machine_says_it_needs_one() {
+        for tool in canonical_tools(Permission::ReadWrite) {
+            let says = tool.description.ends_with(NEEDS_MACHINE);
+            assert_eq!(
+                says,
+                MACHINE_TOOLS.contains(&tool.name.as_str()),
+                "{}: {}",
+                tool.name,
+                tool.description
+            );
+        }
+        for name in MACHINE_TOOLS {
+            assert!(is_canonical_tool(name), "{name} is not a canonical tool");
+        }
+    }
 
     #[test]
     fn a_read_only_session_cannot_provision_a_sandbox() {

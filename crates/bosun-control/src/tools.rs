@@ -142,7 +142,9 @@ const MODEL_SECRET_TOOLS: &[&str] = &["shell"];
 const CONTROL_PLANE_SECRET_TOOLS: &[&str] = &["shell", "git_push"];
 
 /// What a tool that needs compute answers in a session that has none yet.
-pub const NO_COMPUTE: &str = "this session has no compute yet: call `provision` with a template to start a sandbox, or with no template to list the team's templates";
+/// It names no tool to call: the system prompt says whether the session can
+/// get a machine, because only the loop knows the session's tools.
+pub const NO_COMPUTE: &str = "this session has not been provisioned, so it has no machine and this tool cannot run; every tool that runs on the session's machine fails the same way until it is provisioned";
 
 #[allow(clippy::too_many_arguments)] // `secret_tools` says which caller this is
 async fn call_tool(
