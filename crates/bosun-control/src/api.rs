@@ -107,6 +107,7 @@ use bosun_common::types::PollRequest;
 use bosun_common::types::PollResponse;
 use bosun_common::types::ReasoningEffort;
 use bosun_common::types::SessionSource;
+use bosun_store::api_tokens::MAX_API_TOKENS_PER_USER;
 use bosun_store::nodes::ENROLMENT_TOKEN_SECS;
 use bosun_store::nodes::EnrolledNode;
 use bosun_store::nodes::Enrolment;
@@ -137,6 +138,8 @@ use tracing::info;
 use tracing::instrument;
 use tracing::warn;
 
+use crate::api_tokens::MAX_API_TOKEN_DAYS;
+use crate::api_tokens::MAX_API_TOKEN_NAME_CHARS;
 use crate::commands::CommandQueue;
 use crate::extract::Admin;
 use crate::extract::ApiJson;
@@ -379,6 +382,18 @@ pub enum ApiError {
     NodeNotFound { node: String },
     #[error("only a team administrator can do this")]
     Forbidden,
+    #[error("only a person signed in in a browser can do this; an API token cannot")]
+    BrowserRequired,
+    #[error(
+        "an API token's name is 1 to {MAX_API_TOKEN_NAME_CHARS} characters, and it is valid for 1 to {MAX_API_TOKEN_DAYS} days"
+    )]
+    ApiTokenInvalid,
+    #[error("API token {id} was not found")]
+    ApiTokenNotFound { id: String },
+    #[error(
+        "you have {MAX_API_TOKENS_PER_USER} API tokens in this team, the most there can be; delete one first"
+    )]
+    TooManyApiTokens,
     #[error(
         "model {slot} is not set up for the team; a team admin can choose where it goes in Setup, Models"
     )]
@@ -505,6 +520,7 @@ impl ApiError {
             | ApiError::MessageEmpty
             | ApiError::PathInvalid { .. }
             | ApiError::TitleEmpty
+            | ApiError::ApiTokenInvalid
             | ApiError::AnswersIncomplete { .. }
             | ApiError::AnswersInvalid(_)
             | ApiError::TunnelUpgradeRequired { .. } => StatusCode::BAD_REQUEST,
@@ -517,6 +533,7 @@ impl ApiError {
             ApiError::InvitationRequired
             | ApiError::InvitationInvalid
             | ApiError::EnrolmentTokenInvalid
+            | ApiError::BrowserRequired
             | ApiError::Forbidden => StatusCode::FORBIDDEN,
             // The session is real and the request is well formed; its state is
             // what refuses the request. With no node up, the state of the
@@ -539,7 +556,8 @@ impl ApiError {
             | ApiError::ConnectionInUse { .. }
             | ApiError::TemplateInUse { .. }
             | ApiError::TrialRefused { .. }
-            | ApiError::NodeNameTaken { .. } => StatusCode::CONFLICT,
+            | ApiError::NodeNameTaken { .. }
+            | ApiError::TooManyApiTokens => StatusCode::CONFLICT,
             ApiError::SessionNotFound { .. }
             | ApiError::DecisionNotFound { .. }
             | ApiError::RepoNotFound { .. }
@@ -552,6 +570,7 @@ impl ApiError {
             | ApiError::NodeNotFound { .. }
             | ApiError::TemplateNotFound { .. }
             | ApiError::JobNotFound { .. }
+            | ApiError::ApiTokenNotFound { .. }
             | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
             ApiError::McpOAuth(McpOAuthError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -654,6 +673,10 @@ impl ApiError {
             ApiError::NodeNameTaken { .. } => "node_name_taken",
             ApiError::NodeNotFound { .. } => "node_not_found",
             ApiError::Forbidden => "forbidden",
+            ApiError::BrowserRequired => "browser_required",
+            ApiError::ApiTokenInvalid => "api_token_invalid",
+            ApiError::ApiTokenNotFound { .. } => "api_token_not_found",
+            ApiError::TooManyApiTokens => "too_many_api_tokens",
             ApiError::ModelNotSetUp { .. } => "model_not_set_up",
             ApiError::ConnectionNotFound { .. } => "connection_not_found",
             ApiError::ConnectionNameInvalid { .. } => "connection_name_invalid",
@@ -1298,6 +1321,17 @@ fn team_routes() -> Vec<ClientRoute> {
         route(Method::PUT, "/connections/{name}", set_connection),
         route(Method::DELETE, "/connections/{name}", remove_connection),
         route(Method::GET, "/models", team_models),
+        route(Method::GET, "/api-tokens", crate::api_tokens::api_tokens),
+        route(
+            Method::POST,
+            "/api-tokens",
+            crate::api_tokens::create_api_token,
+        ),
+        route(
+            Method::DELETE,
+            "/api-tokens/{id}",
+            crate::api_tokens::delete_api_token,
+        ),
         route(Method::PUT, "/models/{slot}", set_team_model),
         route(Method::DELETE, "/models/{slot}", remove_team_model),
         route(Method::GET, "/personas", personas),
@@ -5853,7 +5887,7 @@ pub(crate) mod tests {
 
     /// Makes `user-2` a member, not an admin, of `TEST_TEAM` and returns the
     /// cookie that signs them in.
-    async fn sign_in_a_member(state: &TestState) -> String {
+    pub(crate) async fn sign_in_a_member(state: &TestState) -> String {
         signed_in_user(
             &state.test_store.database.pool,
             "user-2",
@@ -6158,7 +6192,7 @@ pub(crate) mod tests {
 
     /// The test state with a second team, `team-b`, whose admin signs in
     /// with the returned cookie, and that team's store.
-    async fn with_team_b(state: &TestState) -> (TeamStore, String) {
+    pub(crate) async fn with_team_b(state: &TestState) -> (TeamStore, String) {
         signed_in_user(
             &state.test_store.database.pool,
             "user-2",
@@ -17859,6 +17893,10 @@ pub(crate) mod tests {
             ApiError::NodeNameTaken { node: id() },
             ApiError::NodeNotFound { node: id() },
             ApiError::Forbidden,
+            ApiError::BrowserRequired,
+            ApiError::ApiTokenInvalid,
+            ApiError::ApiTokenNotFound { id: id() },
+            ApiError::TooManyApiTokens,
             ApiError::ModelNotSetUp { slot: id() },
             ApiError::ConnectionNotFound { name: id() },
             ApiError::ConnectionNameInvalid { name: id() },
@@ -17968,6 +18006,10 @@ pub(crate) mod tests {
             | ApiError::NodeNameTaken { .. }
             | ApiError::NodeNotFound { .. }
             | ApiError::Forbidden
+            | ApiError::BrowserRequired
+            | ApiError::ApiTokenInvalid
+            | ApiError::ApiTokenNotFound { .. }
+            | ApiError::TooManyApiTokens
             | ApiError::ModelNotSetUp { .. }
             | ApiError::ConnectionNotFound { .. }
             | ApiError::ConnectionNameInvalid { .. }
@@ -18104,6 +18146,9 @@ pub(crate) mod tests {
         ("GET", "/nodes"),
         ("POST", "/nodes/enrolment"),
         ("DELETE", "/nodes/n1"),
+        ("GET", "/api-tokens"),
+        ("POST", "/api-tokens"),
+        ("DELETE", "/api-tokens/t1"),
         ("GET", "/nodes/n1/dirs"),
         ("POST", "/nodes/n1/update"),
         ("GET", "/sessions"),
@@ -18169,6 +18214,26 @@ pub(crate) mod tests {
         }
         let response = request.send().await.unwrap();
         (response.status(), error_code(response).await)
+    }
+
+    #[tokio::test]
+    async fn every_team_route_refuses_an_api_token_that_does_not_exist() {
+        let state = test_state().await;
+        let addr = serve(state.clone()).await;
+        for (method, path) in TEAM_ROUTES {
+            let url = format!("http://{addr}/api/v1/teams/{TEST_TEAM}{path}");
+            let response = reqwest::Client::new()
+                .request(method.parse().unwrap(), url)
+                .bearer_auth("bosun_NOSUCHTOKEN")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                (response.status(), error_code(response).await),
+                (StatusCode::UNAUTHORIZED, "unauthenticated".to_string()),
+                "{method} {path}"
+            );
+        }
     }
 
     #[tokio::test]

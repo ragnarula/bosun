@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useLocation } from "react-router";
 import {
+  useApiTokens,
   useConnections,
   useMcpServers,
   usePersonas,
@@ -10,6 +11,7 @@ import {
   useTemplates,
 } from "../data/queries";
 import { Agents } from "../setup/Agents";
+import { ApiTokens } from "../setup/ApiTokens";
 import { Connections } from "../setup/Connections";
 import { Machines } from "../setup/Machines";
 import { McpServers } from "../setup/McpServers";
@@ -30,6 +32,7 @@ export function SetupScreen() {
   const servers = useMcpServers();
   const secrets = useSecrets();
   const templates = useTemplates();
+  const apiTokens = useApiTokens();
   const { hash } = useLocation();
   // A link to a section, such as an error's link to Setup, Models, names
   // the section's heading in the hash. The router does not scroll to it.
@@ -74,6 +77,7 @@ export function SetupScreen() {
       />
       <Connections connections={connections.data} reload={reloadModels} />
       <Secrets secrets={secrets.data} reload={secrets.reload} />
+      <ApiTokens tokens={apiTokens.data} reload={apiTokens.reload} />
     </Screen>
   );
 }

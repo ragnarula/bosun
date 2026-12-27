@@ -44,6 +44,7 @@ use bosun_control::registry::NodeRegistry;
 use bosun_control::sign_in::SESSION_COOKIE;
 use bosun_control::skills_repos::GitHubClient;
 use bosun_control::tunnel::TunnelRegistry;
+use bosun_store::api_tokens::CreatedApiToken;
 use bosun_store::sandboxes::Isolation;
 use bosun_store::sandboxes::TemplateFields;
 use bosun_store::store::PushSubscription;
@@ -259,6 +260,13 @@ const ROUTES: &[Route] = &[
     route("POST", "/teams/{team}/templates/{name}/trials"),
     route("GET", "/teams/{team}/templates/{name}/trials"),
     route("GET", "/teams/{team}/sessions/{id}/sandboxes"),
+    route("GET", "/teams/{team}/api-tokens"),
+    with_body(
+        "POST",
+        "/teams/{team}/api-tokens",
+        |_| json!({ "name": "New" }),
+    ),
+    route("DELETE", "/teams/{team}/api-tokens/{id}"),
     route("GET", "/push/key"),
     route("GET", "/me"),
     Route {
@@ -303,6 +311,8 @@ struct Team {
     connection_key: String,
     model_name: String,
     template_name: String,
+    api_token_name: String,
+    api_token_id: String,
     decision_id: i64,
     decision_title: String,
     mcp_name: String,
@@ -328,6 +338,8 @@ impl Team {
             connection_key: format!("sk-connection-key-of-{tag}-0123456789"),
             model_name: format!("model-name-of-{tag}"),
             template_name: format!("template-{tag}"),
+            api_token_name: format!("api-token-of-{tag}"),
+            api_token_id: String::new(),
             decision_id: 0,
             decision_title: format!("Decision of {tag}"),
             mcp_name: format!("mcp-{tag}"),
@@ -357,6 +369,7 @@ impl Team {
             self.connection_key.clone(),
             self.model_name.clone(),
             self.template_name.clone(),
+            self.api_token_name.clone(),
             self.decision_title.clone(),
             self.mcp_name.clone(),
             self.mcp_url.clone(),
@@ -458,6 +471,20 @@ impl Team {
             )
             .await
             .unwrap();
+        let CreatedApiToken::Created { info, .. } = directory
+            .create_api_token(
+                &TeamId::trusted(self.id.to_string()).unwrap(),
+                self.user,
+                &self.api_token_name,
+                0,
+                i64::MAX,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the team's API token must be made");
+        };
+        self.api_token_id = info.id;
         store
             .insert_skill_repo(&self.skill_repo, "github.com", None)
             .await
@@ -561,6 +588,10 @@ fn fill(path: &str, path_team: &Team, ids: &Team) -> String {
             &format!("/connections/{}", ids.connection_name),
         )
         .replace("/models/{slot}", "/models/test-model")
+        .replace(
+            "/api-tokens/{id}",
+            &format!("/api-tokens/{}", ids.api_token_id),
+        )
         .replace(
             "/templates/{name}",
             &format!("/templates/{}", ids.template_name),

@@ -44,6 +44,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: include_str!("../migrations/0008_sandboxes.sql"),
     },
+    Migration {
+        version: 9,
+        sql: include_str!("../migrations/0009_api_tokens.sql"),
+    },
 ];
 
 /// Any fixed number: every migrator takes this advisory lock, so two of them
@@ -271,6 +275,7 @@ mod tests {
         "push_key",
         "imports",
         "enrolment_tokens",
+        "api_tokens",
         "nodes",
         "schema_migrations",
     ];

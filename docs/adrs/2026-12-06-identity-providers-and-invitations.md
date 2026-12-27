@@ -111,3 +111,4 @@ The email comes from the provider and is not proof of the account at every provi
 ## Notes
 
 - 2026-12-06: `GET /api/v1/personas` moved to `GET /api/v1/teams/{team}/personas` and takes `Caller`, because each persona's answer gains the state of its model slot for the team: see `2026-12-06-team-model-connections.md`.
+- 2026-12-27: programs call the team routes with API tokens as `Authorization: Bearer`, for the "command-line client" condition above: see `2026-12-27-api-tokens.md`. The routes outside a team still take only the cookie.

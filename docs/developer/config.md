@@ -114,6 +114,40 @@ the old store's key. When the database already has a different key, the import
 keeps that key and prints that the imported push subscriptions will not work:
 each browser must turn push notifications on again.
 
+### API tokens
+
+A program, such as a script or a CI job, calls a team's routes with an API
+token instead of the sign-in cookie:
+
+```bash
+curl -H "Authorization: Bearer bosun_..." \
+  https://bosun.example.com/api/v1/teams/<team>/templates
+```
+
+A person makes a token in Setup, API tokens, or with
+`POST /api/v1/teams/{team}/api-tokens` and `{"name": "CI", "days": 90}`. The
+answer holds the token once; the store keeps only its SHA-256 hash. A token:
+
+- works only on the routes below `/api/v1/teams/{team}/` of the team it was
+  made in. Another team answers `team_not_found`, and the routes outside a
+  team, such as `/api/v1/me`, still need the cookie.
+- acts as the user who made it, with the role that user has in the team at
+  each request. When the user leaves the team, the token stops working.
+- is valid for 1 to 365 days, 90 when the request names no number. An expired
+  token is refused, and stays in the list until someone deletes it.
+- cannot make, list or delete tokens: `GET`, `POST` and
+  `DELETE .../api-tokens` answer `browser_required` (403) to a token. So a
+  token that leaks cannot make another token.
+
+A member sees and deletes their own tokens. An admin sees and deletes every
+token of the team. Each user can have at most 20 tokens in a team
+(`too_many_api_tokens`). The list shows when each token was last used, to the
+minute. An unknown, deleted or expired token answers `unauthenticated` (401).
+
+The CORS layer does not allow the `Authorization` header, so a page on
+another origin cannot send a token. Programs that are not browsers are not
+limited by CORS.
+
 ### Model slots
 
 A `[models.<slot>]` entry is a slot, `ModelSlot` in the code. Personas,

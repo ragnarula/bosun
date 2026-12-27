@@ -2,6 +2,7 @@
 //! the API's error format, and the extractors that check who is calling.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::FromRequest;
@@ -13,6 +14,8 @@ use axum::http::header;
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
+use bosun_common::time::unix_secs;
+use bosun_store::api_tokens::API_TOKEN_PREFIX;
 use bosun_store::auth_token::token_hash;
 use bosun_store::nodes::EnrolledNode;
 use bosun_store::team_store::MemberRole;
@@ -104,12 +107,18 @@ struct TeamPath {
 
 /// A signed-in user who is a member of the team the path names, and that
 /// team's store. A handler reaches team data only through this.
+///
+/// The request proves the user with the `bosun_session` cookie, or with an
+/// API token of the team as `Authorization: Bearer`. A token acts as the
+/// user who made it, with the role that user has now.
 #[derive(Clone)]
 pub struct Caller {
     pub user_id: String,
     pub team_id: TeamId,
     pub role: MemberRole,
     pub store: TeamStore,
+    /// The id of the API token the request carries, or None for a browser.
+    pub api_token_id: Option<String>,
 }
 
 impl FromRequestParts<Arc<AppState>> for Caller {
@@ -130,8 +139,26 @@ impl FromRequestParts<Arc<AppState>> for Caller {
 
 impl Caller {
     async fn check(parts: &mut Parts, state: &Arc<AppState>) -> Result<Self, ApiError> {
-        let SignedIn { user_id } = SignedIn::from_request_parts(parts, state).await?;
         let ApiPath(TeamPath { team }) = ApiPath::from_request_parts(parts, state).await?;
+        let (user_id, api_token_id) = match bearer_token(parts) {
+            Some(token) => {
+                let token_use = state
+                    .directory
+                    .use_api_token(&token_hash(token), unix_secs(SystemTime::now()))
+                    .await?
+                    .ok_or(ApiError::Unauthenticated)?;
+                // A token of another team answers as a team the caller is
+                // not a member of.
+                if token_use.team_id.as_str() != team {
+                    return Err(ApiError::TeamNotFound { team });
+                }
+                (token_use.user_id, Some(token_use.token_id))
+            }
+            None => {
+                let SignedIn { user_id } = SignedIn::from_request_parts(parts, state).await?;
+                (user_id, None)
+            }
+        };
         // A team that does not exist and a team the user is not a member of
         // answer the same, so the answer tells no one which teams exist.
         let role = state
@@ -149,8 +176,31 @@ impl Caller {
             ),
             team_id,
             role,
+            api_token_id,
         })
     }
+
+    /// Refuses a request that carries an API token, for a route that only a
+    /// person in a signed-in browser may use.
+    pub fn require_browser(&self) -> Result<(), ApiError> {
+        match self.api_token_id {
+            Some(_) => Err(ApiError::BrowserRequired),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The token of an `Authorization: Bearer` header that holds an API token.
+/// Any other `Authorization` header is left alone, so the cookie still
+/// decides.
+fn bearer_token(parts: &Parts) -> Option<&str> {
+    parts
+        .headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .filter(|token| token.starts_with(API_TOKEN_PREFIX))
 }
 
 /// A `Caller` whose role in the team is `admin`. Any other member gets

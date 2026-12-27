@@ -296,6 +296,50 @@
       ],
       "type": "object"
     },
+    "ApiTokenSummary": {
+      "description": "An API token, without the token itself.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "expires_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_used_at_secs": {
+          "description": "When a request last used the token, to the minute. None if never.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mine": {
+          "description": "Whether the token is the caller's own.",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "user_id": {
+          "description": "The user the token acts as.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "user_id",
+        "mine",
+        "created_at_secs",
+        "expires_at_secs"
+      ],
+      "type": "object"
+    },
     "Ask": {
       "description": "A question a session asked: the `ask` block of its thread.",
       "properties": {
@@ -790,6 +834,28 @@
         "created_at_secs",
         "updated_at_secs",
         "used_by"
+      ],
+      "type": "object"
+    },
+    "CreateApiTokenRequest": {
+      "description": "The body of `POST /api/v1/teams/{team}/api-tokens`.",
+      "properties": {
+        "days": {
+          "default": null,
+          "description": "How many days the token is valid: 1 to 365. 90 when left out.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "What the token is for, such as \"CI\". 1 to 100 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },
@@ -3141,6 +3207,55 @@
         "unknown_cost_calls",
         "completion_calls",
         "compaction_calls"
+      ],
+      "type": "object"
+    },
+    "NewApiToken": {
+      "description": "The answer to `POST /api/v1/teams/{team}/api-tokens`.",
+      "properties": {
+        "created_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "expires_at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "last_used_at_secs": {
+          "description": "When a request last used the token, to the minute. None if never.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mine": {
+          "description": "Whether the token is the caller's own.",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "token": {
+          "description": "The token. It is shown once: the store keeps only its hash. Send it\nas `Authorization: Bearer <token>`.",
+          "type": "string"
+        },
+        "user_id": {
+          "description": "The user the token acts as.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token",
+        "id",
+        "name",
+        "user_id",
+        "mine",
+        "created_at_secs",
+        "expires_at_secs"
       ],
       "type": "object"
     },

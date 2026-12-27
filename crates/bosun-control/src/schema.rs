@@ -58,6 +58,9 @@ use crate::api::TreesQuery;
 use crate::api::UpdateDecisionRequest;
 use crate::api::UpdateMcpServerRequest;
 use crate::api::UpdateSessionRequest;
+use crate::api_tokens::ApiTokenSummary;
+use crate::api_tokens::CreateApiTokenRequest;
+use crate::api_tokens::NewApiToken;
 use crate::identity::IdentityProviderSummary;
 use crate::push::SubscriptionBody;
 use crate::registry::NodeHealth;
@@ -101,6 +104,7 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<EditMessageRequest>();
     generator.subschema_for::<OpenPullRequestRequest>();
     generator.subschema_for::<SaveTemplateRequest>();
+    generator.subschema_for::<CreateApiTokenRequest>();
 
     generator.subschema_for::<SessionWithStatus>();
     generator.subschema_for::<SessionView>();
@@ -118,6 +122,8 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<PushResult>();
     generator.subschema_for::<NodeHealth>();
     generator.subschema_for::<NodeEnrolment>();
+    generator.subschema_for::<ApiTokenSummary>();
+    generator.subschema_for::<NewApiToken>();
     generator.subschema_for::<DirListing>();
     generator.subschema_for::<PersonaSummary>();
     generator.subschema_for::<IdentityProviderSummary>();

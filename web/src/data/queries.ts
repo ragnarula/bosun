@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type {
+  ApiTokenSummary,
   BranchPullRequest,
   ConnectionInfo,
   McpServer,
@@ -110,6 +111,17 @@ export function useSecrets() {
   return usePoll(
     "secrets",
     () => api.get<SecretInfo[]>("/secrets"),
+    SETUP_INTERVAL_MS,
+  );
+}
+
+/** The API tokens the reader can see: their own, or every token of the
+ * team for an admin. */
+export function useApiTokens() {
+  const api = useApi();
+  return usePoll(
+    "api-tokens",
+    () => api.get<ApiTokenSummary[]>("/api-tokens"),
     SETUP_INTERVAL_MS,
   );
 }

@@ -1,6 +1,7 @@
 //! The control plane's store in Postgres: `TeamStore` for one team's rows,
 //! `Directory` for the service tables, and the migrations that make them.
 
+pub mod api_tokens;
 pub mod auth_token;
 pub mod database;
 pub mod import;
