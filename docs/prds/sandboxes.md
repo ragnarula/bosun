@@ -2,7 +2,7 @@
 
 Status: **draft**, 2026-12-27.
 
-This document says what sandboxes must do. It does not say how to build them. The design comes after it. The sprint plan in `docs/sprints/020-sandboxes.md` is one design for one platform, and it changes to match this document.
+This document says what sandboxes must do. It does not say how to build them. `docs/prds/workspaces.md` replaces R6, R8, R10 and R12: there, the agent chooses its machines and working copies. The design comes after it. The sprint plan in `docs/sprints/020-sandboxes.md` is one design for one platform, and it changes to match this document.
 
 ## Problem
 
