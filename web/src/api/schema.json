@@ -3505,6 +3505,13 @@
           "description": "The version the control plane runs, so a client can show whether the\nnode runs the same one without a second request.",
           "type": "string"
         },
+        "home": {
+          "description": "The home directory of the user the node runs as, as its last poll\nsaid. None for a node that did not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "last_seen_at_secs": {
           "description": "When the node last sent a heartbeat, in unix seconds. Null for an\nenrolled node that has not polled since the control plane started.",
           "format": "uint64",

@@ -336,6 +336,15 @@ pub trait SetupTools: Send + Sync {
         team: &bosun_store::team_store::TeamId,
         machines: &[String],
     ) -> HashSet<String>;
+
+    /// The home directory of each machine of `machines` that reported one.
+    fn homes(
+        &self,
+        _team: &bosun_store::team_store::TeamId,
+        _machines: &[String],
+    ) -> HashMap<String, String> {
+        HashMap::new()
+    }
 }
 
 pub struct LoopDeps {
@@ -4245,12 +4254,17 @@ async fn conversation_place_text(
         .map(|sandbox| sandbox.node_name.clone())
         .chain(place.workspaces.iter().map(|w| w.machine.clone()))
         .collect();
-    let lost = deps
+    let (lost, homes) = deps
         .setup
         .as_ref()
-        .map(|setup| setup.lost_machines(deps.store.team_id(), &machines))
+        .map(|setup| {
+            (
+                setup.lost_machines(deps.store.team_id(), &machines),
+                setup.homes(deps.store.team_id(), &machines),
+            )
+        })
         .unwrap_or_default();
-    Ok(Some(place_section(&place, &names, &lost)))
+    Ok(Some(place_section(&place, &names, &lost, &homes)))
 }
 
 /// The session's persona prompt body, when the session names a configured

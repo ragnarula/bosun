@@ -296,7 +296,7 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "workspace".into(),
-            description: format!("Make a workspace: a directory at the absolute `path` on `machine` where work happens, with a `note` that says what it is for. A path that does not exist is made; an existing directory is used as it is. A persistent machine can be used only when the person named it in this conversation, and the path must be inside its browse roots. Every agent of the conversation sees the workspace and its note. A note is at most {MAX_NOTE_CHARS} characters."),
+            description: format!("Make a workspace: a directory at the absolute `path` on `machine` where work happens, with a `note` that says what it is for. A path that does not exist is made; an existing directory is used as it is. On a sandbox, make it under the home directory that the list of workspaces names: the commands there may not write elsewhere. A persistent machine can be used only when the person named it in this conversation, and the path must be inside its browse roots. Every agent of the conversation sees the workspace and its note. A note is at most {MAX_NOTE_CHARS} characters."),
             schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"note":{"type":"string","maxLength":MAX_NOTE_CHARS}},"required":["machine","path","note"]}),
         },
         ToolSpec {

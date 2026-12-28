@@ -45,6 +45,8 @@ pub enum ToolError {
     NotADirectory { path: String },
     #[error("{path} exists already")]
     Exists { path: String },
+    #[error("cannot create {path}: {reason}")]
+    CannotCreate { path: String, reason: String },
     #[error("a clone's name is one directory name, not {name}")]
     BadCloneName { name: String },
     #[error("{path} is one of the directories this session may use, so it cannot be removed")]
@@ -303,8 +305,10 @@ pub fn make_workspace(root: &Path, path: &str) -> Result<(PathBuf, bool), ToolEr
         }
         return Ok((target, false));
     }
-    std::fs::create_dir_all(&target)
-        .with_context(|| format!("failed to create {}", target.display()))?;
+    std::fs::create_dir_all(&target).map_err(|error| ToolError::CannotCreate {
+        path: path.to_string(),
+        reason: error.kind().to_string(),
+    })?;
     Ok((target, true))
 }
 
@@ -889,6 +893,37 @@ mod tests {
     /// Reads a whole file with the default window: no offset and no limit.
     fn read_all(root: &Path, path: &str) -> Result<String, ToolError> {
         read_file(root, path, 1, None)
+    }
+
+    #[test]
+    fn make_workspace_says_why_it_cannot_create_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("file"), "x").unwrap();
+
+        let error = make_workspace(root, "file/sub").unwrap_err();
+        assert!(matches!(error, ToolError::CannotCreate { .. }), "{error:?}");
+        assert_eq!(error.to_string(), "cannot create file/sub: not a directory");
+    }
+
+    #[test]
+    fn make_workspace_names_a_permission_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root may write anywhere, so the refusal cannot happen there.
+        if std::fs::write(locked.join("probe"), "x").is_ok() {
+            return;
+        }
+
+        let error = make_workspace(root, "locked/sub").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot create locked/sub: permission denied"
+        );
     }
 
     #[test]

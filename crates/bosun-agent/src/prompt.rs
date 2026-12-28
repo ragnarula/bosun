@@ -142,6 +142,7 @@ pub(crate) fn place_section(
     place: &ConversationPlace,
     names: &HashMap<String, String>,
     lost: &HashSet<String>,
+    homes: &HashMap<String, String>,
 ) -> String {
     let by = |session: &str, at_secs: i64| {
         let who = names
@@ -185,9 +186,13 @@ pub(crate) fn place_section(
         };
         match sandbox {
             Some(sandbox) => text.push_str(&format!(
-                "\n- machine {machine} (sandbox, template {}, {}, {})",
+                "\n- machine {machine} (sandbox, template {}, {}, {}{})",
                 sandbox.template,
                 state.unwrap_or("ready"),
+                homes
+                    .get(machine)
+                    .map(|home| format!("home {home}, "))
+                    .unwrap_or_default(),
                 by(&sandbox.session_id, sandbox.created_at_secs)
             )),
             None => text.push_str(&format!(
@@ -514,11 +519,12 @@ mod tests {
             ("41c2a9d0aaaa".to_string(), "architect 41c2a9d0".to_string()),
             ("52b1c0d0bbbb".to_string(), "builder 52b1c0d0".to_string()),
         ]);
-        let text = place_section(&place(), &names, &HashSet::new());
+        let homes = HashMap::from([("sandbox-3f2a".to_string(), "/home/dev".to_string())]);
+        let text = place_section(&place(), &names, &HashSet::new(), &homes);
         assert_eq!(
             text,
             "Workspaces of this conversation:\n\
-             - machine sandbox-3f2a (sandbox, template lanyard-vm, ready, made by architect 41c2a9d0 at 2026-12-28 10:02 UTC)\n\
+             - machine sandbox-3f2a (sandbox, template lanyard-vm, ready, home /home/dev, made by architect 41c2a9d0 at 2026-12-28 10:02 UTC)\n\
              \x20 - /home/dev/fix (made by architect 41c2a9d0 at 2026-12-28 10:03 UTC)\n\
              \x20   note: reproduce the timeout\n\
              \x20   - clone /home/dev/fix/lanyard-rs: https://github.com/o/lanyard-rs at main, holds AGENTS.md (made by builder 52b1c0d0 at 2026-12-28 10:05 UTC)\n\
@@ -531,13 +537,14 @@ mod tests {
     #[test]
     fn a_lost_machine_says_so_and_an_empty_conversation_says_it_has_none() {
         let lost = HashSet::from(["sandbox-3f2a".to_string()]);
-        let text = place_section(&place(), &HashMap::new(), &lost);
+        let text = place_section(&place(), &HashMap::new(), &lost, &HashMap::new());
         assert!(text.contains("(sandbox, template lanyard-vm, lost, made by session 41c2a9d0"));
         assert_eq!(
             place_section(
                 &ConversationPlace::default(),
                 &HashMap::new(),
-                &HashSet::new()
+                &HashSet::new(),
+                &HashMap::new()
             ),
             NO_MACHINES
         );

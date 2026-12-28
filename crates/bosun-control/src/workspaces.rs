@@ -6,6 +6,7 @@
 //! control plane runs them and records each row; the directory work runs on
 //! the machine, through the session's executor there.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use bosun_common::types::MachineView;
 use bosun_common::types::MadeBy;
 use bosun_common::types::WorkspaceView;
 use bosun_store::sandboxes::CreatedSandbox;
+use bosun_store::sandboxes::Sandbox;
 use bosun_store::sandboxes::SandboxPurpose;
 use bosun_store::sandboxes::SandboxStatus;
 use bosun_store::store::StoreError;
@@ -142,10 +144,37 @@ impl SetupTools for ConversationSetup {
             .cloned()
             .collect()
     }
+
+    fn homes(&self, team: &TeamId, machines: &[String]) -> HashMap<String, String> {
+        let now = SystemTime::now();
+        machines
+            .iter()
+            .filter_map(|machine| {
+                let home = self.nodes.node(team, machine, now)?.home?;
+                Some((machine.clone(), home))
+            })
+            .collect()
+    }
 }
 
 fn failed(reason: impl Into<String>) -> SetupError {
     SetupError::Failed(reason.into())
+}
+
+/// The answer to a `provision` that made `sandbox`. It names the sandbox's
+/// home directory when the sandbox reported one, since its commands may not
+/// write anywhere else.
+fn provisioned_text(sandbox: &Sandbox, home: Option<&str>) -> String {
+    let mut text = format!(
+        "Sandbox {} from template {} (version {}) is ready. It is this conversation's own machine: name it as `machine`, and make a workspace on it for the work.",
+        sandbox.node_name, sandbox.template, sandbox.template_version
+    );
+    if let Some(home) = home {
+        text.push_str(&format!(
+            " Its commands run as a user whose home directory is {home}: make workspaces under it."
+        ));
+    }
+    text
 }
 
 fn internal(error: StoreError) -> SetupError {
@@ -321,10 +350,11 @@ impl Setup<'_> {
             node = %sandbox.node_name,
             "sandbox ready"
         );
-        Ok(format!(
-            "Sandbox {} from template {} (version {}) is ready. It is this conversation's own machine: name it as `machine`, and make a workspace on it for the work.",
-            sandbox.node_name, sandbox.template, sandbox.template_version
-        ))
+        let home = self
+            .nodes
+            .node(self.store.team_id(), &sandbox.node_name, SystemTime::now())
+            .and_then(|node| node.home);
+        Ok(provisioned_text(&sandbox, home.as_deref()))
     }
 
     async fn release(&self, machine: &str) -> Result<String, SetupError> {
@@ -817,5 +847,33 @@ mod tests {
             assert_eq!(default_clone_name(repo).as_deref(), Some(name), "{repo}");
         }
         assert_eq!(default_clone_name(""), None);
+    }
+
+    #[test]
+    fn a_provisioned_sandbox_names_its_home_directory_when_it_reported_one() {
+        let sandbox = Sandbox {
+            id: "3f2a".into(),
+            purpose: SandboxPurpose::Session,
+            session_id: "s1".into(),
+            conversation_id: "s1".into(),
+            created_by: "u1".into(),
+            template: "lanyard-vm".into(),
+            template_version: 1,
+            node_name: "sandbox-3f2a".into(),
+            status: SandboxStatus::Ready,
+            error: None,
+            created_at_secs: 0,
+            updated_at_secs: 0,
+            ready_at_secs: Some(0),
+        };
+
+        let text = provisioned_text(&sandbox, Some("/home/dev"));
+        assert!(
+            text.ends_with(
+                " Its commands run as a user whose home directory is /home/dev: make workspaces under it."
+            ),
+            "{text}"
+        );
+        assert!(!provisioned_text(&sandbox, None).contains("home directory"));
     }
 }

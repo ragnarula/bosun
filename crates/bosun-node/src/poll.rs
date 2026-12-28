@@ -72,6 +72,12 @@ pub async fn run_poll_loop(
     let progress = Arc::new(crate::notify::Progress::new());
     crate::notify::spawn_watchdog(progress.clone());
 
+    // Absolute only, so the control plane never shows a relative path as
+    // the place a workspace may go.
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| home.starts_with('/'));
+
     loop {
         progress.mark();
         let result = pending.take();
@@ -90,6 +96,7 @@ pub async fn run_poll_loop(
                 outcome.as_ref(),
             ),
             provisioner: provisioner.clone(),
+            home: home.clone(),
         };
 
         let response: PollResponse = match client

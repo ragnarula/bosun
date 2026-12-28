@@ -158,6 +158,7 @@ use crate::mcp_oauth::McpOAuthContext;
 use crate::mcp_oauth::McpOAuthError;
 use crate::mcp_oauth::OAuthCallbackQuery;
 use crate::registry::NodeHealth;
+use crate::registry::NodeRecord;
 use crate::registry::NodeRegistry;
 use crate::registry::least_busy;
 use crate::sign_in::SignIn;
@@ -1626,13 +1627,16 @@ async fn poll(
     if poll.node_name != node.name {
         return Err(ApiError::Unauthenticated);
     }
-    state.registry.upsert(
+    state.registry.report(
         &node.team_id,
         &poll.node_name,
-        &poll.version,
-        poll.update_status,
-        poll.provisioner,
-        SystemTime::now(),
+        NodeRecord {
+            last_seen: SystemTime::now(),
+            version: poll.version,
+            update_status: poll.update_status,
+            provisioner: poll.provisioner,
+            home: poll.home,
+        },
     );
     ensure_still_enrolled(&state, &node).await?;
     if let Some(result) = poll.result {
@@ -5677,6 +5681,7 @@ pub(crate) mod tests {
                 "node_name": "node-1",
                 "status": "up",
                 "version": "0.9.0",
+                "home": "/home/dev",
                 "result": null
             }))
             .send()
@@ -5694,6 +5699,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(nodes[0]["name"], "node-1");
         assert_eq!(nodes[0]["version"], "0.9.0");
+        assert_eq!(nodes[0]["home"], "/home/dev");
     }
 
     #[tokio::test]

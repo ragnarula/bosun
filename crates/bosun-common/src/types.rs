@@ -78,6 +78,11 @@ pub struct PollRequest {
     /// provision, and for a node from before provisioners.
     #[serde(default)]
     pub provisioner: Option<ProvisionerInfo>,
+    /// The home directory of the user the node runs as, which its commands
+    /// can write to. None when the node has no `HOME`, and for a node from
+    /// before 0.13.1.
+    #[serde(default)]
+    pub home: Option<String>,
 }
 
 /// What a provisioner tells the control plane about itself on every poll.
@@ -625,6 +630,7 @@ mod tests {
             version: "0.9.0".into(),
             update_status: UpdateStatus::UpToDate,
             provisioner: None,
+            home: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["version"], "0.9.0");
@@ -655,6 +661,7 @@ mod tests {
             version: "0.9.0".into(),
             update_status: UpdateStatus::Failed("checksum mismatch".into()),
             provisioner: None,
+            home: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["update_status"]["failed"], "checksum mismatch");

@@ -509,7 +509,10 @@ async fn a_conversation_provisions_a_docker_sandbox_works_in_a_clone_on_it_and_d
         if let Some(text) = message["content"].as_str()
             && let Some(at) = text.find("[session context]")
         {
-            eprintln!("--- session context in the last request ---\n{}", &text[at..]);
+            eprintln!(
+                "--- session context in the last request ---\n{}",
+                &text[at..]
+            );
         }
     }
     eprintln!("--- marker in the container ---\n{}", marker.trim());

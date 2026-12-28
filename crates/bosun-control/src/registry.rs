@@ -32,6 +32,9 @@ pub struct NodeHealth {
     /// enrolled. The registry does not know it, so it leaves it None and
     /// the nodes route fills it in from the store.
     pub sandbox_id: Option<String>,
+    /// The home directory of the user the node runs as, as its last poll
+    /// said. None for a node that did not say.
+    pub home: Option<String>,
 }
 
 impl NodeHealth {
@@ -63,6 +66,7 @@ impl NodeHealth {
             sessions: 0,
             provisioner: None,
             sandbox_id: None,
+            home: None,
         }
     }
 }
@@ -73,6 +77,7 @@ pub struct NodeRecord {
     pub version: String,
     pub update_status: UpdateStatus,
     pub provisioner: Option<ProvisionerInfo>,
+    pub home: Option<String>,
 }
 
 /// Node names are unique within a team only, so each node is keyed by its
@@ -102,12 +107,21 @@ impl NodeRegistry {
         provisioner: Option<ProvisionerInfo>,
         now: SystemTime,
     ) {
-        let record = NodeRecord {
-            last_seen: now,
-            version: version.to_string(),
-            update_status,
-            provisioner,
-        };
+        self.report(
+            team_id,
+            node_name,
+            NodeRecord {
+                last_seen: now,
+                version: version.to_string(),
+                update_status,
+                provisioner,
+                home: None,
+            },
+        );
+    }
+
+    /// Records a node's heartbeat with all it reported.
+    pub fn report(&self, team_id: &TeamId, node_name: &str, record: NodeRecord) {
         self.nodes
             .write()
             .unwrap()
@@ -156,6 +170,7 @@ impl NodeRegistry {
             sessions: 0,
             provisioner: record.provisioner.clone(),
             sandbox_id: None,
+            home: record.home.clone(),
         }
     }
 }
@@ -437,7 +452,27 @@ mod tests {
             sessions,
             provisioner: None,
             sandbox_id: None,
+            home: None,
         }
+    }
+
+    #[test]
+    fn a_report_keeps_the_home_directory() {
+        let registry = NodeRegistry::new(Duration::from_secs(30));
+        registry.report(
+            &team(),
+            "sandbox-1",
+            NodeRecord {
+                last_seen: epoch(100),
+                version: "0.13.1".into(),
+                update_status: UpdateStatus::default(),
+                provisioner: None,
+                home: Some("/home/dev".into()),
+            },
+        );
+
+        let node = registry.node(&team(), "sandbox-1", epoch(110)).unwrap();
+        assert_eq!(node.home.as_deref(), Some("/home/dev"));
     }
 
     fn provisioner(only: bool, labels: &[&str]) -> ProvisionerInfo {
