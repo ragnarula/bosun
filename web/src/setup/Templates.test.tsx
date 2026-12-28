@@ -63,6 +63,7 @@ function trial(fields: Partial<SandboxWithJobs> = {}): SandboxWithJobs {
   return {
     id: "t1",
     session_id: "",
+    conversation_id: "t1",
     purpose: "trial",
     created_by: "user-1",
     template: "docker",

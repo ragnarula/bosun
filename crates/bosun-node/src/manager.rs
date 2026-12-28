@@ -6,17 +6,15 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::Context;
-use bosun_common::edits::GITHUB_CREDENTIAL_ARGS;
-use bosun_common::edits::GITHUB_TOKEN_SECRET;
 use bosun_common::error::ErrorExt;
 use bosun_common::session::Permission;
 use bosun_common::types::DirEntry;
 use bosun_common::types::DirListing;
 use bosun_common::types::NodeCloneRequest;
 use bosun_common::types::NodeDevRequest;
-use bosun_common::types::NodeStartRequest;
 use bosun_common::types::SessionInfo;
 use bosun_executor::ExecutorState;
+use bosun_executor::Scope;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -34,7 +32,10 @@ pub struct SessionRecord {
     pub id: String,
     pub repo_url: Option<String>,
     pub git_ref: Option<String>,
-    pub dir: PathBuf,
+    /// The directory a clone, folder or older session was started in. It is
+    /// one of the roots of every executor on a persistent machine. None for
+    /// an executor the node started for a session's first tool call.
+    pub dir: Option<PathBuf>,
     pub reapable: bool,
     pub status: String,
     pub permission: Permission,
@@ -49,7 +50,7 @@ impl SessionRecord {
             id: self.id.clone(),
             repo_url: self.repo_url.clone(),
             git_ref: self.git_ref.clone(),
-            dir: Some(self.dir.clone()),
+            dir: self.dir.clone(),
             status: self.status.clone(),
         }
     }
@@ -81,10 +82,16 @@ pub enum NodeError {
 /// each session: the shells die in parallel.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
+/// The file in the node's work directory that says the node is a sandbox. A
+/// sandbox's machine is the session's own, so its executors' root is `/`.
+pub const SANDBOX_MARKER_FILE: &str = "sandbox";
+
 pub struct NodeManager {
     work_dir: PathBuf,
     cp_url: String,
     browse_roots: Vec<PathBuf>,
+    /// Whether the node is a sandbox, from the marker its enrolment wrote.
+    sandbox: bool,
     tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
 }
@@ -110,10 +117,12 @@ impl NodeManager {
                 }
             })
             .collect();
+        let sandbox = work_dir.join(SANDBOX_MARKER_FILE).is_file();
         Self {
             work_dir,
             cp_url,
             browse_roots,
+            sandbox,
             tls_config,
             sessions: RwLock::new(HashMap::new()),
         }
@@ -159,39 +168,8 @@ impl NodeManager {
         let record = self
             .start_in_dir(&req.session_id, &dir, false, None, None, req.permission)
             .await?;
-        info!(session_id = %req.session_id, dir = %record.dir.display(), "dev session started");
+        info!(session_id = %req.session_id, dir = %dir.display(), "dev session started");
         Ok(record)
-    }
-
-    /// Starts a session executor in a directory that already exists on the
-    /// node, or in a fresh directory under the node's work directory when the
-    /// caller names none. Only the control plane's child-session spawner calls
-    /// this. A named directory is confined to the configured browse roots
-    /// exactly like a `dev` session's directory, because a spawned child's
-    /// executor holds the same shell and file access as any session's; the
-    /// node's own work directory needs no root, exactly as a clone's does.
-    pub async fn start(&self, req: &NodeStartRequest) -> Result<SessionRecord, NodeError> {
-        let (dir, reapable) = match &req.dir {
-            Some(dir) => (resolve_within_roots(&self.browse_roots, dir)?, false),
-            None => (self.fresh_work_dir(&req.session_id).await?, true),
-        };
-        let record = self
-            .start_in_dir(&req.session_id, &dir, reapable, None, None, req.permission)
-            .await?;
-        info!(session_id = %req.session_id, dir = %record.dir.display(), reapable, "session started");
-        Ok(record)
-    }
-
-    /// A directory the node picks for a session the caller did not place: its
-    /// own work directory, named after the session. The node owns it, so it
-    /// goes when the session stops, and boot restore finds it the same way it
-    /// finds a clone's.
-    async fn fresh_work_dir(&self, session_id: &str) -> Result<PathBuf, NodeError> {
-        let dir = self.work_dir.join(session_id);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .with_context(|| format!("failed to create session dir {}", dir.display()))?;
-        Ok(dir)
     }
 
     async fn start_in_dir(
@@ -207,11 +185,11 @@ impl NodeManager {
             id: session_id.to_string(),
             repo_url,
             git_ref,
-            dir: dir.to_path_buf(),
+            dir: Some(dir.to_path_buf()),
             reapable,
             status: "running".into(),
             permission,
-            executor: Arc::new(ExecutorState::new(dir.to_path_buf(), permission)),
+            executor: Arc::new(ExecutorState::new()),
         };
         self.sessions
             .write()
@@ -259,9 +237,12 @@ impl NodeManager {
                 "shells are still running after the stop wait; their process groups may outlive the session"
             );
         }
-        if record.reapable {
-            cleanup(&record.dir).await;
+        if record.reapable
+            && let Some(dir) = &record.dir
+        {
+            cleanup(dir).await;
         }
+        cleanup(&self.spill_dir(session_id)).await;
 
         if let Err(e) = self.persist().await {
             warn!(
@@ -340,8 +321,7 @@ impl NodeManager {
         }
     }
 
-    /// The executor state of one running session. The node's tunnel relay
-    /// dispatches a logical connection addressed to the session to it.
+    /// The executor state of one session, if the node has one.
     pub fn executor(&self, session_id: &str) -> Option<Arc<ExecutorState>> {
         self.sessions
             .read()
@@ -350,10 +330,73 @@ impl NodeManager {
             .map(|record| record.executor.clone())
     }
 
+    /// The executor of one session, started if the node has none: a
+    /// session's first tool call on this machine starts it. It is not kept in
+    /// the state file, because it holds nothing but the shells it runs,
+    /// which do not outlive the node.
+    pub fn executor_for_call(
+        &self,
+        session_id: &str,
+        permission: Permission,
+    ) -> Arc<ExecutorState> {
+        let mut sessions = self.sessions.write().unwrap();
+        let record = sessions.entry(session_id.to_string()).or_insert_with(|| {
+            info!(session_id = %session_id, "executor started for a tool call");
+            SessionRecord {
+                id: session_id.to_string(),
+                repo_url: None,
+                git_ref: None,
+                dir: None,
+                reapable: false,
+                status: "running".into(),
+                permission,
+                executor: Arc::new(ExecutorState::new()),
+            }
+        });
+        record.executor.clone()
+    }
+
+    /// Where a call of `session_id` may work on this machine. A sandbox is
+    /// the session's own machine, so its root is `/`. On a persistent machine
+    /// the roots are the browse roots, the directories older sessions were
+    /// started in, and the session's own spilled results.
+    pub fn scope(&self, session_id: &str, permission: Permission) -> Scope {
+        if self.sandbox {
+            return Scope {
+                roots: vec![PathBuf::from("/")],
+                permission,
+            };
+        }
+        let mut roots = self.browse_roots.clone();
+        let dirs: Vec<PathBuf> = self
+            .sessions
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|record| record.dir.clone())
+            .collect();
+        roots.extend(dirs.iter().filter_map(|dir| dir.canonicalize().ok()));
+        if let Ok(spill) = self.spill_dir(session_id).canonicalize() {
+            roots.push(spill);
+        }
+        roots.sort();
+        roots.dedup();
+        Scope { roots, permission }
+    }
+
+    /// The directory a session's large tool results are written to, so the
+    /// model can read them with `file_read`.
+    pub fn spill_dir(&self, session_id: &str) -> PathBuf {
+        self.work_dir.join("tool-output").join(session_id)
+    }
+
     fn persisted_sessions(&self) -> Vec<PersistedSession> {
         let sessions = self.sessions.read().unwrap();
+        // An executor started for a tool call has no directory and nothing
+        // to restore: the next call starts it again.
         let mut persisted: Vec<PersistedSession> = sessions
             .values()
+            .filter(|record| record.dir.is_some())
             .map(|record| PersistedSession {
                 id: record.id.clone(),
                 repo_url: record.repo_url.clone(),
@@ -361,7 +404,7 @@ impl NodeManager {
                 dir: if record.reapable {
                     None
                 } else {
-                    Some(record.dir.clone())
+                    record.dir.clone()
                 },
                 reapable: record.reapable,
                 permission: record.permission,
@@ -432,11 +475,11 @@ impl NodeManager {
                 id: session.id.clone(),
                 repo_url: session.repo_url,
                 git_ref: session.git_ref,
-                dir: dir.clone(),
+                dir: Some(dir.clone()),
                 reapable: session.reapable,
                 status: "running".into(),
                 permission: session.permission,
-                executor: Arc::new(ExecutorState::new(dir, session.permission)),
+                executor: Arc::new(ExecutorState::new()),
             };
             self.sessions
                 .write()
@@ -559,24 +602,9 @@ async fn cleanup(dir: &Path) {
     }
 }
 
-/// The `git clone` of `req` into `dir`. Git never prompts for a password. A
-/// machine with no credentials of its own, such as a sandbox, gets the team's
-/// GitHub token in `req.env` for this clone only; the working copy's config
-/// does not keep it.
+/// The `git clone` of `req` into `dir`, with the secrets `req` carries.
 fn clone_command(req: &NodeCloneRequest, dir: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("git");
-    if req.env.0.contains_key(GITHUB_TOKEN_SECRET) {
-        command.args(GITHUB_CREDENTIAL_ARGS);
-    }
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .envs(&req.env.0)
-        .arg("clone");
-    if let Some(git_ref) = &req.git_ref {
-        command.arg("--branch").arg(git_ref).arg("--single-branch");
-    }
-    command.arg(&req.repo_url).arg(dir);
-    command
+    bosun_executor::tools::clone_command(&req.repo_url, req.git_ref.as_deref(), dir, &req.env)
 }
 
 #[cfg(test)]
@@ -588,14 +616,28 @@ mod tests {
     use futures_util::StreamExt;
     use tempfile::tempdir;
 
+    use bosun_common::edits::GITHUB_CREDENTIAL_ARGS;
+    use bosun_common::edits::GITHUB_TOKEN_SECRET;
+
     use super::*;
+
+    /// A scope that reaches the whole machine, for a test's shell run.
+    fn any_scope() -> Scope {
+        Scope {
+            roots: vec![PathBuf::from("/")],
+            permission: Permission::ReadWrite,
+        }
+    }
 
     #[test]
     fn a_clone_with_a_github_token_answers_github_with_it_and_without_one_uses_the_machines_own() {
         let dir = Path::new("/work/s1");
         let plain = clone_command(&request("s1", "https://github.com/o/r.git"), dir);
         let args: Vec<_> = plain.as_std().get_args().collect();
-        assert_eq!(args, ["clone", "https://github.com/o/r.git", "/work/s1"]);
+        assert_eq!(
+            args,
+            ["clone", "--", "https://github.com/o/r.git", "/work/s1"]
+        );
 
         let mut with_token = request("s1", "https://github.com/o/r.git");
         with_token.env =
@@ -609,7 +651,7 @@ mod tests {
         assert_eq!(&args[..4], GITHUB_CREDENTIAL_ARGS);
         assert_eq!(
             &args[4..],
-            ["clone", "https://github.com/o/r.git", "/work/s1"]
+            ["clone", "--", "https://github.com/o/r.git", "/work/s1"]
         );
         // The token is in git's environment, not in its arguments.
         assert!(!args.iter().any(|arg| arg.contains("ghp_value123")));
@@ -645,9 +687,9 @@ mod tests {
 
     async fn start_session(manager: &NodeManager, session_id: &str, dir: &Path) -> SessionRecord {
         manager
-            .start(&NodeStartRequest {
+            .dev(&NodeDevRequest {
                 session_id: session_id.into(),
-                dir: Some(dir.to_path_buf()),
+                dir: dir.to_path_buf(),
                 permission: Permission::ReadWrite,
             })
             .await
@@ -710,14 +752,11 @@ mod tests {
             id: "s1".into(),
             repo_url: Some("https://example.com/repo".into()),
             git_ref: None,
-            dir: PathBuf::from("/work/s1"),
+            dir: Some(PathBuf::from("/work/s1")),
             reapable: true,
             status: "running".into(),
             permission: Permission::ReadWrite,
-            executor: Arc::new(ExecutorState::new(
-                PathBuf::from("/work/s1"),
-                Permission::ReadWrite,
-            )),
+            executor: Arc::new(ExecutorState::new()),
         };
         let dev = SessionRecord {
             reapable: false,
@@ -769,10 +808,11 @@ mod tests {
         assert_eq!(sessions.len(), 1, "the missing-dir row is dropped");
         assert_eq!(sessions[0].id, "s1");
 
-        let executor = manager.executor("s1").expect("s1 has an executor");
-        let permission = *executor.permission.read().await;
-        assert_eq!(permission, Permission::ReadOnly);
-        assert_eq!(executor.session_dir, dir);
+        assert!(manager.executor("s1").is_some(), "s1 has an executor");
+        assert_eq!(sessions[0].dir, Some(dir.clone()));
+        // Its directory is one of the roots of every executor on the node.
+        let scope = manager.scope("other", Permission::ReadOnly);
+        assert!(scope.roots.contains(&dir.canonicalize().unwrap()));
 
         // The rewritten state no longer names the dropped session.
         let text = tokio::fs::read_to_string(state_path(work.path()))
@@ -947,82 +987,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_rejects_missing_out_of_root_and_file_paths() {
-        let work = tempdir().unwrap();
-        let manager = manager(&work);
-
-        let missing = manager
-            .start(&NodeStartRequest {
-                session_id: "s1".into(),
-                dir: Some(work.path().join("missing")),
-                permission: Permission::ReadWrite,
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(missing, NodeError::DirNotFound { .. }));
-
-        // The escape browse roots close: the directory exists, but it sits
-        // outside every root, so the start is refused.
-        let outside = tempdir().unwrap();
-        let err = manager
-            .start(&NodeStartRequest {
-                session_id: "s2".into(),
-                dir: Some(outside.path().to_path_buf()),
-                permission: Permission::ReadWrite,
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodeError::OutsideRoot { .. }));
-
-        let file = work.path().join("file.txt");
-        std::fs::write(&file, "x").unwrap();
-        let err = manager
-            .start(&NodeStartRequest {
-                session_id: "s3".into(),
-                dir: Some(file),
-                permission: Permission::ReadWrite,
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodeError::NotADirectory { .. }));
-    }
-
-    #[tokio::test]
-    async fn start_without_browse_roots_refuses_an_existing_dir() {
-        // A directory the caller names is the caller's, and a spawned child's
-        // executor holds full shell and file access, so a node without browse
-        // roots refuses a named directory exactly as `dev` does. The directory
-        // the node chooses for itself needs no root.
-        let work = tempdir().unwrap();
-        let session_dir = work.path().join("repo");
-        std::fs::create_dir_all(&session_dir).unwrap();
-        let manager = NodeManager::new(
-            work.path().to_path_buf(),
-            Vec::new(),
-            "http://127.0.0.1:8090".into(),
-            None,
-        );
-
-        let err = manager
-            .start(&NodeStartRequest {
-                session_id: "s1".into(),
-                dir: Some(session_dir),
-                permission: Permission::ReadWrite,
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, NodeError::NoBrowseRoots));
-    }
-
-    /// The node's exit kills what it is running. A shell that outlived its node
-    /// has nothing left to report its exit to, and the control plane re-issues
-    /// the call when the session resumes; the rebuilt executor does nothing on
-    /// its own.
-    /// The shutdown wait is one bound for the whole node, not one per session:
-    /// stragglers left in every session are waited for together, so a node with
-    /// many of them does not add their waits up and reach a service manager's
-    /// own timeout, which ends in the kill the wait exists to avoid.
-    #[tokio::test]
     async fn kill_all_shells_waits_once_for_every_session() {
         let work = tempdir().unwrap();
         let manager = manager(&work);
@@ -1037,9 +1001,10 @@ mod tests {
                 .expect("the session's executor");
             let outcome = bosun_executor::run_call(
                 &executor,
+                &any_scope(),
                 "run-1",
                 "shell",
-                &serde_json::json!({ "command": "sleep 30" }),
+                &serde_json::json!({ "command": "sleep 30", "dir": "/" }),
                 &bosun_common::secrets::SecretEnv::default(),
             )
             .await
@@ -1077,9 +1042,10 @@ mod tests {
         let executor = manager.executor("s1").expect("the session's executor");
         let outcome = bosun_executor::run_call(
             &executor,
+            &any_scope(),
             "run-1",
             "shell",
-            &serde_json::json!({ "command": "sleep 30" }),
+            &serde_json::json!({ "command": "sleep 30", "dir": "/" }),
             &bosun_common::secrets::SecretEnv::default(),
         )
         .await
@@ -1113,9 +1079,10 @@ mod tests {
         // map is visible in-process.
         let refused = bosun_executor::run_call(
             &executor,
+            &any_scope(),
             "run-2",
             "shell",
-            &serde_json::json!({ "command": "echo late" }),
+            &serde_json::json!({ "command": "echo late", "dir": "/" }),
             &bosun_common::secrets::SecretEnv::default(),
         )
         .await;
@@ -1123,58 +1090,6 @@ mod tests {
             matches!(refused, Err(bosun_executor::ExecutorError::ShuttingDown)),
             "a node on the way down refuses a new call"
         );
-    }
-
-    #[tokio::test]
-    async fn start_without_a_directory_makes_one_under_the_work_dir() {
-        let work = tempdir().unwrap();
-        let manager = manager(&work);
-
-        let record = manager
-            .start(&NodeStartRequest {
-                session_id: "child-1".into(),
-                dir: None,
-                permission: Permission::ReadWrite,
-            })
-            .await
-            .expect("the node chooses a directory when the caller names none");
-
-        let chosen = work.path().join("child-1");
-        assert_eq!(
-            record.dir, chosen,
-            "the node names the directory after the session, as a clone's is named"
-        );
-        assert!(chosen.is_dir(), "the node creates the directory it chose");
-        assert!(
-            record.reapable,
-            "a directory the node made for a session is the node's to remove when the session stops"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_node_without_browse_roots_still_makes_a_work_dir() {
-        // Roots confine the directories a caller names: the interactive
-        // picker, `dev`, and a spawned child placed in an existing directory.
-        // The directory the node picks for a session sits under its work
-        // directory, exactly as a clone's does, and asks no root.
-        let work = tempdir().unwrap();
-        let manager = NodeManager::new(
-            work.path().to_path_buf(),
-            Vec::new(),
-            "http://127.0.0.1:8090".into(),
-            None,
-        );
-
-        let record = manager
-            .start(&NodeStartRequest {
-                session_id: "child-1".into(),
-                dir: None,
-                permission: Permission::ReadWrite,
-            })
-            .await
-            .expect("the node's own work directory needs no root");
-
-        assert_eq!(record.dir, work.path().join("child-1"));
     }
 
     #[tokio::test]
@@ -1187,8 +1102,8 @@ mod tests {
         let record = start_session(&node, "s1", &session_dir).await;
         assert_eq!(record.status, "running");
 
-        let executor = node.executor("s1").expect("the session has an executor");
-        assert_eq!(executor.session_dir, session_dir.canonicalize().unwrap());
+        assert!(node.executor("s1").is_some(), "the session has an executor");
+        assert_eq!(record.dir, Some(session_dir.canonicalize().unwrap()));
 
         // The state file carries the session but neither a port nor a pid.
         let text = tokio::fs::read_to_string(state_path(work.path()))
@@ -1222,9 +1137,10 @@ mod tests {
             // keep draining its stream, as the relay would.
             let outcome = bosun_executor::run_call(
                 &executor,
+                &any_scope(),
                 "run-1",
                 "shell",
-                &serde_json::json!({ "command": "sleep 51" }),
+                &serde_json::json!({ "command": "sleep 51", "dir": "/" }),
                 &bosun_common::secrets::SecretEnv::default(),
             )
             .await
@@ -1309,9 +1225,10 @@ mod tests {
                 async move {
                     bosun_executor::run_call(
                         &executor,
+                        &any_scope(),
                         run_id,
                         "shell",
-                        &serde_json::json!({ "command": "sleep 72" }),
+                        &serde_json::json!({ "command": "sleep 72", "dir": "/" }),
                         &bosun_common::secrets::SecretEnv::default(),
                     )
                     .await

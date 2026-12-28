@@ -16,6 +16,12 @@ use crate::decision::MAX_WHY_CHARS;
 use crate::secrets::SecretEnv;
 use crate::session::Permission;
 
+/// The most sandboxes one conversation may have at once. The store keeps the
+/// limit; the `provision` tool's description says it.
+pub const MAX_CONVERSATION_SANDBOXES: usize = 3;
+/// The most characters a workspace's note may have.
+pub const MAX_NOTE_CHARS: usize = 2000;
+
 /// A persona's `allowed_tools` value that allows every canonical tool.
 pub const ALL_TOOLS: &str = "*";
 
@@ -38,19 +44,21 @@ pub enum ToolOp {
     /// Runs one tool: a JSON tool answers with one `Result`, the `shell` tool
     /// streams `Event` frames and ends with `Done`. `env` holds the values
     /// of the secrets a `shell` call named; no other tool reads it.
+    ///
+    /// `permission` is the session's, as the store holds it when the call is
+    /// sent: the store is the one record of it. A session's first call on a
+    /// machine starts its executor there.
     Call {
         run_id: String,
         tool: String,
         args: Value,
         #[serde(default, skip_serializing_if = "SecretEnv::is_empty")]
         env: SecretEnv,
+        permission: Permission,
     },
     /// Kills the running `shell` named by `run_id`. Always answered with
     /// `Ack`, even for an unknown run id.
     Cancel { run_id: String },
-    /// Replaces the session's executor permission. Answered with `Ack` once
-    /// applied.
-    SetPermission { permission: Permission },
 }
 
 /// One typed response frame the node relay writes back to the control plane on
@@ -59,7 +67,7 @@ pub enum ToolOp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "msg", rename_all = "snake_case")]
 pub enum ToolMsg {
-    /// A `Cancel` or `SetPermission` operation was applied.
+    /// A `Cancel` operation was applied.
     Ack,
     /// A call was refused or failed; carries the message the executor's tool
     /// error describes.
@@ -195,33 +203,33 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
     let mut all = vec![
         ToolSpec {
             name: "shell".into(),
-            description: "Run a command in the session's shell. Output streams until the command exits. Every run has a time limit and is killed when it passes: the default is 600 seconds, and `timeout_secs` raises or lowers it up to 3600. A killed run answers with exit code 124 and says it timed out. Raise the limit for a command you expect to be slow, such as a full build or test suite; do not disable a network call's own timeout and rely on this one. To use a secret the reader stored, list its name in `secrets` and write `$NAME` in the command: the command gets the value as that environment variable, and you never see it. Any value a result contains comes back as `[secret NAME]`.".into(),
-            schema: json!({"type":"object","properties":{"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600},"secrets":{"type":"array","items":{"type":"string"}}},"required":["command"]}),
+            description: "Run a command with `sh -c` in the directory `dir`. Output streams until the command exits. Every run has a time limit and is killed when it passes: the default is 600 seconds, and `timeout_secs` raises or lowers it up to 3600. A killed run answers with exit code 124 and says it timed out. Raise the limit for a command you expect to be slow, such as a full build or test suite; do not disable a network call's own timeout and rely on this one. To use a secret the reader stored, list its name in `secrets` and write `$NAME` in the command: the command gets the value as that environment variable, and you never see it. Any value a result contains comes back as `[secret NAME]`.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"dir":{"type":"string"},"command":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":3600},"secrets":{"type":"array","items":{"type":"string"}}},"required":["machine","dir","command"]}),
         },
         ToolSpec {
             name: "file_read".into(),
-            description: "Read a file from the session's working copy. A file too large to return inline is refused; read it in ranges by passing `offset` (the first line, 1-based, default 1) and `limit` (the maximum number of lines, default to the end of the file). A read past the end of the file returns empty content. Pass `ref` to read the file as it stood at a commit or branch instead of in the working copy; `offset` and `limit` do not apply to that form.".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"ref":{"type":"string"}},"required":["path"]}),
+            description: "Read the file at `path`. A file too large to return inline is refused; read it in ranges by passing `offset` (the first line, 1-based, default 1) and `limit` (the maximum number of lines, default to the end of the file). A read past the end of the file returns empty content. Pass `ref` to read the file as it stood at a commit or branch of its repository; `offset` and `limit` do not apply to that form.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},"ref":{"type":"string"}},"required":["machine","path"]}),
         },
         ToolSpec {
             name: "file_write".into(),
-            description: "Write a file in the session's working copy, replacing its content.".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
+            description: "Write the file at `path`, replacing its content. Missing directories are made.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["machine","path","content"]}),
         },
         ToolSpec {
             name: "edit".into(),
-            description: "Replace `old` with `new` in a file. `old` must match the file exactly, including whitespace and indentation, and must occur exactly once: include enough of the lines around it to make it unique. The edit is refused when `old` is not found or occurs more than once.".into(),
-            schema: json!({"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}),
+            description: "Replace `old` with `new` in the file at `path`. `old` must match the file exactly, including whitespace and indentation, and must occur exactly once: include enough of the lines around it to make it unique. The edit is refused when `old` is not found or occurs more than once.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["machine","path","old","new"]}),
         },
         ToolSpec {
             name: "grep".into(),
-            description: "Search for a regex pattern in the working copy. `path` narrows the search to one file or directory.".into(),
-            schema: json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}),
+            description: "Search for a regex pattern in the file or under the directory at `path`. Each match names its file's absolute path.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"pattern":{"type":"string"}},"required":["machine","path","pattern"]}),
         },
         ToolSpec {
             name: "glob".into(),
-            description: "List paths matching a glob pattern.".into(),
-            schema: json!({"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}),
+            description: "List the paths under the directory `dir` that match a glob pattern, such as `src/**/*.rs`. The paths are relative to `dir`.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"dir":{"type":"string"},"pattern":{"type":"string"}},"required":["machine","dir","pattern"]}),
         },
         ToolSpec {
             name: "ask".into(),
@@ -249,37 +257,62 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "history_read".into(),
-            description: "Read this repository's history. `op` is one of: `diff` (what changed; `ref` compares against a commit or branch, `summary` gives a per-file stat instead of the full patch), `status` (what is uncommitted, in porcelain form), `log` (recent commits, newest first; `limit` defaults to 20 and caps at 200, and `grep` and `author` filter them), or `show` (one commit, named by a required `ref`; `summary` gives its stat). `paths` narrows diff, status and log to those files. To read a file as it stood at a commit, use `file_read` with its `ref` instead. This tool never writes: use `shell` to commit, tag, or push.".into(),
-            schema: json!({"type":"object","properties":{"op":{"type":"string","enum":["diff","status","log","show"]},"paths":{"type":"array","items":{"type":"string"}},"ref":{"type":"string"},"summary":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},"grep":{"type":"string"},"author":{"type":"string"}},"required":["op"]}),
+            description: "Read the history of the repository that holds the directory `path`. `op` is one of: `diff` (what changed; `ref` compares against a commit or branch, `summary` gives a per-file stat instead of the full patch), `status` (what is uncommitted, in porcelain form), `log` (recent commits, newest first; `limit` defaults to 20 and caps at 200, and `grep` and `author` filter them), or `show` (one commit, named by a required `ref`; `summary` gives its stat). `paths` narrows diff, status and log to those files, relative to `path`. To read a file as it stood at a commit, use `file_read` with its `ref` instead. This tool never writes: use `shell` to commit, tag, or push.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"op":{"type":"string","enum":["diff","status","log","show"]},"paths":{"type":"array","items":{"type":"string"}},"ref":{"type":"string"},"summary":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},"grep":{"type":"string"},"author":{"type":"string"}},"required":["machine","path","op"]}),
         },
         ToolSpec {
             name: "webfetch".into(),
-            description: "Fetch a URL and return its content as text.".into(),
-            schema: json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}),
+            description: "Fetch a URL from `machine` and return its content as text.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"url":{"type":"string"}},"required":["machine","url"]}),
         },
         ToolSpec {
             name: "skill".into(),
-            description: "Load a skill's instructions into context. Skills come from the working repo and from remote packages. `name` is the short name when unique, or a full package address like `github.com/owner/repo/<path...>/skills/<name>`. A load returns the instructions plus the reference paths the body references; `reference` returns that chunk.".into(),
+            description: "Load a skill's instructions into context. Skills come from the team's remote packages. `name` is the short name when unique, or a full package address like `github.com/owner/repo/<path...>/skills/<name>`. A load returns the instructions plus the reference paths the body references; `reference` returns that chunk.".into(),
             schema: json!({"type":"object","properties":{"name":{"type":"string"},"reference":{"type":"string"}},"required":["name"]}),
         },
-        // Read-only sessions drop this one with the mutating tools: a spawn
-        // places work on a machine, in a directory, which is more than reading.
+        // Read-only sessions drop this one with the mutating tools: a child
+        // may write where its parent may only read.
         ToolSpec {
             name: "spawn".into(),
-            description: "Create a child session under a configured persona and hand it a task. Returns the child session's id; the child runs on its own executor and reports back when done. `node` names the node to start the child on, any registered node that is up; without it the child starts on your own node in your working copy, which needs this session to have a machine. `dir` names an existing directory on that node, inside its browse roots, and needs `node`; without a directory the target node starts the child in a fresh directory it chooses under its own work directory.".into(),
-            schema: json!({"type":"object","properties":{"persona":{"type":"string"},"instructions":{"type":"string"},"node":{"type":"string"},"dir":{"type":"string"}},"required":["persona","instructions"]}),
+            description: "Create a child session under a configured persona and hand it a task. Returns the child session's id; the child reports back when done. The child sees the same machines, workspaces and clones as you, so say in the instructions where it should work, or let it make its own workspace.".into(),
+            schema: json!({"type":"object","properties":{"persona":{"type":"string"},"instructions":{"type":"string"}},"required":["persona","instructions"]}),
         },
         ToolSpec {
             name: "message_child".into(),
             description: "Send a message to one of your child sessions, named in your live-children manifest. A child waiting for input has asked you a question: answer it or deny it with a reason here, and the child resumes from its own thread. If you surfaced a child's question to the user and the user redirects instead of answering, message that child to cancel its pending question. You can also use it to ask a working child for detail or to redirect it.".into(),
             schema: json!({"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},"required":["id","text"]}),
         },
-        // Read-only sessions drop this one: a sandbox is new compute on a
-        // team's platform, which is more than reading.
+        // The setup tools. Read-only sessions keep them: an agent that only
+        // reads still needs a machine and a clone to read.
         ToolSpec {
             name: "provision".into(),
-            description: "Start a sandbox for this session from one of the team's templates. A session started without a machine has none until it is provisioned, so the tools that run on the session's machine fail until a sandbox is ready; from then on they run in it, in a working copy of the session's repository. Call it with no `template` to list the templates, with their descriptions. It waits until the sandbox is ready or has failed, which can take minutes.".into(),
+            description: format!("Make a sandbox for this conversation from one of the team's templates, and answer its machine name. A sandbox is the conversation's own machine: work anywhere on it. A conversation has at most {MAX_CONVERSATION_SANDBOXES} sandboxes at once, counted across all its agents. Call it with no `template` to list the templates and the persistent machines that are up. It waits until the sandbox is ready or has failed, which can take minutes."),
             schema: json!({"type":"object","properties":{"template":{"type":"string"}}}),
+        },
+        ToolSpec {
+            name: "release".into(),
+            description: "Destroy a sandbox of this conversation, with everything on it, and forget its workspaces and clones.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"}},"required":["machine"]}),
+        },
+        ToolSpec {
+            name: "workspace".into(),
+            description: format!("Make a workspace: a directory at the absolute `path` on `machine` where work happens, with a `note` that says what it is for. A path that does not exist is made; an existing directory is used as it is. A persistent machine can be used only when the person named it in this conversation, and the path must be inside its browse roots. Every agent of the conversation sees the workspace and its note. A note is at most {MAX_NOTE_CHARS} characters."),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"note":{"type":"string","maxLength":MAX_NOTE_CHARS}},"required":["machine","path","note"]}),
+        },
+        ToolSpec {
+            name: "clone".into(),
+            description: "Clone the repository `repo` into a subdirectory of a workspace: `<workspace>/<name>`. `workspace` is the workspace's absolute path, `ref` a branch or tag to check out, and `name` defaults to the repository's name. A name that exists in the workspace is refused. The answer names the clone's path and the repo-standard files it holds, such as AGENTS.md.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"workspace":{"type":"string"},"repo":{"type":"string"},"ref":{"type":"string"},"name":{"type":"string"}},"required":["machine","workspace","repo"]}),
+        },
+        ToolSpec {
+            name: "remove".into(),
+            description: "Remove the workspace or clone at the absolute `path`. A clone's directory is deleted, and so is a workspace's when the workspace tool made it; a workspace at a directory that was there before is only forgotten. Removing a workspace removes its clones.".into(),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"}},"required":["machine","path"]}),
+        },
+        ToolSpec {
+            name: "note".into(),
+            description: format!("Replace the note of the workspace at the absolute `path`, so every agent of the conversation reads what it is used for now. A note is at most {MAX_NOTE_CHARS} characters."),
+            schema: json!({"type":"object","properties":{"machine":{"type":"string"},"path":{"type":"string"},"text":{"type":"string","maxLength":MAX_NOTE_CHARS}},"required":["machine","path","text"]}),
         },
         // Read-only sessions keep this tool: the answer is read from the
         // control-plane store, so the call changes nothing.
@@ -298,23 +331,23 @@ pub fn canonical_tools(permission: Permission) -> Vec<ToolSpec> {
 
     match permission {
         Permission::ReadWrite => all,
-        // A spawn places new work on a machine, in a directory of the
-        // caller's or the node's choosing, so a read-only session drops it
-        // with the writing tools. The loop refuses a call too.
+        // A child may write where its parent may only read, so a read-only
+        // session drops `spawn` with the writing tools. The loop refuses a
+        // call too.
         Permission::ReadOnly => all
             .into_iter()
             .filter(|tool| {
                 !matches!(
                     tool.name.as_str(),
-                    "shell" | "file_write" | "edit" | "spawn" | "provision"
+                    "shell" | "file_write" | "edit" | "spawn"
                 )
             })
             .collect(),
     }
 }
 
-/// The tools that run on the session's machine, in its working copy. A session
-/// started with no machine has none until it is provisioned.
+/// The tools that run on a machine of the conversation. Each names the
+/// machine, and every path it takes is absolute.
 pub const MACHINE_TOOLS: &[&str] = &[
     "shell",
     "file_read",
@@ -326,9 +359,19 @@ pub const MACHINE_TOOLS: &[&str] = &[
     "webfetch",
 ];
 
+/// The tools that set up where a conversation works. The control plane runs
+/// them, and they are advertised when it can.
+pub const SETUP_TOOLS: &[&str] = &[
+    "provision",
+    "release",
+    "workspace",
+    "clone",
+    "remove",
+    "note",
+];
+
 /// The sentence each machine tool's description ends with.
-const NEEDS_MACHINE: &str =
-    "It runs on the session's machine, so it fails in a session that has not been provisioned yet.";
+const NEEDS_MACHINE: &str = "`machine` names a machine of this conversation, as the list of its workspaces shows them; a conversation with none gets one with `provision`, or uses a persistent machine the person named. Every path is absolute and, on a persistent machine, inside its browse roots.";
 
 /// Whether `name` is a canonical tool, one a model may call. The executor's
 /// other operations, such as `git_state`, `git_diff` and `git_push`, are the
@@ -424,6 +467,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_machine_tool_requires_a_machine() {
+        for tool in canonical_tools(Permission::ReadWrite) {
+            if MACHINE_TOOLS.contains(&tool.name.as_str()) {
+                let required = tool.schema["required"].as_array().unwrap();
+                assert!(required.contains(&json!("machine")), "{}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_only_session_keeps_the_setup_tools_and_loses_the_writing_ones() {
+        let names: Vec<String> = canonical_tools(Permission::ReadOnly)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        for setup in SETUP_TOOLS {
+            assert!(names.iter().any(|name| name == setup), "{setup}");
+        }
+        for writing in ["shell", "file_write", "edit", "spawn"] {
+            assert!(!names.iter().any(|name| name == writing), "{writing}");
+        }
+    }
+
+    #[test]
     fn each_tool_that_runs_on_the_machine_says_it_needs_one() {
         for tool in canonical_tools(Permission::ReadWrite) {
             let says = tool.description.ends_with(NEEDS_MACHINE);
@@ -438,18 +505,6 @@ mod tests {
         for name in MACHINE_TOOLS {
             assert!(is_canonical_tool(name), "{name} is not a canonical tool");
         }
-    }
-
-    #[test]
-    fn a_read_only_session_cannot_provision_a_sandbox() {
-        let names = |permission| {
-            canonical_tools(permission)
-                .into_iter()
-                .map(|tool| tool.name)
-                .collect::<Vec<_>>()
-        };
-        assert!(names(Permission::ReadWrite).contains(&"provision".to_string()));
-        assert!(!names(Permission::ReadOnly).contains(&"provision".to_string()));
     }
 
     #[test]
@@ -475,6 +530,11 @@ mod tests {
                 "spawn",
                 "message_child",
                 "provision",
+                "release",
+                "workspace",
+                "clone",
+                "remove",
+                "note",
                 "session_status",
             ]
         );
@@ -504,8 +564,16 @@ mod tests {
                 "history_read",
                 "webfetch",
                 "skill",
-                // `spawn` is absent: placing work on a machine is a write.
+                // `spawn` is absent: a child may write.
                 "message_child",
+                // The setup tools stay: a read-only agent still needs a
+                // machine and a clone to read.
+                "provision",
+                "release",
+                "workspace",
+                "clone",
+                "remove",
+                "note",
                 // `session_status` answers from the store and changes
                 // nothing, so a read-only session keeps it.
                 "session_status",
@@ -517,33 +585,21 @@ mod tests {
     fn shell_schema_requires_command() {
         let tools = canonical_tools(Permission::ReadWrite);
         let shell = tools.iter().find(|tool| tool.name == "shell").unwrap();
-        assert_eq!(shell.schema["required"], json!(["command"]));
+        assert_eq!(
+            shell.schema["required"],
+            json!(["machine", "dir", "command"])
+        );
     }
 
     #[test]
-    fn spawn_schema_takes_a_persona_a_task_and_an_optional_placement() {
+    fn spawn_schema_takes_a_persona_and_a_task_only() {
         let tools = canonical_tools(Permission::ReadWrite);
         let spawn = tools.iter().find(|tool| tool.name == "spawn").unwrap();
         assert_eq!(spawn.schema["required"], json!(["persona", "instructions"]));
         let properties = spawn.schema["properties"].as_object().unwrap();
         let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(
-            names,
-            vec!["dir", "instructions", "node", "persona"],
-            "the placement is optional: the persona and the task stand alone, and `node` and `dir` are the whole of the addition"
-        );
-        for field in ["node", "dir"] {
-            assert_eq!(
-                properties[field]["type"], "string",
-                "`{field}` names a node or a directory, never a structure"
-            );
-        }
-        assert!(
-            spawn.description.contains("browse roots")
-                && spawn.description.contains("work directory"),
-            "the description has to say where a named directory may lie, and what the node does when none is named"
-        );
+        assert_eq!(names, vec!["instructions", "persona"]);
     }
 
     #[test]
@@ -568,7 +624,7 @@ mod tests {
     fn file_read_schema_has_optional_ranged_read_arguments() {
         let tools = canonical_tools(Permission::ReadWrite);
         let file_read = tools.iter().find(|tool| tool.name == "file_read").unwrap();
-        assert_eq!(file_read.schema["required"], json!(["path"]));
+        assert_eq!(file_read.schema["required"], json!(["machine", "path"]));
         assert_eq!(
             file_read.schema["properties"]["offset"],
             json!({"type": "integer", "minimum": 1})
@@ -719,6 +775,7 @@ mod tests {
             tool: "shell".into(),
             args: json!({ "command": "true" }),
             env: SecretEnv::default(),
+            permission: Permission::ReadWrite,
         })
         .unwrap();
         assert!(plain.get("env").is_none());
@@ -728,6 +785,7 @@ mod tests {
             tool: "shell".into(),
             args: json!({ "command": "echo $GITHUB_TOKEN" }),
             env: SecretEnv([("GITHUB_TOKEN".to_string(), "ghp_value123".to_string())].into()),
+            permission: Permission::ReadWrite,
         };
         let json = serde_json::to_value(&call).unwrap();
         assert_eq!(json["env"], json!({ "GITHUB_TOKEN": "ghp_value123" }));
@@ -742,12 +800,10 @@ mod tests {
                 tool: "file_read".into(),
                 args: json!({ "path": "a.txt" }),
                 env: SecretEnv::default(),
+                permission: Permission::ReadWrite,
             },
             ToolOp::Cancel {
                 run_id: "run-2".into(),
-            },
-            ToolOp::SetPermission {
-                permission: Permission::ReadOnly,
             },
         ] {
             let json = serde_json::to_value(&op).unwrap();
@@ -760,16 +816,12 @@ mod tests {
             tool: "shell".into(),
             args: json!({}),
             env: SecretEnv::default(),
+            permission: Permission::ReadWrite,
         })
         .unwrap();
         assert_eq!(json["op"], "call");
 
-        let json = serde_json::to_value(ToolOp::SetPermission {
-            permission: Permission::ReadOnly,
-        })
-        .unwrap();
-        assert_eq!(json["op"], "set_permission");
-        assert_eq!(json["permission"], "read_only");
+        assert_eq!(json["permission"], "read_write");
 
         for msg in [
             ToolMsg::Ack,

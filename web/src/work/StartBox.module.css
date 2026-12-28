@@ -36,8 +36,7 @@
 }
 
 .chip,
-.option,
-.entry {
+.option {
   min-height: var(--touch-target);
   padding: 0 var(--space-3);
   border: 1px solid var(--color-border-soft);
@@ -53,11 +52,6 @@
   border-color: var(--color-text);
   background: var(--color-text);
   color: var(--color-on-dark);
-}
-
-.option:disabled {
-  color: var(--color-faint);
-  cursor: default;
 }
 
 .start {
@@ -77,21 +71,15 @@
   cursor: default;
 }
 
-.panel,
-.browser,
-.repo {
+.panel {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-}
-
-.panel {
   padding-top: var(--space-3);
   border-top: 1px solid var(--color-border-soft);
 }
 
-.panel:focus,
-.path:focus {
+.panel:focus {
   outline: none;
 }
 
@@ -107,104 +95,6 @@
   color: inherit;
   opacity: 0.75;
   font-size: var(--text-sm);
-}
-
-.segments {
-  display: flex;
-  align-self: flex-start;
-  padding: 2px;
-  border-radius: var(--radius-md);
-  background: var(--color-selected);
-}
-
-.segments button {
-  min-height: var(--touch-target);
-  padding: 0 var(--space-3);
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-muted);
-  cursor: pointer;
-}
-
-.segments button[aria-pressed="true"] {
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-weight: 600;
-}
-
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  color: var(--color-text-soft);
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-
-.field input {
-  min-height: var(--touch-target);
-  padding: 0 var(--space-3);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  color: var(--color-text);
-  font-family: var(--font-mono);
-  font-size: var(--text-lg);
-  font-weight: 400;
-}
-
-.use {
-  align-self: flex-start;
-  min-height: var(--touch-target);
-  padding: 0 var(--space-4);
-  border: 1px solid var(--color-text);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-  color: var(--color-text);
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.use:disabled {
-  border-color: var(--color-border-soft);
-  color: var(--color-faint);
-  cursor: default;
-}
-
-.browserBar {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.path {
-  margin: 0;
-  min-width: 0;
-  font-weight: 400;
-  overflow-wrap: anywhere;
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-}
-
-.entries {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  max-height: 320px;
-  overflow-y: auto;
-}
-
-.entry {
-  background: var(--color-surface);
-  font-family: var(--font-mono);
-  overflow-wrap: anywhere;
-}
-
-.tag {
-  color: var(--color-green);
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
 }
 
 .note {

@@ -3,6 +3,8 @@
 **Date:** 2026-12-27
 **Author:** Raghav
 
+> Superseded in part by `2026-12-28-workspaces.md`: a sandbox belongs to a conversation, which has at most 3. `provision` answers the sandbox's machine name and places nothing; the agents make workspaces and clones on it, and stopping the root destroys every sandbox of the conversation. `CreateSessionRequest.sandbox` is gone, and a trial makes and removes its directory through the executor.
+
 ## Context
 
 A session's tools run on a node, in a working copy on the node's own machine. An agent can read and change the machine outside its working copy, reach its network, and affect the other sessions there. Teams already run platforms that could isolate this work, such as Docker, Kubernetes, Proxmox and libvirt, and Bosun could use none of them.

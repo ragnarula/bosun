@@ -48,6 +48,9 @@ pub enum Enrolment {
     Enrolled {
         team_id: TeamId,
         node_token: NodeToken,
+        /// Whether the node is a sandbox: its enrolment token was made for
+        /// one.
+        sandbox: bool,
     },
     /// The token is unknown, used or expired.
     TokenInvalid,
@@ -183,6 +186,7 @@ impl Directory {
         Ok(Enrolment::Enrolled {
             team_id: TeamId::trusted(team_id).context("an enrolment token has an empty team")?,
             node_token,
+            sandbox: sandbox_id.is_some(),
         })
     }
 
@@ -335,6 +339,7 @@ mod tests {
         let Enrolment::Enrolled {
             team_id,
             node_token,
+            sandbox,
         } = directory
             .enrol(token.as_str(), "alpha", now())
             .await
@@ -344,6 +349,7 @@ mod tests {
         };
 
         assert_eq!(team_id, team("team-a"));
+        assert!(!sandbox, "a token an admin made is not a sandbox's");
         assert_eq!(node_token.as_str().len(), 52);
         assert_eq!(
             directory

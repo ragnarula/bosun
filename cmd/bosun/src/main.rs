@@ -383,20 +383,15 @@ async fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         mcp,
     });
     // The loops' `spawn` tool starts child sessions through the registry, so
-    // the registry needs the node-facing handles before any loop runs.
-    state.loops.attach_child_spawner(
-        state.registry.clone(),
-        state.commands.clone(),
-        state.tunnels.clone(),
-    );
-    // The loops' `provision` tool gives a session a sandbox through the
-    // team's templates; a sandbox reaches the control plane at public_url.
+    // the registry needs the tunnels before any loop runs.
+    state.loops.attach_child_spawner(state.tunnels.clone());
+    // The loops' setup tools make sandboxes through the team's templates,
+    // and workspaces and clones on the conversation's machines; a sandbox
+    // reaches the control plane at public_url.
     state
         .loops
-        .attach_provisioner(bosun_control::sandboxes::TemplateProvisioner {
-            directory: state.directory.clone(),
+        .attach_setup(bosun_control::workspaces::ConversationSetup {
             nodes: state.registry.clone(),
-            commands: state.commands.clone(),
             tunnels: state.tunnels.clone(),
             cp_url: sandbox_cp_url,
         });

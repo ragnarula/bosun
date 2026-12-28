@@ -1,11 +1,14 @@
-//! Tool calls over the node tunnel. Each call resolves the session's node
-//! from the store, opens a fresh logical connection on that node's tunnel
+//! Tool calls over the node tunnels. A call names the machine it runs on: one
+//! of its conversation's sandboxes, or a machine where the conversation has a
+//! workspace. It opens a fresh logical connection on that machine's tunnel,
 //! addressed with the session id, and sends one typed operation frame the
-//! node relay dispatches to the session's in-process executor.
+//! node relay dispatches to the session's in-process executor there.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::Context;
@@ -20,9 +23,11 @@ use bosun_common::tool::ToolOp;
 use bosun_common::tool::read_tool_frame;
 use bosun_common::tool::write_tool_frame;
 use bosun_common::tunnel::LogicalStream;
+use bosun_store::sandboxes::SandboxStatus;
 use bosun_store::store::StoreError;
 use bosun_store::team_store::TeamId;
 use bosun_store::team_store::TeamStore;
+use bosun_store::workspaces::ConversationPlace;
 use serde_json::Value;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -34,15 +39,31 @@ use crate::git_state_cache::WorkingCopy;
 use crate::tunnel::TunnelError;
 use crate::tunnel::TunnelRegistry;
 
-/// Dispatches tool calls to the session's executor on its node. The session
-/// row names its node; a logical connection opened on that node's tunnel
-/// carries the session id, and the node relay dispatches the operation to the
-/// session's in-process executor.
+/// Dispatches a session's tool calls to its executor on the machine each
+/// call names.
 pub struct TunnelToolExecutor {
     pub tunnels: Arc<TunnelRegistry>,
     pub store: TeamStore,
-    /// Marked stale when a call may have changed the session's working copy.
+    /// Marked stale when a call may have changed a clone.
     pub git_states: Arc<GitStateCache>,
+    /// The machine of each call in flight, keyed by session and run id, so a
+    /// cancel reaches the machine its call runs on.
+    pub runs: Arc<Mutex<HashMap<(String, String), String>>>,
+}
+
+impl TunnelToolExecutor {
+    pub fn new(
+        tunnels: Arc<TunnelRegistry>,
+        store: TeamStore,
+        git_states: Arc<GitStateCache>,
+    ) -> Self {
+        Self {
+            tunnels,
+            store,
+            git_states,
+            runs: Arc::default(),
+        }
+    }
 }
 
 impl ToolExecutor for TunnelToolExecutor {
@@ -57,32 +78,53 @@ impl ToolExecutor for TunnelToolExecutor {
         let tunnels = self.tunnels.clone();
         let store = self.store.clone();
         let git_states = self.git_states.clone();
+        let runs = self.runs.clone();
         Box::pin(async move {
-            // The guard marks the working copy when the call ends, fails, or
-            // is dropped by an interrupt, since each may have changed files.
-            let _changed = if WORKING_COPY_TOOLS.contains(&name.as_str()) {
-                store
-                    .get_session(&session_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|session| {
-                        git_states.agent_change_guard(WorkingCopy::of(store.team_id(), &session))
-                    })
+            let session = store
+                .get_session(&session_id)
+                .await
+                .with_context(|| format!("failed to look up session {session_id}"))?
+                .with_context(|| format!("session {session_id} was not found"))?;
+            let place = store
+                .conversation_place(session.conversation_id())
+                .await
+                .context("failed to read the conversation's machines")?;
+            let machine = args.get("machine").and_then(Value::as_str).unwrap_or("");
+            if let Err(refusal) = check_machine(&tunnels, store.team_id(), &place, machine) {
+                return Ok(ToolOutcome {
+                    content: json!({ "error": refusal }),
+                    is_error: true,
+                });
+            }
+            let machine = machine.to_string();
+            // The guards mark the clones on the machine when the call ends,
+            // fails, or is dropped by an interrupt, since each may have
+            // changed files.
+            let _changed: Vec<_> = if WORKING_COPY_TOOLS.contains(&name.as_str()) {
+                clone_copies(store.team_id(), &place, &machine)
+                    .into_iter()
+                    .map(|copy| git_states.agent_change_guard(copy))
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
-            Ok(call_tool(
+            let key = (session_id.clone(), run_id.clone());
+            runs.lock().unwrap().insert(key.clone(), machine.clone());
+            let outcome = call_tool(
                 &tunnels,
                 &store,
                 &session_id,
+                &machine,
+                session.permission,
                 &run_id,
                 &name,
                 &args,
                 &delta,
                 MODEL_SECRET_TOOLS,
             )
-            .await?)
+            .await;
+            runs.lock().unwrap().remove(&key);
+            Ok(outcome?)
         })
     }
 
@@ -92,9 +134,18 @@ impl ToolExecutor for TunnelToolExecutor {
         run_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send>> {
         let tunnels = self.tunnels.clone();
-        let store = self.store.clone();
+        let team = self.store.team_id().clone();
+        let machine = self
+            .runs
+            .lock()
+            .unwrap()
+            .get(&(session_id.clone(), run_id.clone()))
+            .cloned();
         Box::pin(async move {
-            if let Err(error) = cancel_tool(&tunnels, &store, &session_id, &run_id).await {
+            let Some(machine) = machine else {
+                return Ok(());
+            };
+            if let Err(error) = cancel_tool(&tunnels, &team, &machine, &session_id, &run_id).await {
                 debug!(
                     msg = "tool cancel failed; the tool dies with the tunnel",
                     session_id = %session_id,
@@ -107,12 +158,96 @@ impl ToolExecutor for TunnelToolExecutor {
     }
 }
 
+/// The working copies of the conversation's clones on `machine`, for the
+/// Edits view's cache. A workspace with no clone is a working copy of its
+/// own, as a folder a session was started in is.
+pub fn clone_copies(team: &TeamId, place: &ConversationPlace, machine: &str) -> Vec<WorkingCopy> {
+    let mut copies = Vec::new();
+    for workspace in place.workspaces.iter().filter(|w| w.machine == machine) {
+        let mut clones = place.clones_of(&workspace.id).peekable();
+        if clones.peek().is_none() {
+            copies.push(WorkingCopy::at(team, machine, &workspace.path));
+        }
+        for clone in clones {
+            copies.push(WorkingCopy::at(
+                team,
+                machine,
+                &clone.path_in(&workspace.path),
+            ));
+        }
+    }
+    copies
+}
+
+/// The machines a call of the conversation may name: its sandboxes that are
+/// ready, and the machines it has a workspace on.
+pub fn usable_machines(place: &ConversationPlace) -> Vec<String> {
+    let mut machines: Vec<String> = place
+        .sandboxes
+        .iter()
+        .filter(|sandbox| sandbox.status == SandboxStatus::Ready)
+        .map(|sandbox| sandbox.node_name.clone())
+        .collect();
+    for workspace in &place.workspaces {
+        if !machines.contains(&workspace.machine) {
+            machines.push(workspace.machine.clone());
+        }
+    }
+    machines
+}
+
+/// Whether a call of the conversation may run on `machine`, or the reason it
+/// may not, which names the machines it may use.
+pub fn check_machine(
+    tunnels: &TunnelRegistry,
+    team: &TeamId,
+    place: &ConversationPlace,
+    machine: &str,
+) -> Result<(), String> {
+    let usable = usable_machines(place);
+    let choices = if usable.is_empty() {
+        "This conversation has no machines yet: make a sandbox with `provision`, or make a workspace on a persistent machine the person named.".to_string()
+    } else {
+        format!(
+            "The machines of this conversation are: {}.",
+            usable.join(", ")
+        )
+    };
+    if machine.is_empty() {
+        return Err(format!("the call names no machine. {choices}"));
+    }
+    if let Some(sandbox) = place.sandboxes.iter().find(|s| s.node_name == machine) {
+        let state = match sandbox.status {
+            SandboxStatus::Ready => None,
+            SandboxStatus::Provisioning => Some("is still provisioning"),
+            SandboxStatus::Failed => Some("failed"),
+            SandboxStatus::Destroying | SandboxStatus::Destroyed => Some("is being destroyed"),
+        };
+        if let Some(state) = state {
+            return Err(format!("sandbox {machine} {state}. {choices}"));
+        }
+    } else if !place.workspaces.iter().any(|w| w.machine == machine) {
+        return Err(format!(
+            "{machine} is not a machine of this conversation. {choices}"
+        ));
+    }
+    if !tunnels.has_tunnel(team, machine) {
+        return Err(format!(
+            "machine {machine} is lost: its node is not up. {choices}"
+        ));
+    }
+    Ok(())
+}
+
 /// Runs one executor operation for a session outside its loop, such as
-/// `git_state`. A shell run's output is dropped.
+/// `git_state` or `make_workspace`, on `machine`. A shell run's output is
+/// dropped.
 pub async fn call_executor(
     tunnels: &TunnelRegistry,
     store: &TeamStore,
     session_id: &str,
+    permission: Permission,
+    machine: &str,
     name: &str,
     args: &Value,
 ) -> anyhow::Result<ToolOutcome> {
@@ -122,6 +257,8 @@ pub async fn call_executor(
         tunnels,
         store,
         session_id,
+        machine,
+        permission,
         &run_id,
         name,
         args,
@@ -131,26 +268,24 @@ pub async fn call_executor(
     .await
 }
 
-/// The model's tools that can change files in the working copy.
+/// The model's tools that can change files in a clone.
 const WORKING_COPY_TOOLS: &[&str] = &["shell", "file_write", "edit"];
 
 /// The tools whose `secrets` argument a model's call may use.
 const MODEL_SECRET_TOOLS: &[&str] = &["shell"];
-/// The same for the control plane's own calls, such as the reader's push.
-/// `git_push` is not here for a model: the loop never forwards a name that is
-/// not a canonical tool, and this list keeps a secret off it if one came.
-const CONTROL_PLANE_SECRET_TOOLS: &[&str] = &["shell", "git_push"];
-
-/// What a tool that needs compute answers in a session that has none yet.
-/// It names no tool to call: the system prompt says whether the session can
-/// get a machine, because only the loop knows the session's tools.
-pub const NO_COMPUTE: &str = "this session has not been provisioned, so it has no machine and this tool cannot run; every tool that runs on the session's machine fails the same way until it is provisioned";
+/// The same for the control plane's own calls, such as the reader's push and
+/// a clone on a sandbox. `git_push` and `clone` are not here for a model:
+/// the loop never forwards a name that is not a canonical tool, and the
+/// model's `clone` runs on the control plane.
+const CONTROL_PLANE_SECRET_TOOLS: &[&str] = &["shell", "git_push", "clone"];
 
 #[allow(clippy::too_many_arguments)] // `secret_tools` says which caller this is
 async fn call_tool(
     tunnels: &TunnelRegistry,
     store: &TeamStore,
     session_id: &str,
+    machine: &str,
+    permission: Permission,
     run_id: &str,
     name: &str,
     args: &Value,
@@ -160,6 +295,7 @@ async fn call_tool(
     debug!(
         msg = "dispatching tool call to the executor",
         session_id = %session_id,
+        machine = %machine,
         tool = %name,
         run_id = %run_id
     );
@@ -182,14 +318,7 @@ async fn call_tool(
     } else {
         SecretEnv::default()
     };
-    let node = resolve_session_node(store, session_id).await?;
-    if node.is_empty() {
-        return Ok(ToolOutcome {
-            content: json!({ "error": NO_COMPUTE }),
-            is_error: true,
-        });
-    }
-    let mut conn = open_connection(tunnels, store.team_id(), &node, session_id).await?;
+    let mut conn = open_connection(tunnels, store.team_id(), machine, session_id).await?;
     write_tool_frame(
         &mut conn,
         &ToolOp::Call {
@@ -197,6 +326,7 @@ async fn call_tool(
             tool: name.to_string(),
             args: args.clone(),
             env,
+            permission,
         },
     )
     .await
@@ -255,8 +385,8 @@ async fn call_tool(
                 preview,
                 exit_code,
             } => {
-                // The node spilled a large result to a file in the session's
-                // working copy; the model reads the whole thing with
+                // The node spilled a large result to a file on the machine;
+                // the model reads the whole thing with
                 // `file_read`. The result carries the file name and a short
                 // preview so the model knows what happened without loading
                 // the file first. A spilled shell run keeps its exit code.
@@ -322,12 +452,12 @@ async fn resolve_secrets(
 
 async fn cancel_tool(
     tunnels: &TunnelRegistry,
-    store: &TeamStore,
+    team: &TeamId,
+    machine: &str,
     session_id: &str,
     run_id: &str,
 ) -> anyhow::Result<()> {
-    let node = resolve_session_node(store, session_id).await?;
-    let mut conn = open_connection(tunnels, store.team_id(), &node, session_id).await?;
+    let mut conn = open_connection(tunnels, team, machine, session_id).await?;
     write_tool_frame(
         &mut conn,
         &ToolOp::Cancel {
@@ -344,45 +474,7 @@ async fn cancel_tool(
     Ok(())
 }
 
-/// Forwards a permission change to the session's executor. The caller treats
-/// transport errors as best-effort: the loop's tool schema gates the
-/// permission too.
-pub async fn set_executor_permission(
-    tunnels: &TunnelRegistry,
-    team_id: &TeamId,
-    node: &str,
-    session_id: &str,
-    permission: Permission,
-) -> anyhow::Result<()> {
-    let mut conn = open_connection(tunnels, team_id, node, session_id).await?;
-    write_tool_frame(&mut conn, &ToolOp::SetPermission { permission })
-        .await
-        .context("failed to send the permission request")?;
-    let message = read_tool_frame::<_, ToolMsg>(&mut conn)
-        .await
-        .context("failed to read the permission response")?
-        .context("the node closed the connection while applying the permission")?;
-    match message {
-        ToolMsg::Ack => Ok(()),
-        ToolMsg::Error { message } => {
-            anyhow::bail!("executor refused the permission change: {message}")
-        }
-        other => anyhow::bail!("executor answered the permission change with {other:?}"),
-    }
-}
-
-/// Resolves the node a session runs on from the store. The session row is the
-/// control plane's record of where the session's executor lives.
-async fn resolve_session_node(store: &TeamStore, session_id: &str) -> anyhow::Result<String> {
-    let session = store
-        .get_session(session_id)
-        .await
-        .with_context(|| format!("failed to look up session {session_id}"))?
-        .with_context(|| format!("session {session_id} was not found"))?;
-    Ok(session.node)
-}
-
-/// Opens a logical connection on the session's node tunnel. `team_id` is the
+/// Opens a logical connection on the machine's tunnel. `team_id` is the
 /// session's team: a node of another team with the same name is never used.
 async fn open_connection(
     tunnels: &TunnelRegistry,
@@ -394,11 +486,11 @@ async fn open_connection(
         Ok(stream) => Ok(stream),
         Err(TunnelError::NoTunnel { .. }) | Err(TunnelError::TunnelClosed { .. }) => {
             debug!(
-                msg = "the session's node has no live tunnel",
+                msg = "the machine has no live tunnel",
                 session_id = %session_id,
                 node = %node
             );
-            anyhow::bail!("session {session_id} has no live tunnel");
+            anyhow::bail!("machine {node} has no live tunnel");
         }
     }
 }
@@ -416,7 +508,6 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::api::tests::test_team;
     use crate::git_state_cache::Freshness;
     use crate::git_state_cache::MIN_READ_INTERVAL;
     use crate::git_state_cache::tests::git_read;
@@ -485,6 +576,9 @@ mod tests {
                         Ok(Some(op)) => op,
                         _ => return,
                     };
+                    if let ToolOp::Call { permission, .. } = &op {
+                        permissions.lock().unwrap().push(*permission);
+                    }
                     let reply = match op {
                         ToolOp::Call {
                             tool, args, env, ..
@@ -544,10 +638,6 @@ mod tests {
                             cancels.lock().unwrap().push(run_id);
                             Some(ToolMsg::Ack)
                         }
-                        ToolOp::SetPermission { permission } => {
-                            permissions.lock().unwrap().push(permission);
-                            Some(ToolMsg::Ack)
-                        }
                     };
                     if let Some(reply) = reply {
                         let _ = write_tool_frame(&mut conn, &reply).await;
@@ -556,12 +646,22 @@ mod tests {
             }
         });
 
+        // The conversation works at /work on the stub node.
+        store
+            .create_workspace(&bosun_store::workspaces::Workspace {
+                id: "w1".into(),
+                conversation_id: session_id.clone(),
+                machine: node.clone(),
+                path: "/work".into(),
+                note: String::new(),
+                made_dir: false,
+                created_by: session_id.clone(),
+                created_at_secs: 0,
+            })
+            .await
+            .unwrap();
         (
-            TunnelToolExecutor {
-                tunnels: Arc::new(tunnels),
-                store: store.clone(),
-                git_states: Arc::default(),
-            },
+            TunnelToolExecutor::new(Arc::new(tunnels), store.clone(), Arc::default()),
             session_id,
             node,
             cancels,
@@ -605,7 +705,7 @@ mod tests {
     async fn a_writing_call_marks_the_working_copys_git_state_stale() {
         for tool in ["shell", "file_write", "edit"] {
             assert!(
-                a_call_marks_the_git_state_stale(tool, json!({})).await,
+                a_call_marks_the_git_state_stale(tool, json!({ "machine": "node-1" })).await,
                 "{tool}"
             );
         }
@@ -613,7 +713,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupted_writing_call_marks_the_working_copys_git_state_stale() {
-        let hangs = json!({ "hang": true });
+        let hangs = json!({ "machine": "node-1", "hang": true });
         assert!(a_call_marks_the_git_state_stale("edit", hangs).await);
     }
 
@@ -621,7 +721,7 @@ mod tests {
     async fn a_reading_call_leaves_the_working_copys_git_state_current() {
         for tool in ["file_read", "grep", "glob", "history_read", "echo"] {
             assert!(
-                !a_call_marks_the_git_state_stale(tool, json!({})).await,
+                !a_call_marks_the_git_state_stale(tool, json!({ "machine": "node-1" })).await,
                 "{tool}"
             );
         }
@@ -637,7 +737,7 @@ mod tests {
                 session_id,
                 "run-1".into(),
                 "echo".into(),
-                json!({ "text": "hi" }),
+                json!({ "machine": "node-1", "text": "hi" }),
                 delta_tx,
             )
             .await
@@ -657,7 +757,7 @@ mod tests {
                 session_id,
                 "run-2".into(),
                 "shell".into(),
-                json!({ "command": "cargo build" }),
+                json!({ "machine": "node-1", "command": "cargo build" }),
                 delta_tx,
             )
             .await
@@ -690,7 +790,7 @@ mod tests {
                 session_id,
                 "run-s".into(),
                 "shell".into(),
-                json!({ "command": "git push", "secrets": ["GITHUB_TOKEN"] }),
+                json!({ "machine": "node-1", "command": "git push", "secrets": ["GITHUB_TOKEN"] }),
                 delta_tx,
             )
             .await
@@ -713,7 +813,7 @@ mod tests {
             .set_secret("GITHUB_TOKEN", "ghp_value123", 100)
             .await
             .unwrap();
-        let args = json!({ "secrets": ["GITHUB_TOKEN"] });
+        let args = json!({ "machine": "node-1", "secrets": ["GITHUB_TOKEN"] });
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
         let from_model = executor
@@ -730,6 +830,8 @@ mod tests {
             &executor.tunnels,
             &executor.store,
             &session_id,
+            Permission::ReadWrite,
+            "node-1",
             "git_push",
             &args,
         )
@@ -750,7 +852,7 @@ mod tests {
                 session_id,
                 "run-u".into(),
                 "shell".into(),
-                json!({ "command": "git push", "secrets": ["GHOST_TOKEN"] }),
+                json!({ "machine": "node-1", "command": "git push", "secrets": ["GHOST_TOKEN"] }),
                 delta_tx,
             )
             .await
@@ -782,7 +884,7 @@ mod tests {
                     session_id.clone(),
                     "run-b".into(),
                     "shell".into(),
-                    json!({ "command": "git push", "secrets": secrets }),
+                    json!({ "machine": "node-1", "command": "git push", "secrets": secrets }),
                     delta_tx.clone(),
                 )
                 .await
@@ -806,7 +908,7 @@ mod tests {
                 session_id.clone(),
                 "run-3".into(),
                 "forbidden".into(),
-                json!({}),
+                json!({ "machine": "node-1" }),
                 delta_tx.clone(),
             )
             .await
@@ -829,7 +931,7 @@ mod tests {
                 session_id.clone(),
                 "run-big".into(),
                 "spill".into(),
-                json!({}),
+                json!({ "machine": "node-1" }),
                 delta_tx.clone(),
             )
             .await
@@ -846,7 +948,7 @@ mod tests {
                 session_id.clone(),
                 "run-big-shell".into(),
                 "spill".into(),
-                json!({ "exit_code": 3 }),
+                json!({ "machine": "node-1", "exit_code": 3 }),
                 delta_tx.clone(),
             )
             .await
@@ -868,7 +970,7 @@ mod tests {
                 session_id,
                 "run-4".into(),
                 "shell".into(),
-                json!({ "command": "exit 3", "exit_code": 3 }),
+                json!({ "machine": "node-1", "command": "exit 3", "exit_code": 3 }),
                 delta_tx,
             )
             .await
@@ -883,7 +985,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_sends_a_cancel_operation() {
-        let (executor, session_id, _node, cancels, _permissions, _store) = stub_node().await;
+        let (executor, session_id, node, cancels, _permissions, _store) = stub_node().await;
+        executor
+            .runs
+            .lock()
+            .unwrap()
+            .insert((session_id.clone(), "run-9".into()), node);
 
         executor.cancel(session_id, "run-9".into()).await.unwrap();
 
@@ -894,69 +1001,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_executor_permission_sends_the_permission_operation() {
-        let (executor, session_id, node, _cancels, permissions, _store) = stub_node().await;
-
-        set_executor_permission(
-            &executor.tunnels,
-            executor.store.team_id(),
-            &node,
-            &session_id,
-            Permission::ReadOnly,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            *permissions.lock().unwrap(),
-            vec![Permission::ReadOnly],
-            "the executor never received the permission operation"
-        );
+    async fn each_call_carries_the_sessions_permission() {
+        let (executor, session_id, _node, _cancels, permissions, store) = stub_node().await;
+        store
+            .set_permission(&session_id, Permission::ReadOnly)
+            .await
+            .unwrap();
+        let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+        executor
+            .call(
+                session_id,
+                "run-1".into(),
+                "echo".into(),
+                json!({ "machine": "node-1" }),
+                delta_tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*permissions.lock().unwrap(), vec![Permission::ReadOnly]);
     }
 
     #[tokio::test]
-    async fn set_executor_permission_fails_on_an_error_reply() {
-        let (cp_side, node_side) = tokio::io::duplex(1 << 20);
-        let (cp_tunnel, _) = Tunnel::new(cp_side);
-        let (node_tunnel, mut opens) = Tunnel::new(node_side);
-        let tunnels = TunnelRegistry::new();
-        tunnels.register(&test_team(), "node-1", cp_tunnel);
-        tokio::spawn(async move {
-            while let Some(event) = opens.recv().await {
-                let tunnel = node_tunnel.clone();
-                tokio::spawn(async move {
-                    let Some(mut conn) = tunnel.attach(event.conn_id, event.rx) else {
-                        return;
-                    };
-                    let _ = read_tool_frame::<_, ToolOp>(&mut conn).await;
-                    let _ = write_tool_frame(
-                        &mut conn,
-                        &ToolMsg::Error {
-                            message: "no such session".into(),
-                        },
-                    )
-                    .await;
-                });
-            }
-        });
-
-        let error = set_executor_permission(
-            &tunnels,
-            &test_team(),
-            "node-1",
-            "ghost",
-            Permission::ReadOnly,
-        )
-        .await
-        .expect_err("an error reply must fail the permission change");
+    async fn a_call_to_a_machine_the_conversation_does_not_use_is_refused_with_its_machines() {
+        let (executor, session_id, _node, _cancels, permissions, _store) = stub_node().await;
+        for machine in [json!(null), json!("other")] {
+            let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
+            let outcome = executor
+                .call(
+                    session_id.clone(),
+                    "run-1".into(),
+                    "echo".into(),
+                    json!({ "machine": machine }),
+                    delta_tx,
+                )
+                .await
+                .unwrap();
+            assert!(outcome.is_error);
+            assert!(
+                outcome.content["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("node-1"),
+                "the refusal lists the machines: {}",
+                outcome.content
+            );
+        }
         assert!(
-            error.to_string().contains("no such session"),
-            "the error names the executor's reason: {error}"
+            permissions.lock().unwrap().is_empty(),
+            "nothing reached the node"
         );
     }
 
     #[tokio::test]
-    async fn call_reports_a_missing_node_tunnel_as_no_live_tunnel() {
+    async fn a_call_to_a_machine_with_no_tunnel_says_it_is_lost() {
         let store = test_store().await;
         let session_id = uuid::Uuid::new_v4().to_string();
         store
@@ -984,32 +1081,36 @@ mod tests {
             )
             .await
             .unwrap();
-        let executor = TunnelToolExecutor {
-            tunnels: Arc::new(TunnelRegistry::new()),
-            store: store.clone(),
-            git_states: Arc::default(),
-        };
+        store
+            .create_workspace(&bosun_store::workspaces::Workspace {
+                id: "w1".into(),
+                conversation_id: session_id.clone(),
+                machine: "node-down".into(),
+                path: "/work".into(),
+                note: String::new(),
+                made_dir: false,
+                created_by: session_id.clone(),
+                created_at_secs: 0,
+            })
+            .await
+            .unwrap();
+        let executor = TunnelToolExecutor::new(
+            Arc::new(TunnelRegistry::new()),
+            store.clone(),
+            Arc::default(),
+        );
         let (delta_tx, _delta_rx) = mpsc::unbounded_channel();
 
-        let error = match executor
+        let outcome = executor
             .call(
                 session_id.clone(),
                 "run-5".into(),
                 "echo".into(),
-                json!({}),
+                json!({ "machine": "node-down" }),
                 delta_tx,
             )
             .await
-        {
-            Err(bosun_agent::agent_loop::ToolError::Internal(error)) => error,
-            Ok(_) => panic!("no tunnel means the call fails"),
-        };
-
-        let chain = format!("{error:?}");
-        // No error variant distinguishes no-live-tunnel, so the message text is the only handle.
-        assert!(
-            chain.contains(&format!("session {session_id} has no live tunnel")),
-            "the error chain must name the session like a node that is down: {chain}"
-        );
+            .unwrap();
+        assert!(outcome.is_error, "a machine with no tunnel is lost");
     }
 }

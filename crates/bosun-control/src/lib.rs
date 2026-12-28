@@ -26,6 +26,7 @@ pub mod spawn;
 pub mod tools;
 pub mod tunnel;
 mod ui;
+pub mod workspaces;
 
 #[cfg(test)]
 mod mcp_test_support;

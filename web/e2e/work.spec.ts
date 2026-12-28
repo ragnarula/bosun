@@ -1,14 +1,8 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
-async function chooseRepository(page: Page, url: string) {
-  await page.getByRole("button", { name: /^Source/ }).click();
-  await page.getByRole("textbox", { name: "Repository URL" }).fill(url);
-  await page.getByRole("button", { name: "Use repository" }).click();
-}
-
-// The seeded node answers no commands, so the real route would wait for it.
-// The check takes the request in the browser and answers it.
-test("starting work on any free machine posts no node and opens the session", async ({
+// The check takes the request in the browser and answers it, so no agent
+// runs.
+test("starting work posts only the goal, the agent and the servers, and opens the session", async ({
   page,
 }) => {
   const posted: unknown[] = [];
@@ -22,25 +16,19 @@ test("starting work on any free machine posts no node and opens the session", as
   await expect(
     page.getByRole("button", { name: /Agent: coder/ }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: /^Machine: Any free machine/ }),
-  ).toBeVisible();
   await page
     .getByRole("textbox", { name: "What should get done?" })
     .fill("Fix the flaky test");
-  await chooseRepository(page, "https://github.com/acme/bosun.git");
   await page.getByRole("button", { name: "Start" }).click();
 
   await expect(page).toHaveURL(/\/work\/s\/started-session$/);
   expect(posted).toEqual([
     {
-      source: { clone: { repo_url: "https://github.com/acme/bosun.git" } },
       persona: "coder",
       prompt: "Fix the flaky test",
       mcp_servers: [],
     },
   ]);
-  expect(posted[0]).not.toHaveProperty("node");
 });
 
 test("the groups match the seeded trees", async ({ page }) => {
@@ -127,18 +115,14 @@ test("the Since you left card counts what needs the reader", async ({
   await expect(page).toHaveURL(/\/work\/s\//);
 });
 
-test("the chosen agent and source survive a reload", async ({ page }) => {
+test("the chosen agent survives a reload", async ({ page }) => {
   await page.goto("/work");
 
   await page.getByRole("button", { name: /^Agent/ }).click();
   await page.getByRole("button", { name: /reviewer/ }).click();
-  await chooseRepository(page, "https://github.com/acme/bosun.git");
   await page.reload();
 
   await expect(
     page.getByRole("button", { name: /Agent: reviewer/ }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: /Source: bosun/ }),
   ).toBeVisible();
 });

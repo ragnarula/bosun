@@ -242,13 +242,27 @@ pub struct ChangesQuery {
     /// instead of answering from the last read.
     #[serde(default)]
     pub refresh: bool,
+    /// The clone to read, by id. A conversation with one clone needs none.
+    #[serde(default)]
+    pub clone: Option<String>,
+}
+
+/// The query of the Edits routes that take nothing else: the clone they act
+/// on, by id. A conversation with one clone needs none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CloneQuery {
+    #[serde(default)]
+    pub clone: Option<String>,
 }
 
 /// The query of `GET /api/v1/teams/{team}/sessions/{id}/changes/diff`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffQuery {
-    /// The file, relative to the top of the working copy.
+    /// The file, relative to the top of the clone.
     pub path: String,
+    /// The clone, by id. A conversation with one clone needs none.
+    #[serde(default)]
+    pub clone: Option<String>,
 }
 
 /// The body of `POST /api/v1/teams/{team}/sessions/{id}/changes/messages`.

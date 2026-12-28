@@ -59,12 +59,10 @@ const SHELL_KILL_WAIT: Duration = Duration::from_secs(5);
 /// if a backgrounded grandchild still holds the pipes open.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
-/// A session's tools: the directory they run in, the session's live
-/// permission, and every shell run in flight keyed by its run id. The node
-/// owns one state per session, in process, instead of an executor process.
+/// A session's executor on one machine: every shell run in flight, keyed by
+/// its run id. The node owns one state per session, in process. Where a call
+/// may work and with what permission come with each call, in a [`Scope`].
 pub struct ExecutorState {
-    pub session_dir: PathBuf,
-    pub permission: RwLock<Permission>,
     pub running: RwLock<HashMap<String, RunningShell>>,
     /// Set when the node starts shutting down. Nothing new runs after it: the
     /// process that would reap a shell is going away. Its call is not re-issued
@@ -76,10 +74,69 @@ pub struct ExecutorState {
 
 impl std::fmt::Debug for ExecutorState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExecutorState")
-            .field("session_dir", &self.session_dir)
-            .field("permission", &"<locked>")
-            .finish()
+        f.debug_struct("ExecutorState").finish_non_exhaustive()
+    }
+}
+
+/// What one call may reach: the directories on the machine its paths must be
+/// under, and the session's permission. On a sandbox the one root is `/`; on
+/// a persistent machine they are its browse roots.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub roots: Vec<PathBuf>,
+    pub permission: Permission,
+}
+
+impl Scope {
+    /// The root that the absolute `path` is under. The path is normalized
+    /// first, so `..` cannot climb out of the root it names; the tool then
+    /// resolves it inside that root, which also catches a symlink out.
+    pub fn root_for(&self, path: &str) -> Result<&Path, ToolError> {
+        let candidate = Path::new(path);
+        if !candidate.is_absolute() {
+            return Err(ToolError::NotAbsolute {
+                path: path.to_string(),
+            });
+        }
+        let normalized = tools::normalize_lexical(candidate);
+        self.roots
+            .iter()
+            .filter(|root| normalized.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .map(PathBuf::as_path)
+            .ok_or_else(|| ToolError::OutsideRoots {
+                path: path.to_string(),
+                roots: self.roots_text(),
+            })
+    }
+
+    /// The roots as an error names them.
+    pub fn roots_text(&self) -> String {
+        if self.roots.is_empty() {
+            return "none: this machine has no browse roots".to_string();
+        }
+        self.roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The directory `path` names, resolved inside its root.
+    fn dir(&self, path: &str) -> Result<PathBuf, ToolError> {
+        let root = self.root_for(path)?;
+        let dir = tools::resolve_path(root, path)?;
+        if !dir.exists() {
+            return Err(ToolError::NotFound {
+                path: path.to_string(),
+            });
+        }
+        if !dir.is_dir() {
+            return Err(ToolError::NotADirectory {
+                path: path.to_string(),
+            });
+        }
+        Ok(dir)
     }
 }
 
@@ -93,19 +150,18 @@ pub struct RunningShell {
     kill: Arc<Notify>,
 }
 
+impl Default for ExecutorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExecutorState {
-    pub fn new(session_dir: PathBuf, permission: Permission) -> Self {
+    pub fn new() -> Self {
         Self {
-            session_dir,
-            permission: RwLock::new(permission),
             running: RwLock::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
         }
-    }
-
-    /// Replaces the session's permission, gating the next dispatches.
-    pub async fn set_permission(&self, permission: Permission) {
-        *self.permission.write().await = permission;
     }
 
     /// Asks a running shell's owner task to kill it. Unknown run ids are a
@@ -230,12 +286,21 @@ fn parse_read_arg(args: &Value, key: &'static str) -> Result<Option<usize>, Exec
     Ok(Some(parsed))
 }
 
-/// Runs one tool call against the session's working copy under its current
-/// permission. Blocking file, directory, and skill tools run on the blocking
-/// pool; `git`, `webfetch`, and `shell` are already async over child
-/// processes. `env` is set for a `shell` command only.
+/// A string argument, or `BadArgument` naming it.
+fn str_arg<'a>(args: &'a Value, key: &'static str) -> Result<&'a str, ExecutorError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(ExecutorError::BadArgument { key })
+}
+
+/// Runs one tool call within `scope`. Blocking file, directory, and clone
+/// tools run on the blocking pool; `git`, `webfetch`, and `shell` are already
+/// async over child processes. `env` is set for a `shell` command, a push and
+/// a clone only.
 pub async fn run_call(
     state: &Arc<ExecutorState>,
+    scope: &Scope,
     run_id: &str,
     tool: &str,
     args: &Value,
@@ -247,17 +312,13 @@ pub async fn run_call(
     if state.shutting_down.load(Ordering::SeqCst) {
         return Err(ExecutorError::ShuttingDown);
     }
-    let permission = *state.permission.read().await;
+    let permission = scope.permission;
     if tool == "shell" {
         if permission != Permission::ReadWrite {
             return Err(ToolError::ReadOnly { tool: "shell" }.into());
         }
-        let Some(command) = args.get("command").and_then(Value::as_str) else {
-            return Err(ExecutorError::BadArgument { key: "command" });
-        };
-        if command.is_empty() {
-            return Err(ExecutorError::BadArgument { key: "command" });
-        }
+        let command = str_arg(args, "command")?;
+        let dir = scope.dir(str_arg(args, "dir")?)?;
         // Absent, out of range, or the wrong type all fall back to the
         // default: a malformed limit must not mean no limit.
         let timeout_secs = args
@@ -269,6 +330,7 @@ pub async fn run_call(
             state.clone(),
             run_id,
             command,
+            &dir,
             env,
             Duration::from_secs(timeout_secs),
         )
@@ -278,10 +340,8 @@ pub async fn run_call(
 
     let result = match tool {
         "file_read" => {
-            let Some(path) = args.get("path").and_then(Value::as_str) else {
-                return Err(ExecutorError::BadArgument { key: "path" });
-            };
-            let path = path.to_string();
+            let path = str_arg(args, "path")?.to_string();
+            let root = scope.root_for(&path)?.to_path_buf();
             let offset = parse_read_arg(args, "offset")?.unwrap_or(1);
             let limit = parse_read_arg(args, "limit")?;
             let read_path = path.clone();
@@ -289,12 +349,10 @@ pub async fn run_call(
             // it goes through git and the line window does not apply: the
             // caller asked for the file as that commit has it.
             let content = match args.get("ref").and_then(Value::as_str) {
-                Some(git_ref) => {
-                    tools::read_file_at_ref(&state.session_dir, &read_path, git_ref).await?
-                }
+                Some(git_ref) => tools::read_file_at_ref(&root, &read_path, git_ref).await?,
                 None => {
-                    run_blocking(&state.session_dir, move |dir| {
-                        tools::read_file(dir, &read_path, offset, limit)
+                    run_blocking(&root, move |root| {
+                        tools::read_file(root, &read_path, offset, limit)
                     })
                     .await?
                 }
@@ -303,7 +361,7 @@ pub async fn run_call(
             // The node judges a result against the spill budget on its
             // serialized text, so a file_read window is capped on that same
             // form: a window that serializes over the budget is refused here
-            // rather than ever spilling to a file in the working copy.
+            // rather than ever spilling to a file.
             let serialized = serde_json::to_string(&value).expect("a content value serializes");
             if serialized.len() > SPILL_BYTE_LIMIT {
                 return Err(ToolError::ReadTooLarge { path }.into());
@@ -314,71 +372,57 @@ pub async fn run_call(
             if permission != Permission::ReadWrite {
                 return Err(ToolError::ReadOnly { tool: "file_write" }.into());
             }
-            let (Some(path), Some(content)) = (
-                args.get("path").and_then(Value::as_str),
-                args.get("content").and_then(Value::as_str),
-            ) else {
-                return Err(ExecutorError::BadArgument {
-                    key: "path or content",
-                });
+            let path = str_arg(args, "path")?.to_string();
+            let Some(content) = args.get("content").and_then(Value::as_str) else {
+                return Err(ExecutorError::BadArgument { key: "content" });
             };
-            let (path, content) = (path.to_string(), content.to_string());
-            run_blocking(&state.session_dir, move |dir| {
-                tools::write_file(dir, &path, &content)
-            })
-            .await
-            .map(|change| {
-                json!({
-                    "created": change.created,
-                    "added": change.added,
-                    "removed": change.removed,
+            let content = content.to_string();
+            let root = scope.root_for(&path)?.to_path_buf();
+            run_blocking(&root, move |root| tools::write_file(root, &path, &content))
+                .await
+                .map(|change| {
+                    json!({
+                        "created": change.created,
+                        "added": change.added,
+                        "removed": change.removed,
+                    })
                 })
-            })
         }
         "edit" => {
             if permission != Permission::ReadWrite {
                 return Err(ToolError::ReadOnly { tool: "edit" }.into());
             }
-            let (Some(path), Some(old), Some(new)) = (
-                args.get("path").and_then(Value::as_str),
+            let path = str_arg(args, "path")?.to_string();
+            let (Some(old), Some(new)) = (
                 args.get("old").and_then(Value::as_str),
                 args.get("new").and_then(Value::as_str),
             ) else {
-                return Err(ExecutorError::BadArgument {
-                    key: "path, old or new",
-                });
+                return Err(ExecutorError::BadArgument { key: "old or new" });
             };
-            let (path, old, new) = (path.to_string(), old.to_string(), new.to_string());
-            run_blocking(&state.session_dir, move |dir| {
-                tools::edit(dir, &path, &old, &new)
-            })
-            .await
-            .map(|change| {
-                json!({
-                    "replaced": true,
-                    "added": change.added,
-                    "removed": change.removed,
+            let (old, new) = (old.to_string(), new.to_string());
+            let root = scope.root_for(&path)?.to_path_buf();
+            run_blocking(&root, move |root| tools::edit(root, &path, &old, &new))
+                .await
+                .map(|change| {
+                    json!({
+                        "replaced": true,
+                        "added": change.added,
+                        "removed": change.removed,
+                    })
                 })
-            })
         }
         "grep" => {
-            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
-                return Err(ExecutorError::BadArgument { key: "pattern" });
-            };
-            let pattern = pattern.to_string();
-            let path = args.get("path").and_then(Value::as_str).map(String::from);
-            run_blocking(&state.session_dir, move |dir| {
-                tools::grep(dir, &pattern, path.as_deref())
-            })
-            .await
-            .map(|matches| json!({ "matches": matches }))
+            let pattern = str_arg(args, "pattern")?.to_string();
+            let path = str_arg(args, "path")?.to_string();
+            let root = scope.root_for(&path)?.to_path_buf();
+            run_blocking(&root, move |root| tools::grep(root, &pattern, Some(&path)))
+                .await
+                .map(|matches| json!({ "matches": matches }))
         }
         "glob" => {
-            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
-                return Err(ExecutorError::BadArgument { key: "pattern" });
-            };
-            let pattern = pattern.to_string();
-            run_blocking(&state.session_dir, move |dir| tools::glob(dir, &pattern))
+            let pattern = str_arg(args, "pattern")?.to_string();
+            let dir = scope.dir(str_arg(args, "dir")?)?;
+            run_blocking(&dir, move |dir| tools::glob(dir, &pattern))
                 .await
                 .map(|paths| json!({ "paths": paths }))
         }
@@ -386,6 +430,7 @@ pub async fn run_call(
             let Some(op) = args.get("op").and_then(Value::as_str) else {
                 return Err(ExecutorError::BadArgument { key: "op" });
             };
+            let dir = scope.dir(str_arg(args, "path")?)?;
             let paths: Vec<String> = args
                 .get("paths")
                 .and_then(Value::as_array)
@@ -409,7 +454,7 @@ pub async fn run_call(
             let grep = args.get("grep").and_then(Value::as_str);
             let author = args.get("author").and_then(Value::as_str);
             let output = tools::read_history(
-                &state.session_dir,
+                &dir,
                 tools::HistoryQuery {
                     op,
                     paths: &paths,
@@ -424,66 +469,71 @@ pub async fn run_call(
             Ok(serde_json::to_value(output).expect("history output serializes"))
         }
         "webfetch" => {
-            let Some(url) = args.get("url").and_then(Value::as_str) else {
-                return Err(ExecutorError::BadArgument { key: "url" });
-            };
+            let url = str_arg(args, "url")?;
             tools::webfetch(url)
                 .await
                 .map_err(ExecutorError::from)
                 .map(|content| json!({ "content": content }))
         }
-        "skills" => run_blocking_infallible(&state.session_dir, tools::list_skills)
-            .await
-            .map(|skills| json!({ "skills": skills })),
-        "skill/read" => {
-            let Some(name) = args.get("name").and_then(Value::as_str) else {
-                return Err(ExecutorError::BadArgument { key: "name" });
-            };
-            let name = name.to_string();
-            run_blocking(&state.session_dir, move |dir| tools::read_skill(dir, &name))
+        // The control plane's own operations follow. None is a model tool,
+        // and the session's permission does not gate them: a read-only
+        // session sets up its workspaces too, and the reader pushes.
+        "make_workspace" => {
+            let path = str_arg(args, "path")?.to_string();
+            let root = scope.root_for(&path)?.to_path_buf();
+            run_blocking(&root, move |root| tools::make_workspace(root, &path))
                 .await
-                .map(|content| json!({ "content": content }))
+                .map(|(dir, made)| json!({ "path": dir.display().to_string(), "made": made }))
         }
-        // A read of the working copy. It is not a model tool:
-        // the control plane calls it, and the model is never offered it.
-        "git_state" => git_state::read_git_state(&state.session_dir)
-            .await
-            .map_err(ExecutorError::from)
-            .map(|state| serde_json::to_value(state).expect("git state serializes")),
-        // The reader's Push from the Edits view. It is not a model tool, so
-        // the session's permission does not gate it.
-        "git_push" => git_push::push_branch(&state.session_dir, env)
-            .await
-            .map_err(ExecutorError::from)
-            .map(|outcome| serde_json::to_value(outcome).expect("a push outcome serializes")),
-        // One file's diff for the Edits view. It is not a model tool either.
+        "clone" => {
+            let workspace = str_arg(args, "workspace")?;
+            let repo_url = str_arg(args, "repo_url")?;
+            let name = str_arg(args, "name")?;
+            let git_ref = args.get("ref").and_then(Value::as_str);
+            let root = scope.root_for(workspace)?;
+            tools::clone_repo(root, workspace, repo_url, git_ref, name, env)
+                .await
+                .map_err(ExecutorError::from)
+                .map(|cloned| {
+                    json!({
+                        "path": cloned.dir.display().to_string(),
+                        "standards": cloned.standards,
+                    })
+                })
+        }
+        "remove" => {
+            let path = str_arg(args, "path")?.to_string();
+            let root = scope.root_for(&path)?.to_path_buf();
+            let roots = scope.roots.clone();
+            run_blocking(&root, move |root| tools::remove_dir(root, &roots, &path))
+                .await
+                .map(|()| json!({ "removed": true }))
+        }
+        // A read of a clone for the Edits view.
+        "git_state" => {
+            let dir = scope.dir(str_arg(args, "dir")?)?;
+            git_state::read_git_state(&dir)
+                .await
+                .map_err(ExecutorError::from)
+                .map(|state| serde_json::to_value(state).expect("git state serializes"))
+        }
+        // The reader's Push from the Edits view.
+        "git_push" => {
+            let dir = scope.dir(str_arg(args, "dir")?)?;
+            git_push::push_branch(&dir, env)
+                .await
+                .map_err(ExecutorError::from)
+                .map(|outcome| serde_json::to_value(outcome).expect("a push outcome serializes"))
+        }
+        // One file's diff for the Edits view; `path` is inside the clone.
         "git_diff" => {
-            let Some(path) = args.get("path").and_then(Value::as_str) else {
-                return Err(ExecutorError::BadArgument { key: "path" });
-            };
-            git_state::read_file_diff(&state.session_dir, path, MAX_DIFF_LINES)
+            let dir = scope.dir(str_arg(args, "dir")?)?;
+            let path = str_arg(args, "path")?;
+            git_state::read_file_diff(&dir, path, MAX_DIFF_LINES)
                 .await
                 .map_err(ExecutorError::from)
                 .map(|diff| serde_json::to_value(diff).expect("a file diff serializes"))
         }
-        // Named for its first answer: the repo-standard files present. It also
-        // reports the facts about the working copy that hold for the whole
-        // session, which the control plane puts in the system prompt.
-        "repo_standards" => run_blocking_infallible(&state.session_dir, |dir| {
-            (
-                tools::repo_standards_present(dir),
-                dir.join(".git").exists(),
-            )
-        })
-        .await
-        .map(|(present, git)| {
-            json!({
-                "present": present,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "git": git,
-            })
-        }),
         _ => {
             return Err(ExecutorError::UnknownTool {
                 tool: tool.to_string(),
@@ -496,28 +546,15 @@ pub async fn run_call(
 /// Runs one synchronous tool implementation on the blocking pool. Every
 /// session's tools share the node's runtime, so file system work must not
 /// occupy a runtime worker.
-async fn run_blocking<T, F>(session_dir: &Path, f: F) -> Result<T, ExecutorError>
+async fn run_blocking<T, F>(dir: &Path, f: F) -> Result<T, ExecutorError>
 where
     T: Send + 'static,
     F: FnOnce(&Path) -> Result<T, ToolError> + Send + 'static,
 {
-    let dir = session_dir.to_path_buf();
+    let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || f(&dir))
         .await
         .map_err(|error| ToolError::Internal(anyhow!(error)))?
-        .map_err(ExecutorError::from)
-}
-
-/// [`run_blocking`] for tools whose implementations cannot fail.
-async fn run_blocking_infallible<T, F>(session_dir: &Path, f: F) -> Result<T, ExecutorError>
-where
-    T: Send + 'static,
-    F: FnOnce(&Path) -> T + Send + 'static,
-{
-    let dir = session_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || f(&dir))
-        .await
-        .map_err(|error| ToolError::Internal(anyhow!(error)))
         .map_err(ExecutorError::from)
 }
 
@@ -629,6 +666,7 @@ async fn start_shell(
     state: Arc<ExecutorState>,
     run_id: &str,
     command: &str,
+    dir: &Path,
     env: &SecretEnv,
     timeout: Duration,
 ) -> Result<ShellStream, ExecutorError> {
@@ -637,7 +675,7 @@ async fn start_shell(
         .arg("-c")
         .arg(command)
         .envs(&env.0)
-        .current_dir(&state.session_dir)
+        .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -855,27 +893,83 @@ mod tests {
 
     use super::*;
 
-    fn state(dir: &Path, permission: Permission) -> Arc<ExecutorState> {
-        Arc::new(ExecutorState::new(dir.to_path_buf(), permission))
+    /// An executor whose one root is a test directory.
+    #[derive(Clone)]
+    struct Exec {
+        state: Arc<ExecutorState>,
+        scope: Scope,
+        dir: PathBuf,
+    }
+
+    impl std::ops::Deref for Exec {
+        type Target = Arc<ExecutorState>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.state
+        }
+    }
+
+    fn state(dir: &Path, permission: Permission) -> Exec {
+        let dir = dir.canonicalize().unwrap();
+        Exec {
+            state: Arc::new(ExecutorState::new()),
+            scope: Scope {
+                roots: vec![dir.clone()],
+                permission,
+            },
+            dir,
+        }
+    }
+
+    /// The tests write paths relative to the test directory, and leave out
+    /// the directory a tool runs in: this makes them absolute, as the model
+    /// writes them, and names the test directory.
+    fn absolute(exec: &Exec, tool: &str, mut args: Value) -> Value {
+        let Some(object) = args.as_object_mut() else {
+            return args;
+        };
+        for key in ["path", "dir"] {
+            if let Some(Value::String(path)) = object.get(key)
+                && !path.starts_with('/')
+            {
+                let joined = exec.dir.join(path).display().to_string();
+                object.insert(key.to_string(), Value::String(joined));
+            }
+        }
+        let needs = match tool {
+            "shell" | "glob" | "git_state" | "git_push" | "git_diff" => Some("dir"),
+            "grep" | "history_read" => Some("path"),
+            _ => None,
+        };
+        if let Some(key) = needs
+            && !object.contains_key(key)
+        {
+            object.insert(key.to_string(), json!(exec.dir.display().to_string()));
+        }
+        args
     }
 
     /// Runs one tool call and returns the outcome.
     async fn call(
-        state: &Arc<ExecutorState>,
+        state: &Exec,
         run_id: &str,
         tool: &str,
         args: Value,
     ) -> Result<CallOutcome, ExecutorError> {
-        run_call(state, run_id, tool, &args, &SecretEnv::default()).await
+        let args = absolute(state, tool, args);
+        run_call(
+            &state.state,
+            &state.scope,
+            run_id,
+            tool,
+            &args,
+            &SecretEnv::default(),
+        )
+        .await
     }
 
     /// Asserts a call failed and returns its error.
-    async fn call_error(
-        state: &Arc<ExecutorState>,
-        run_id: &str,
-        tool: &str,
-        args: Value,
-    ) -> ExecutorError {
+    async fn call_error(state: &Exec, run_id: &str, tool: &str, args: Value) -> ExecutorError {
         match call(state, run_id, tool, args).await {
             Err(error) => error,
             Ok(_) => panic!("the {tool} call must fail"),
@@ -883,11 +977,7 @@ mod tests {
     }
 
     /// Runs a shell command and collects its whole event stream.
-    async fn shell_events(
-        state: &Arc<ExecutorState>,
-        run_id: &str,
-        command: &str,
-    ) -> Vec<ShellEvent> {
+    async fn shell_events(state: &Exec, run_id: &str, command: &str) -> Vec<ShellEvent> {
         let outcome = call(state, run_id, "shell", json!({ "command": command }))
             .await
             .expect("shell call should start");
@@ -909,10 +999,11 @@ mod tests {
         let env = SecretEnv([(TEST_SECRET.to_string(), "ghp_value123".to_string())].into());
 
         let with = run_call(
-            &state,
+            &state.state,
+            &state.scope,
             "run-1",
             "shell",
-            &json!({ "command": command }),
+            &absolute(&state, "shell", json!({ "command": command })),
             &env,
         )
         .await
@@ -937,10 +1028,15 @@ mod tests {
         let env = SecretEnv([(TEST_SECRET.to_string(), "ghp_value123".to_string())].into());
 
         let outcome = run_call(
-            &state,
+            &state.state,
+            &state.scope,
             "run-1",
             "shell",
-            &json!({ "command": "printf '%s' \"$PATH\"" }),
+            &absolute(
+                &state,
+                "shell",
+                json!({ "command": "printf '%s' \"$PATH\"" }),
+            ),
             &env,
         )
         .await
@@ -972,7 +1068,7 @@ mod tests {
     /// Waits until the shell's owner task has published the child's pid. The
     /// running map registers the run with pid 0 before the child exists, so a
     /// real pid is the signal that the shell is up.
-    async fn wait_for_pid(state: &Arc<ExecutorState>, run_id: &str) -> u32 {
+    async fn wait_for_pid(state: &Exec, run_id: &str) -> u32 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let pid = state
@@ -1463,31 +1559,29 @@ mod tests {
     /// refused, rather than registering after the shutdown's snapshot, where
     /// nothing would ever signal it and its shell would outlive the node.
     ///
-    /// The window is held open deliberately: the test holds the permission write
-    /// lock, so the call parks between its flag check and its registration while
-    /// the shutdown runs.
+    /// The window is held open deliberately: the test holds the running map's
+    /// write lock, so the call parks between its flag check and its
+    /// registration while the shutdown sets the flag and waits its turn.
     #[tokio::test]
     async fn a_call_that_races_the_shutdown_is_refused_not_orphaned() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path(), Permission::ReadWrite);
-        let held = state.permission.write().await;
+        let held = state.running.write().await;
         let calling = {
             let state = state.clone();
             tokio::spawn(async move {
-                run_call(
-                    &state,
-                    "run-1",
-                    "shell",
-                    &json!({ "command": "sleep 30" }),
-                    &SecretEnv::default(),
-                )
-                .await
+                call(&state, "run-1", "shell", json!({ "command": "sleep 30" })).await
             })
         };
-        // The call has passed the flag check and is parked on the permission.
+        // The call has passed the flag check and is parked on the map.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        state.begin_shutdown().await;
+        let shutdown = {
+            let state = state.clone();
+            tokio::spawn(async move { state.begin_shutdown().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
         drop(held);
+        shutdown.await.unwrap();
 
         let outcome = calling.await.unwrap();
         assert!(
@@ -1647,20 +1741,181 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_escape_is_rejected() {
+    async fn a_path_outside_the_roots_or_not_absolute_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path(), Permission::ReadWrite);
 
         for path in ["../escape", "/etc/hosts"] {
             let error = call_error(&state, "run-1", "file_read", json!({ "path": path })).await;
             assert!(
-                matches!(
-                    error,
-                    ExecutorError::Tool(ToolError::PathOutsideRoot { .. })
-                ),
+                matches!(error, ExecutorError::Tool(ToolError::OutsideRoots { .. })),
                 "path {path}"
             );
         }
+        let error = run_call(
+            &state.state,
+            &state.scope,
+            "run-2",
+            "file_read",
+            &json!({ "path": "a.txt" }),
+            &SecretEnv::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            ExecutorError::Tool(ToolError::NotAbsolute { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_symlink_out_of_a_root_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        let state = state(dir.path(), Permission::ReadWrite);
+        let error = call_error(
+            &state,
+            "run-1",
+            "file_read",
+            json!({ "path": "link/secret.txt" }),
+        )
+        .await;
+        assert!(matches!(
+            error,
+            ExecutorError::Tool(ToolError::PathOutsideRoot { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_executor_works_in_two_directories_under_two_roots() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut state = state(first.path(), Permission::ReadWrite);
+        state
+            .scope
+            .roots
+            .push(second.path().canonicalize().unwrap());
+        for dir in [first.path(), second.path()] {
+            let dir = dir.canonicalize().unwrap();
+            let outcome = run_call(
+                &state.state,
+                &state.scope,
+                "run-1",
+                "shell",
+                &json!({ "command": "pwd", "dir": dir.display().to_string() }),
+                &SecretEnv::default(),
+            )
+            .await
+            .unwrap();
+            let CallOutcome::Shell(stream) = outcome else {
+                panic!("shell must stream");
+            };
+            let events: Vec<ShellEvent> = stream.collect().await;
+            assert!(out_contains(&events, &dir.display().to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_is_made_once_and_a_clone_goes_into_it() {
+        let origin = tempfile::tempdir().unwrap();
+        init_repo(origin.path());
+        std::fs::write(origin.path().join("AGENTS.md"), "a").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "AGENTS.md"])
+            .current_dir(origin.path())
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-qm", "standards"])
+            .current_dir(origin.path())
+            .status()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path(), Permission::ReadOnly);
+
+        let result = |outcome| match outcome {
+            CallOutcome::Result { content } => content,
+            CallOutcome::Shell(_) => panic!("must not stream"),
+        };
+        let made = result(
+            call(
+                &state,
+                "r1",
+                "make_workspace",
+                json!({ "path": "work/fix" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(made["made"], json!(true));
+        let again = result(
+            call(
+                &state,
+                "r2",
+                "make_workspace",
+                json!({ "path": "work/fix" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(again["made"], json!(false));
+
+        let workspace = state.dir.join("work/fix").display().to_string();
+        let repo = origin.path().display().to_string();
+        let cloned = result(
+            call(
+                &state,
+                "r3",
+                "clone",
+                json!({ "workspace": workspace, "repo_url": repo, "name": "lib" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(cloned["standards"], json!(["AGENTS.md"]));
+        assert!(state.dir.join("work/fix/lib/.git").is_dir());
+
+        let error = call_error(
+            &state,
+            "r4",
+            "clone",
+            json!({ "workspace": workspace, "repo_url": repo, "name": "lib" }),
+        )
+        .await;
+        assert!(matches!(
+            error,
+            ExecutorError::Tool(ToolError::Exists { .. })
+        ));
+        for name in ["../up", "a/b", ".", "-x"] {
+            let error = call_error(
+                &state,
+                "r5",
+                "clone",
+                json!({ "workspace": workspace, "repo_url": repo, "name": name }),
+            )
+            .await;
+            assert!(
+                matches!(error, ExecutorError::Tool(ToolError::BadCloneName { .. })),
+                "name {name}"
+            );
+        }
+
+        call(&state, "r6", "remove", json!({ "path": "work/fix/lib" }))
+            .await
+            .unwrap();
+        assert!(!state.dir.join("work/fix/lib").exists());
+        let error = call_error(&state, "r7", "remove", json!({ "path": "/etc" })).await;
+        assert!(matches!(
+            error,
+            ExecutorError::Tool(ToolError::OutsideRoots { .. })
+        ));
+        let error = call_error(&state, "r8", "remove", json!({ "path": "." })).await;
+        assert!(matches!(
+            error,
+            ExecutorError::Tool(ToolError::RemoveRoot { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1696,124 +1951,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skills_list_and_read_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let skills_root = dir.path().join(".agents").join("skills");
-        std::fs::create_dir_all(skills_root.join("alpha")).unwrap();
-        std::fs::write(
-            skills_root.join("alpha/SKILL.md"),
-            "---\nname: alpha\ndescription: The alpha skill\n---\n\nBody text",
-        )
-        .unwrap();
-        let state = state(dir.path(), Permission::ReadWrite);
-
-        let outcome = call(&state, "run-1", "skills", json!({}))
-            .await
-            .expect("skills should run");
-        let CallOutcome::Result { content } = outcome else {
-            panic!("skills must not stream");
-        };
-        assert_eq!(content["skills"][0]["name"], "alpha");
-        assert_eq!(content["skills"][0]["description"], "The alpha skill");
-
-        let outcome = call(&state, "run-2", "skill/read", json!({ "name": "alpha" }))
-            .await
-            .expect("skill/read should run");
-        let CallOutcome::Result { content } = outcome else {
-            panic!("skill/read must not stream");
-        };
-        assert!(content["content"].as_str().unwrap().contains("Body text"));
-
-        let error = call_error(&state, "run-3", "skill/read", json!({ "name": "absent" })).await;
-        assert!(matches!(
-            error,
-            ExecutorError::Tool(ToolError::NotFound { .. })
-        ));
-
-        let error = call_error(&state, "run-4", "skill/read", json!({})).await;
-        assert!(matches!(error, ExecutorError::BadArgument { key: "name" }));
-    }
-
-    #[tokio::test]
-    async fn repo_standards_lists_presence_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let state = state(root, Permission::ReadWrite);
-
-        let outcome = call(&state, "run-1", "repo_standards", json!({}))
-            .await
-            .expect("repo_standards should run");
-        let CallOutcome::Result { content } = outcome else {
-            panic!("repo_standards must not stream");
-        };
-        assert_eq!(content["present"], json!([]), "neither file lists none");
-
-        // One file at the root lists its name; the contents never travel.
-        std::fs::write(root.join("CLAUDE.md"), "claude body").unwrap();
-        let outcome = call(&state, "run-2", "repo_standards", json!({}))
-            .await
-            .unwrap();
-        let CallOutcome::Result { content } = outcome else {
-            panic!("repo_standards must not stream");
-        };
-        assert_eq!(content["present"], json!(["CLAUDE.md"]));
-        assert!(
-            !content.to_string().contains("claude body"),
-            "the response must carry presence, never contents"
-        );
-
-        // Both files list in canonical order.
-        std::fs::write(root.join("AGENTS.md"), "agents body").unwrap();
-        let outcome = call(&state, "run-3", "repo_standards", json!({}))
-            .await
-            .unwrap();
-        let CallOutcome::Result { content } = outcome else {
-            panic!("repo_standards must not stream");
-        };
-        assert_eq!(content["present"], json!(["AGENTS.md", "CLAUDE.md"]));
-    }
-
-    #[tokio::test]
-    async fn repo_standards_reports_the_platform_and_whether_the_copy_is_a_repository() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let state = state(root, Permission::ReadWrite);
-        let content = |outcome| match outcome {
-            CallOutcome::Result { content } => content,
-            _ => panic!("repo_standards must not stream"),
-        };
-
-        let plain = content(
-            call(&state, "run-1", "repo_standards", json!({}))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(plain["os"], json!(std::env::consts::OS));
-        assert_eq!(plain["arch"], json!(std::env::consts::ARCH));
-        assert_eq!(plain["git"], json!(false));
-
-        init_repo(root);
-        let repo = content(
-            call(&state, "run-2", "repo_standards", json!({}))
-                .await
-                .unwrap(),
-        );
-        assert_eq!(repo["git"], json!(true));
-    }
-
-    #[tokio::test]
     async fn permission_change_is_enforced() {
         let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path(), Permission::ReadWrite);
+        let mut state = state(dir.path(), Permission::ReadWrite);
 
-        state.set_permission(Permission::ReadOnly).await;
+        state.scope.permission = Permission::ReadOnly;
         let error = call_error(&state, "run-1", "shell", json!({ "command": "echo hi" })).await;
         assert!(matches!(
             error,
             ExecutorError::Tool(ToolError::ReadOnly { tool: "shell" })
         ));
 
-        state.set_permission(Permission::ReadWrite).await;
+        state.scope.permission = Permission::ReadWrite;
         let events = shell_events(&state, "run-2", "echo hi").await;
         assert!(out_contains(&events, "hi"), "shell output missing");
         assert_eq!(done_code(&events), 0);

@@ -16,7 +16,7 @@ use bosun_agent::agent_loop::LoopHandle;
 use bosun_agent::agent_loop::LoopMailbox;
 use bosun_agent::agent_loop::McpConnections;
 use bosun_agent::agent_loop::SUMMARY_IDLE_BEFORE;
-use bosun_agent::agent_loop::SandboxProvisioner;
+use bosun_agent::agent_loop::SetupTools;
 use bosun_agent::agent_loop::spawn_loop;
 use bosun_common::config::PersonaConfig;
 use bosun_store::team_store::TeamId;
@@ -26,14 +26,12 @@ use futures_util::stream;
 use tokio::sync::broadcast;
 use tracing::debug;
 
-use crate::commands::CommandQueue;
 use crate::git_state_cache::GitStateCache;
 use crate::mcp_manager::McpManagers;
-use crate::registry::NodeRegistry;
-use crate::sandboxes::TemplateProvisioner;
 use crate::spawn::ChildSessionSpawner;
 use crate::tools::TunnelToolExecutor;
 use crate::tunnel::TunnelRegistry;
+use crate::workspaces::ConversationSetup;
 
 /// Subscribers fall this far behind a live delta stream before broadcast
 /// drops the oldest deltas instead of blocking the loop.
@@ -71,9 +69,9 @@ pub struct AgentRegistry {
     /// the registry exists (it holds a weak reference back to it). None
     /// disables the `spawn` tool.
     spawner: RwLock<Option<Arc<dyn ChildSpawner>>>,
-    /// The sandbox provisioner, attached at boot. None disables the
-    /// `provision` tool and leaves provisioners without jobs.
-    provisioner: RwLock<Option<Arc<TemplateProvisioner>>>,
+    /// The setup tools, attached at boot. None disables them and leaves
+    /// provisioners without jobs.
+    setup: RwLock<Option<Arc<ConversationSetup>>>,
     /// The control plane's MCP connections of every team. Set at boot; None
     /// leaves every session with the canonical tools only.
     pub mcp: Option<Arc<McpManagers>>,
@@ -94,7 +92,7 @@ impl AgentRegistry {
             models,
             personas,
             spawner: RwLock::new(None),
-            provisioner: RwLock::new(None),
+            setup: RwLock::new(None),
             mcp: None,
             nudge: true,
             git_states: Arc::default(),
@@ -105,29 +103,22 @@ impl AgentRegistry {
     /// that starts loops, so the spawner must reach it, and the registry owns
     /// the spawner, so the link is a weak reference. Called once at startup
     /// before any loop runs.
-    pub fn attach_child_spawner(
-        self: &Arc<Self>,
-        nodes: Arc<NodeRegistry>,
-        commands: Arc<CommandQueue>,
-        tunnels: Arc<TunnelRegistry>,
-    ) {
+    pub fn attach_child_spawner(self: &Arc<Self>, tunnels: Arc<TunnelRegistry>) {
         *self.spawner.write().unwrap() = Some(Arc::new(ChildSessionSpawner {
             registry: Arc::downgrade(self),
-            nodes,
-            commands,
             tunnels,
         }));
     }
 
-    /// Attaches the sandbox provisioner. Called once at startup before any
-    /// loop runs.
-    pub fn attach_provisioner(&self, provisioner: TemplateProvisioner) {
-        *self.provisioner.write().unwrap() = Some(Arc::new(provisioner));
+    /// Attaches the setup tools. Called once at startup before any loop
+    /// runs.
+    pub fn attach_setup(&self, setup: ConversationSetup) {
+        *self.setup.write().unwrap() = Some(Arc::new(setup));
     }
 
-    /// The sandbox provisioner, when one is attached.
-    pub fn provisioner(&self) -> Option<Arc<TemplateProvisioner>> {
-        self.provisioner.read().unwrap().clone()
+    /// The setup tools, when they are attached.
+    pub fn setup(&self) -> Option<Arc<ConversationSetup>> {
+        self.setup.read().unwrap().clone()
     }
 
     /// Starts one loop task for the session of the store's team and
@@ -158,11 +149,11 @@ impl AgentRegistry {
         let deps = LoopDeps {
             store,
             models: self.models.clone(),
-            tools: Arc::new(TunnelToolExecutor {
+            tools: Arc::new(TunnelToolExecutor::new(
                 tunnels,
-                store: tool_store,
-                git_states: self.git_states.clone(),
-            }),
+                tool_store,
+                self.git_states.clone(),
+            )),
             delta_sink: Arc::new(LiveSink { tx: sender }),
             compact_at_input_tokens: CONTEXT_WINDOW_TOKENS,
             summary_idle_before: SUMMARY_IDLE_BEFORE,
@@ -170,9 +161,7 @@ impl AgentRegistry {
             spawner: self.spawner.read().unwrap().clone(),
             mailbox: Some(self.mailbox(&team)),
             mcp,
-            provisioner: self
-                .provisioner()
-                .map(|provisioner| provisioner as Arc<dyn SandboxProvisioner>),
+            setup: self.setup().map(|setup| setup as Arc<dyn SetupTools>),
             nudge: self.nudge,
         };
         let handle = spawn_loop(session_id.to_string(), Arc::new(deps));

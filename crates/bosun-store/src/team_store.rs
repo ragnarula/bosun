@@ -2194,7 +2194,7 @@ impl TeamStore {
                 .map(|row| row.try_get(0))
                 .collect::<Result<Vec<String>, _>>()
                 .context("failed to read the chats")?;
-            let deletes: [(&str, &str); 9] = [
+            let deletes: [(&str, &str); 10] = [
                 (
                     "DELETE FROM events WHERE session_id = $1",
                     "failed to delete session events",
@@ -2219,6 +2219,12 @@ impl TeamStore {
                 (
                     "DELETE FROM tree_files WHERE root_id = $1",
                     "failed to delete the tree's files",
+                ),
+                // A root's id names its conversation, whose workspaces and
+                // clones go with it; a child names none.
+                (
+                    "DELETE FROM workspaces WHERE conversation_id = $1",
+                    "failed to delete the conversation's workspaces",
                 ),
                 (
                     "DELETE FROM decisions WHERE session_id = $1 OR root_id = $1",

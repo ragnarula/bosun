@@ -193,9 +193,7 @@ export function SessionHeader({
             <StatusDot state={root.status.state} />
             {root.status.word}
           </span>
-          {root.node === "" ? (
-            <span className={styles.folder}>No machine yet</span>
-          ) : (
+          {root.node !== "" && (
             <span
               className={styles.folder}
               title={`Working folder on ${root.node}`}

@@ -1,16 +1,15 @@
-//! Sandboxes on the control plane: the `provision` tool that gives a session
-//! with no compute a sandbox from one of its team's templates, the routes a
-//! provisioner claims template jobs and reports them on, and the team's
-//! template and sandbox routes.
+//! Sandboxes on the control plane: making a sandbox from one of a team's
+//! templates for the `provision` tool, the routes a provisioner claims
+//! template jobs and reports them on, and the team's template and sandbox
+//! routes.
 //!
 //! A sandbox joins its team as a node of its own. Its apply job gets an
 //! enrolment token made for it, and the template starts something that runs
-//! `bosun node --join` with it. Once that node is up, the session's working
-//! copy is made on it and the session is placed there, so the tunnel, the
-//! executor and Edits work as they do on any node.
+//! `bosun node --join` with it. Once that node is up, the conversation's
+//! agents make workspaces and clones on it, so the tunnel, the executor and
+//! Edits work as they do on any node.
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -18,19 +17,14 @@ use std::time::SystemTime;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use bosun_agent::agent_loop::ProvisionError;
-use bosun_agent::agent_loop::SandboxProvisioner;
-use bosun_common::edits::GITHUB_TOKEN_SECRET;
-use bosun_common::edits::github_https_url;
+use bosun_agent::agent_loop::SetupError;
 use bosun_common::error::ErrorExt;
-use bosun_common::secrets::SecretEnv;
 use bosun_common::session::Permission;
 use bosun_common::types::ClaimJobResponse;
-use bosun_common::types::CommandResult;
 use bosun_common::types::JobAction;
 use bosun_common::types::JobOutcome;
-use bosun_common::types::NodeCommand;
 use bosun_common::types::ProvisionJob;
+use bosun_store::sandboxes::CreatedSandbox;
 use bosun_store::sandboxes::Isolation;
 use bosun_store::sandboxes::JobStatus;
 use bosun_store::sandboxes::Sandbox;
@@ -41,13 +35,12 @@ use bosun_store::sandboxes::SandboxTemplate;
 use bosun_store::sandboxes::TemplateCheck;
 use bosun_store::sandboxes::TemplateFields;
 use bosun_store::store::StoreError;
-use bosun_store::team_store::Directory;
 use bosun_store::team_store::TeamId;
 use bosun_store::team_store::TeamStore;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::oneshot;
+use serde_json::json;
 use tracing::info;
 use tracing::instrument;
 use tracing::warn;
@@ -55,13 +48,13 @@ use tracing::warn;
 use crate::api::ApiError;
 use crate::api::AppState;
 use crate::api::IdPath;
-use crate::commands::CommandQueue;
 use crate::extract::Admin;
 use crate::extract::ApiJson;
 use crate::extract::ApiPath;
 use crate::extract::AuthenticatedNode;
 use crate::extract::Caller;
 use crate::registry::NodeRegistry;
+use crate::tools::call_executor;
 use crate::tunnel::TunnelRegistry;
 
 /// How long a new sandbox has, from its apply job being queued, to join and
@@ -70,8 +63,6 @@ use crate::tunnel::TunnelRegistry;
 const PROVISION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// How often `provision` looks at its sandbox while it waits.
 const PROVISION_POLL: Duration = Duration::from_secs(1);
-/// How long the sandbox's node has to make the session's working copy.
-const WORKING_COPY_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long an enrolment token made for a sandbox is valid.
 const SANDBOX_TOKEN_SECS: i64 = 60 * 60;
 /// The most bytes a template's `main.tf` may have.
@@ -87,186 +78,28 @@ pub const VARIABLES: &[&str] = &[
     "join_token",
 ];
 
-/// The control plane's provisioner: what `provision` needs to make a
-/// sandbox and place a session on it.
-pub struct TemplateProvisioner {
-    pub directory: Directory,
-    pub nodes: Arc<NodeRegistry>,
-    pub commands: Arc<CommandQueue>,
-    pub tunnels: Arc<TunnelRegistry>,
-    /// The URL a sandbox reaches the control plane at: the configured
-    /// `public_url`. Empty when none is set, and then no sandbox can join.
-    pub cp_url: String,
+fn failed(reason: impl Into<String>) -> SetupError {
+    SetupError::Failed(reason.into())
 }
 
-impl SandboxProvisioner for TemplateProvisioner {
-    fn provision(
-        &self,
-        store: TeamStore,
-        session_id: String,
-        template: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ProvisionError>> + Send>> {
-        let nodes = self.nodes.clone();
-        let commands = self.commands.clone();
-        let tunnels = self.tunnels.clone();
-        let cp_url = self.cp_url.clone();
-        Box::pin(async move {
-            provision(
-                &nodes,
-                &commands,
-                &tunnels,
-                &cp_url,
-                &store,
-                &session_id,
-                template.as_deref(),
-            )
-            .await
-        })
-    }
+fn internal(error: StoreError) -> SetupError {
+    SetupError::Internal(anyhow::Error::new(error))
 }
 
-fn failed(reason: impl Into<String>) -> ProvisionError {
-    ProvisionError::Failed(reason.into())
-}
-
-fn internal(error: StoreError) -> ProvisionError {
-    ProvisionError::Internal(anyhow::Error::new(error))
-}
-
-/// Gives `session_id` a sandbox from `template` and places the session on
-/// it. A sandbox the session started earlier and that has not failed is
-/// waited for again instead of making a second one, so a call that a
-/// restart cut short carries on. With no template it answers the templates.
-async fn provision(
-    nodes: &NodeRegistry,
-    commands: &CommandQueue,
-    tunnels: &TunnelRegistry,
-    cp_url: &str,
-    store: &TeamStore,
-    session_id: &str,
-    template: Option<&str>,
-) -> Result<String, ProvisionError> {
-    let session = store
-        .get_session(session_id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| failed(format!("session {session_id} was not found")))?;
-    if !session.node.is_empty() {
-        return Err(failed(format!(
-            "this session has compute already: its tools run on node {} in {}",
-            session.node, session.dir
-        )));
-    }
-    let team = store.team_id().clone();
-    let existing = store
-        .session_sandboxes(session_id)
-        .await
-        .map_err(internal)?
-        .into_iter()
-        .find(|sandbox| {
-            matches!(
-                sandbox.status,
-                SandboxStatus::Provisioning | SandboxStatus::Ready
-            )
-        });
-    let sandbox = match existing {
-        Some(sandbox) => sandbox,
-        None => {
-            let templates = store.list_templates().await.map_err(internal)?;
-            let Some(name) = template else {
-                return Ok(template_list(&templates));
-            };
-            let Some(template) = templates.into_iter().find(|t| t.name == name) else {
-                return Err(failed(format!(
-                    "the team has no template named {name}; call provision with no template to list them"
-                )));
-            };
-            let created_by = store
-                .session_created_by(session_id)
-                .await
-                .map_err(internal)?;
-            start_sandbox(
-                nodes,
-                cp_url,
-                store,
-                &template,
-                SandboxPurpose::Session,
-                session_id,
-                &created_by,
-            )
-            .await?
-        }
-    };
-
-    let sandbox = wait_until_joined(nodes, tunnels, store, &sandbox.id).await?;
-    // A sandbox has no SSH key and no credentials of its own: it clones a
-    // GitHub repository over https, with the team's GITHUB_TOKEN when the
-    // team has one.
-    let github_token = store
-        .secret_value(GITHUB_TOKEN_SECRET)
-        .await
-        .map_err(internal)?;
-    let command = match &session.repo_url {
-        Some(repo_url) => NodeCommand::Clone {
-            id: commands.next_id(),
-            session_id: session_id.to_string(),
-            repo_url: github_https_url(repo_url).unwrap_or_else(|| repo_url.clone()),
-            git_ref: session.git_ref.clone(),
-            permission: session.permission,
-            env: SecretEnv(
-                github_token
-                    .iter()
-                    .map(|token| (GITHUB_TOKEN_SECRET.to_string(), token.clone()))
-                    .collect(),
-            ),
-        },
-        None => NodeCommand::Start {
-            id: commands.next_id(),
-            session_id: session_id.to_string(),
-            dir: None,
-            permission: session.permission,
-        },
-    };
-    let dir = make_working_copy(commands, &team, &sandbox.node_name, command)
-        .await
-        .map_err(|error| match (&error, &github_token, &session.repo_url) {
-            (ProvisionError::Failed(message), None, Some(_)) => failed(format!(
-                "{message}\nThe team has no GITHUB_TOKEN secret. A sandbox has no credentials of its own, so it clones a private GitHub repository with that secret: a team member can add it in Setup, Secrets. The sandbox stays up, so a later provision call clones again in it."
-            )),
-            _ => error,
-        })?;
-    store
-        .place_session(session_id, &sandbox.node_name, &dir)
-        .await
-        .map_err(internal)?;
-    store
-        .set_sandbox_status(&sandbox.id, SandboxStatus::Ready, None, now_secs())
-        .await
-        .map_err(internal)?;
-    info!(
-        team_id = %team.as_str(),
-        session_id = %session_id,
-        sandbox_id = %sandbox.id,
-        node = %sandbox.node_name,
-        "sandbox ready"
-    );
-    Ok(format!(
-        "sandbox {} from template {} (version {}) is ready. Your tools now run there, in {}.",
-        sandbox.id, sandbox.template, sandbox.template_version, dir
-    ))
-}
-
-/// Writes a sandbox of `template` and queues its apply job, once a
-/// provisioner that may run the template's newest version is up.
-async fn start_sandbox(
+/// Writes a sandbox of `template` for conversation `conversation_id` and
+/// queues its apply job, once a provisioner that may run the template's
+/// newest version is up. The inner error is the conversation's limit.
+#[allow(clippy::too_many_arguments)] // each is one fact about the new sandbox
+pub(crate) async fn start_sandbox(
     nodes: &NodeRegistry,
     cp_url: &str,
     store: &TeamStore,
     template: &SandboxTemplate,
     purpose: SandboxPurpose,
     session_id: &str,
+    conversation_id: &str,
     created_by: &str,
-) -> Result<Sandbox, ProvisionError> {
+) -> Result<Result<Sandbox, CreatedSandbox>, SetupError> {
     if cp_url.is_empty() {
         return Err(failed(
             "this control plane has no public_url, so a sandbox cannot reach it",
@@ -297,6 +130,7 @@ async fn start_sandbox(
         id,
         purpose,
         session_id: session_id.to_string(),
+        conversation_id: conversation_id.to_string(),
         created_by: created_by.to_string(),
         template: template.name.clone(),
         template_version: template.version,
@@ -306,10 +140,13 @@ async fn start_sandbox(
         updated_at_secs: now_secs(),
         ready_at_secs: None,
     };
-    store
+    let created = store
         .create_sandbox(&sandbox, &uuid::Uuid::new_v4().to_string())
         .await
         .map_err(internal)?;
+    if created != CreatedSandbox::Created {
+        return Ok(Err(created));
+    }
     info!(
         team_id = %store.team_id().as_str(),
         session_id = %session_id,
@@ -319,17 +156,17 @@ async fn start_sandbox(
         version = sandbox.template_version,
         "sandbox queued"
     );
-    Ok(sandbox)
+    Ok(Ok(sandbox))
 }
 
 /// Waits for sandbox `id`'s apply to run and for its node to be up with a
 /// tunnel. A sandbox that does not join in time is failed and destroyed.
-async fn wait_until_joined(
+pub(crate) async fn wait_until_joined(
     nodes: &NodeRegistry,
     tunnels: &TunnelRegistry,
     store: &TeamStore,
     id: &str,
-) -> Result<Sandbox, ProvisionError> {
+) -> Result<Sandbox, SetupError> {
     let team = store.team_id();
     let deadline = tokio::time::Instant::now() + PROVISION_TIMEOUT;
     loop {
@@ -372,42 +209,11 @@ async fn wait_until_joined(
     }
 }
 
-/// Sends `command`, a `Clone` or a `Start`, to the sandbox's node, and
-/// answers the directory the node made.
-async fn make_working_copy(
-    commands: &CommandQueue,
-    team: &TeamId,
-    node: &str,
-    command: NodeCommand,
-) -> Result<String, ProvisionError> {
-    let (reply, reply_rx) = oneshot::channel();
-    commands.enqueue(team, node, command, Some(reply));
-    let result = match tokio::time::timeout(WORKING_COPY_TIMEOUT, reply_rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) | Err(_) => {
-            return Err(failed(format!(
-                "the sandbox's node {node} did not make the working copy"
-            )));
-        }
-    };
-    match result {
-        CommandResult::Session { session, .. } => session
-            .dir
-            .map(|dir| dir.display().to_string())
-            .ok_or_else(|| failed("the sandbox reported no working copy")),
-        CommandResult::Error { message, .. } => Err(failed(format!(
-            "the sandbox could not make the working copy: {message}"
-        ))),
-        _ => Err(failed("the sandbox answered with something else")),
-    }
-}
-
 /// Runs a trial of a template: waits for the sandbox to join, has it make
-/// and remove a working directory, and destroys it. The sandbox's status,
+/// and remove a directory, and destroys it. The sandbox's status,
 /// error and `ready_at_secs` record how it went.
 async fn run_trial(
     nodes: Arc<NodeRegistry>,
-    commands: Arc<CommandQueue>,
     tunnels: Arc<TunnelRegistry>,
     store: TeamStore,
     sandbox: Sandbox,
@@ -415,40 +221,47 @@ async fn run_trial(
     let outcome = async {
         let joined = wait_until_joined(&nodes, &tunnels, &store, &sandbox.id).await?;
         let trial_session = format!("trial-{}", sandbox.id);
-        make_working_copy(
-            &commands,
-            store.team_id(),
-            &joined.node_name,
-            NodeCommand::Start {
-                id: commands.next_id(),
-                session_id: trial_session.clone(),
-                dir: None,
-                permission: Permission::ReadWrite,
-            },
-        )
-        .await?;
-        commands.enqueue(
-            store.team_id(),
-            &joined.node_name,
-            NodeCommand::Stop {
-                id: commands.next_id(),
-                session_id: trial_session,
-            },
-            None,
-        );
+        let dir = format!("/tmp/bosun-trial-{}", sandbox.id);
+        for (op, args) in [
+            ("make_workspace", json!({ "path": dir })),
+            ("remove", json!({ "path": dir })),
+        ] {
+            let outcome = call_executor(
+                &tunnels,
+                &store,
+                &trial_session,
+                Permission::ReadWrite,
+                &joined.node_name,
+                op,
+                &args,
+            )
+            .await
+            .map_err(SetupError::Internal)?;
+            if outcome.is_error {
+                return Err(failed(format!(
+                    "the sandbox could not {}: {}",
+                    if op == "remove" {
+                        "remove a directory"
+                    } else {
+                        "make a directory"
+                    },
+                    outcome.content["error"].as_str().unwrap_or_default()
+                )));
+            }
+        }
         store
             .set_sandbox_status(&sandbox.id, SandboxStatus::Ready, None, now_secs())
             .await
             .map_err(internal)?;
-        Ok::<(), ProvisionError>(())
+        Ok::<(), SetupError>(())
     }
     .await;
     match outcome {
         Ok(()) => info!(sandbox_id = %sandbox.id, template = %sandbox.template, "trial passed"),
         Err(error) => {
             let reason = match &error {
-                ProvisionError::Failed(reason) => reason.clone(),
-                ProvisionError::Internal(error) => error.display_chain().to_string(),
+                SetupError::Failed(reason) => reason.clone(),
+                SetupError::Internal(error) => error.display_chain().to_string(),
             };
             warn!(sandbox_id = %sandbox.id, template = %sandbox.template, reason = %reason, "trial failed");
             if let Err(error) = store
@@ -470,7 +283,7 @@ async fn run_trial(
 }
 
 /// The team's templates as the model reads them.
-fn template_list(templates: &[SandboxTemplate]) -> String {
+pub(crate) fn template_list(templates: &[SandboxTemplate]) -> String {
     if templates.is_empty() {
         return "the team has no templates; a team admin adds one in Setup, Templates".into();
     }
@@ -487,26 +300,24 @@ fn template_list(templates: &[SandboxTemplate]) -> String {
 }
 
 /// Queues a destroy of sandbox `id`, unless one is queued already.
-async fn queue_destroy(store: &TeamStore, id: &str) -> Result<bool, StoreError> {
+pub(crate) async fn queue_destroy(store: &TeamStore, id: &str) -> Result<bool, StoreError> {
     store
         .queue_destroy(id, &uuid::Uuid::new_v4().to_string(), now_secs())
         .await
 }
 
-/// Queues a destroy of every sandbox of `session_id` that is not destroyed.
-/// A stop calls it; the provisioner does the work after the stop returns.
-pub async fn destroy_session_sandboxes(store: &TeamStore, session_id: &str) {
-    let sandboxes = match store.session_sandboxes(session_id).await {
+/// Queues a destroy of every sandbox of conversation `conversation_id`
+/// that is not destroyed. Stopping the root calls it; the provisioner does
+/// the work after the stop returns.
+pub async fn destroy_conversation_sandboxes(store: &TeamStore, conversation_id: &str) {
+    let sandboxes = match store.conversation_sandboxes(conversation_id).await {
         Ok(sandboxes) => sandboxes,
         Err(error) => {
-            warn!(session_id = %session_id, error = %error.display_chain(), "failed to read a stopped session's sandboxes");
+            warn!(conversation_id = %conversation_id, error = %error.display_chain(), "failed to read a stopped conversation's sandboxes");
             return;
         }
     };
     for sandbox in sandboxes {
-        if sandbox.status == SandboxStatus::Destroyed {
-            continue;
-        }
         if let Err(error) = queue_destroy(store, &sandbox.id).await {
             warn!(sandbox_id = %sandbox.id, error = %error.display_chain(), "failed to queue a sandbox's destroy");
         }
@@ -555,7 +366,7 @@ pub(crate) async fn claim_job(
     if request.node_name != node.name {
         return Err(ApiError::Unauthenticated);
     }
-    let Some(provisioner) = state.loops.provisioner() else {
+    let Some(provisioner) = state.loops.setup() else {
         return Ok(Json(ClaimJobResponse { job: None }));
     };
     let labels = state
@@ -889,7 +700,7 @@ pub(crate) async fn start_trial(
     ApiPath(path): ApiPath<TemplatePath>,
 ) -> Result<(StatusCode, Json<SandboxWithJobs>), ApiError> {
     let template = admin.store.template(&path.name).await?;
-    let Some(provisioner) = state.loops.provisioner() else {
+    let Some(provisioner) = state.loops.setup() else {
         return Err(ApiError::TrialRefused {
             detail: "this control plane runs no sandboxes".into(),
         });
@@ -902,16 +713,19 @@ pub(crate) async fn start_trial(
         &template,
         SandboxPurpose::Trial,
         &format!("trial-{trial_id}"),
+        &trial_id,
         &admin.user_id,
     )
     .await
     .map_err(|error| match error {
-        ProvisionError::Failed(detail) => ApiError::TrialRefused { detail },
-        ProvisionError::Internal(error) => ApiError::Internal(error),
+        SetupError::Failed(detail) => ApiError::TrialRefused { detail },
+        SetupError::Internal(error) => ApiError::Internal(error),
+    })?
+    .map_err(|_| ApiError::TrialRefused {
+        detail: "a trial has no conversation limit".into(),
     })?;
     tokio::spawn(run_trial(
         provisioner.nodes.clone(),
-        provisioner.commands.clone(),
         provisioner.tunnels.clone(),
         admin.store.clone(),
         sandbox.clone(),
@@ -947,11 +761,15 @@ pub(crate) async fn session_sandboxes(
     caller: Caller,
     ApiPath(path): ApiPath<IdPath<String>>,
 ) -> Result<Json<Vec<SandboxWithJobs>>, ApiError> {
-    if caller.store.get_session(&path.id).await?.is_none() {
+    let Some(session) = caller.store.get_session(&path.id).await? else {
         return Err(ApiError::SessionNotFound { id: path.id });
-    }
+    };
     let mut answer = Vec::new();
-    for sandbox in caller.store.session_sandboxes(&path.id).await? {
+    for sandbox in caller
+        .store
+        .conversation_sandboxes(session.conversation_id())
+        .await?
+    {
         let jobs = caller.store.sandbox_jobs(&sandbox.id).await?;
         answer.push(SandboxWithJobs { sandbox, jobs });
     }

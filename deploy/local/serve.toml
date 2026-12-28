@@ -29,29 +29,29 @@ description = "Leads a piece of work with the user: frames it, plans it, and coo
 [personas.architect]
 model = "opus"
 permission = "read_write"
-allowed_tools = "shell file_read file_write edit grep glob todowrite history_read webfetch skill ask clear_context"
+allowed_tools = "shell file_read file_write edit grep glob todowrite history_read webfetch skill ask clear_context provision release workspace clone remove note"
 description = "Reasoning model that writes. Spawn it where a skill asks for a subagent on a reasoning model to write a problem, specification, design, task breakdown, or ADR."
 
 [personas.builder]
 model = "sonnet"
 permission = "read_write"
-allowed_tools = "shell file_read file_write edit grep glob todowrite history_read webfetch skill ask clear_context"
+allowed_tools = "shell file_read file_write edit grep glob todowrite history_read webfetch skill ask clear_context provision release workspace clone remove note"
 description = "Implementation model. Spawn it to implement one task, or to fix review findings, in your working copy: test first, run the checks, commit."
 
 [personas.reviewer]
 model = "opus"
 permission = "read_only"
-allowed_tools = "file_read grep glob todowrite history_read webfetch skill ask"
+allowed_tools = "file_read grep glob todowrite history_read webfetch skill ask provision release workspace clone remove note"
 description = "Reasoning model that only reads. Spawn it to review an implementation, a specification, a design, or a task breakdown. It reports findings by severity and changes nothing."
 
 [personas.researcher]
 model = "sonnet"
 permission = "read_only"
-allowed_tools = "file_read grep glob todowrite history_read webfetch skill ask"
+allowed_tools = "file_read grep glob todowrite history_read webfetch skill ask provision release workspace clone remove note"
 description = "Search model that only reads. Spawn it to answer one research question from the code, the docs, and the web, with sources."
 
 [personas.designer]
 model = "sonnet"
 permission = "read_write"
-allowed_tools = "shell file_read file_write edit grep glob todowrite history_read webfetch skill ask clear_context"
+allowed_tools = "shell file_read file_write edit grep glob todowrite history_read webfetch skill ask clear_context provision release workspace clone remove note"
 description = "Design model. Spawn it to design terminal CLI and web interfaces: layout, interaction, visuals, graphing, charts, and UX writing."

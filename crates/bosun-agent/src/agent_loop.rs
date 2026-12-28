@@ -40,6 +40,7 @@ use bosun_common::session::Permission;
 use bosun_common::session::Role;
 use bosun_common::session::Session;
 use bosun_common::session::SessionState;
+use bosun_common::tool::SETUP_TOOLS;
 use bosun_common::tool::SPILL_BYTE_LIMIT;
 use bosun_common::tool::SPILL_LINE_LIMIT;
 use bosun_common::tool::ToolDelta;
@@ -67,7 +68,7 @@ use crate::adapters::Models;
 use crate::adapters::Route;
 use crate::model_url::refusal_in;
 use crate::prompt::LiveChild;
-use crate::prompt::Place;
+use crate::prompt::place_section;
 use crate::prompt::session_context;
 use crate::prompt::stamp_wake_inputs;
 use crate::prompt::system_prompt;
@@ -79,19 +80,11 @@ use crate::provider::StopReason;
 use crate::provider::StreamEvent;
 use crate::skills::RemoteResolution;
 use crate::skills::Skill;
-use crate::skills::fetch_working_skills;
-use crate::skills::read_working_skill;
 use crate::skills::referenced_paths;
 use crate::skills::resolve_remote;
-use crate::standards::WorkingCopyFacts;
-use crate::standards::fetch_repo_standards;
 
-// The session's skills, discovered once and reused across turns: the working
-// copy's through the executor and the store's advertised remote packages. The
-// system prompt advertises both; the `skill` tool resolves its name against the
-// working copy first and the remote packages second. The two sources are cached
-// apart, because they are read apart and fail apart: a node that is down must
-// not take the advertised packages down with it.
+// The session's skills are the store's advertised remote packages, read once
+// and reused across turns.
 
 /// Caps the summarizer output so a compaction stays cheap.
 const MAX_TOKENS: u32 = 2048;
@@ -291,11 +284,6 @@ pub struct SpawnChild {
     pub persona_name: String,
     pub persona: PersonaConfig,
     pub instructions: String,
-    /// The node the child starts on; `None` is the parent's own node.
-    pub node: Option<String>,
-    /// An existing directory on that node; `None` lets the node start the
-    /// child in a fresh directory under its work directory.
-    pub dir: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -307,8 +295,8 @@ pub enum SpawnError {
     Internal(#[from] anyhow::Error),
 }
 
-/// Creates a child session and starts its loop, returning the child's id
-/// once its executor is up. The control plane implements this; the loop calls
+/// Creates a child session and starts its loop, returning the child's id.
+/// The child works on its conversation's machines. The control plane implements this; the loop calls
 /// it from the `spawn` tool, so a parent delegates without running the child
 /// inside its own turn.
 pub trait ChildSpawner: Send + Sync {
@@ -319,27 +307,35 @@ pub trait ChildSpawner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<String, SpawnError>> + Send>>;
 }
 
-/// Why a `provision` call did not give the session a sandbox. `Failed` is an
-/// answer the model can act on, such as a template that does not exist.
+/// Why a setup tool's call did not do what it asked. `Failed` is an answer
+/// the model can act on, such as a template that does not exist.
 #[derive(Debug, thiserror::Error)]
-pub enum ProvisionError {
+pub enum SetupError {
     #[error("{0}")]
     Failed(String),
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }
 
-/// Gives a session with no compute a sandbox from one of its team's
-/// templates, and answers what the model is told. The control plane
-/// implements it; the loop calls it from the `provision` tool. With no
-/// template it answers the team's templates.
-pub trait SandboxProvisioner: Send + Sync {
-    fn provision(
+/// Runs the setup tools, which set up where a conversation works:
+/// `provision`, `release`, `workspace`, `clone`, `remove` and `note`. The
+/// control plane implements it; the loop calls it from those tools, and asks
+/// it which machines are lost for the list of workspaces.
+pub trait SetupTools: Send + Sync {
+    fn run(
         &self,
         store: bosun_store::team_store::TeamStore,
         session_id: String,
-        template: Option<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<String, ProvisionError>> + Send>>;
+        tool: String,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<String, SetupError>> + Send>>;
+
+    /// The machines of `machines` whose node is not up.
+    fn lost_machines(
+        &self,
+        team: &bosun_store::team_store::TeamId,
+        machines: &[String],
+    ) -> HashSet<String>;
 }
 
 pub struct LoopDeps {
@@ -372,9 +368,9 @@ pub struct LoopDeps {
     /// The control plane's shared MCP connections, for the servers the
     /// session chose. None leaves a session with the canonical tools only.
     pub mcp: Option<Arc<dyn McpConnections>>,
-    /// The control plane's sandbox provisioner. None disables the
-    /// `provision` tool, which the loop advertises only when one is attached.
-    pub provisioner: Option<Arc<dyn SandboxProvisioner>>,
+    /// The control plane's setup tools. None disables them, and the list of
+    /// the conversation's workspaces shows only what it has.
+    pub setup: Option<Arc<dyn SetupTools>>,
     /// Whether the loop appends the `[harness nudge]` message when a turn
     /// ends with prose and no tool call. The control plane passes its
     /// configured `nudge`; false makes every session on it take the
@@ -383,7 +379,7 @@ pub struct LoopDeps {
 }
 
 /// State a session's loop keeps across wakes: the todo list, the cached
-/// skill and repo-standard lists, the last completion's input-token count,
+/// remote skill list, the last completion's input-token count,
 /// the MCP servers already warned about, and `handled_through` — the newest
 /// message row id a completed turn has reacted to. It advances per completed
 /// turn: authored child events at or below it are handled and leave the
@@ -391,17 +387,8 @@ pub struct LoopDeps {
 #[derive(Default)]
 struct LoopState {
     todos: Vec<Value>,
-    /// The working copy's skills, read through the node. None until a fetch
-    /// answers: after a restart the node is not back yet, and caching that
-    /// emptiness would hide every working-copy skill for the rest of the boot.
-    working_skills: Option<Vec<Skill>>,
-    /// The store's advertised remote packages, read once. A node that is down
-    /// must not take them down with it.
+    /// The store's advertised remote packages, read once.
     remote_skills: Option<Vec<Skill>>,
-    /// The repo-standard files present at the working-copy root, fetched once
-    /// per session like the skills list. None until the first turn has
-    /// fetched; a fetch that fails caches an empty list.
-    repo_standards_cache: Option<WorkingCopyFacts>,
     /// The input-token count of the last completed completion, driving
     /// next-turn compaction. Zero until the first completion reports usage,
     /// and after a compaction consumed the headroom.
@@ -1785,14 +1772,10 @@ async fn run_turn_inner(
     // The route of every advertised MCP tool, filled below and read by the
     // dispatch to send a call back to the server that exposed it.
     let mut mcp_routes: HashMap<String, (String, String)> = HashMap::new();
-    // The two skill sources are fetched once per session and cached, so a turn
-    // does not round-trip for them. The on-demand `skill` read still goes to the
-    // executor when the model asks for a working-copy skill. They are read by
-    // the dispatch, and a resumed turn reaches the dispatch without asking the
-    // model anything, so they are fetched before the resume match.
-    // Each source is cached on its own, and only when it answers: a node that
-    // has not come back yet fails the working-copy fetch alone, and the session
-    // keeps advertising the packages the store knows about.
+    // The remote skill packages are fetched once per session and cached, so
+    // a turn does not round-trip for them. They are read by the dispatch, and
+    // a resumed turn reaches the dispatch without asking the model anything,
+    // so they are fetched before the resume match.
     if state.remote_skills.is_none() {
         match deps.store.advertised_skill_packages().await {
             Ok(packages) => {
@@ -1805,20 +1788,6 @@ async fn run_turn_inner(
             ),
         }
     }
-    // A session with no compute yet has no working copy to read: it is
-    // fetched on the first turn after the session gets a sandbox.
-    let has_compute = !session.node.is_empty();
-    if has_compute && state.working_skills.is_none() {
-        match fetch_working_skills(&*deps.tools, session_id).await {
-            Ok(skills) => state.working_skills = Some(skills),
-            Err(error) => warn!(
-                msg = "failed to fetch the session's working-copy skills; trying again on the next turn",
-                session_id = %session_id,
-                error = %error.display_chain()
-            ),
-        }
-    }
-    let working_skills: Vec<Skill> = state.working_skills.clone().unwrap_or_default();
     let remote_skills: Vec<Skill> = state.remote_skills.clone().unwrap_or_default();
     // The tool surface the session may call, and the route of every MCP tool
     // it can reach. The dispatch reads the routes — a resumed turn reaches it
@@ -1835,7 +1804,7 @@ async fn run_turn_inner(
             // list belongs to the tree owner, so children never see the tool.
             match tool.name.as_str() {
                 "spawn" => !deps.personas.is_empty() && deps.spawner.is_some(),
-                "provision" => deps.provisioner.is_some(),
+                name if SETUP_TOOLS.contains(&name) => deps.setup.is_some(),
                 "message_child" => deps.mailbox.is_some(),
                 "todowrite" => session.parent_id.is_none(),
                 _ => true,
@@ -1939,45 +1908,9 @@ async fn run_turn_inner(
             let messages = order_tool_exchange(messages);
             let messages = answer_interrupted_tool_calls(messages);
 
-            // The system prompt advertises the union of both skill sources, never
-            // deduplicated by short name: a remote package whose name collides with a
-            // working-copy skill must stay discoverable under its full address.
-            let skills: Vec<Skill> = working_skills
-                .iter()
-                .chain(remote_skills.iter())
-                .cloned()
-                .collect();
-            // The repo-standard presence list is fetched once per session and cached,
-            // like the skills list: the working copy does not change mid-session, and
-            // the files' contents are read on demand with the file tools, so only the
-            // presence notice enters the system prompt.
-            if !has_compute {
-                state.repo_standards_cache = None;
-            } else if state.repo_standards_cache.is_none() {
-                let present = fetch_repo_standards(&*deps.tools, session_id)
-                    .await
-                    .unwrap_or_else(|error| {
-                        warn!(
-                            msg = "failed to fetch repo standards from the node",
-                            session_id = %session_id,
-                            error = %error.display_chain()
-                        );
-                        WorkingCopyFacts::default()
-                    });
-                state.repo_standards_cache = Some(present);
-            }
-
             let system = system_prompt(
                 persona_system_prompt(deps, &session),
-                &Place {
-                    dir: &session.dir,
-                    node: &session.node,
-                },
-                state
-                    .repo_standards_cache
-                    .as_ref()
-                    .unwrap_or(&WorkingCopyFacts::default()),
-                &skills,
+                &remote_skills,
                 // The persona catalog is advertised only to sessions whose surface
                 // includes `spawn`: it is the list of personas they may spawn.
                 tools
@@ -1985,7 +1918,8 @@ async fn run_turn_inner(
                     .any(|tool| tool.name == "spawn")
                     .then(|| persona_catalog(deps)),
             );
-            let context = session_context(&state.todos, live);
+            let place = conversation_place_text(deps, &session).await?;
+            let context = session_context(&state.todos, live, place.as_deref());
             append_activity(
                 deps,
                 session_id,
@@ -2561,33 +2495,6 @@ async fn run_turn_inner(
                             _ => anyhow::bail!("skill not found"),
                         }
                     }
-                    if working_skills.iter().any(|skill| skill.name == skill_name) {
-                        if reference_path.is_some() {
-                            anyhow::bail!("{} has no reference chunks", skill_name);
-                        }
-                        match read_working_skill(&*deps.tools, session_id, skill_name).await {
-                            Ok(Some(markdown)) => {
-                                return Ok::<Value, anyhow::Error>(json!({ "content": markdown }));
-                            }
-                            Ok(None) => {
-                                warn!(
-                                    msg = "the node does not know a skill it listed",
-                                    session_id = %session_id,
-                                    skill = %skill_name
-                                );
-                                anyhow::bail!("skill not found");
-                            }
-                            Err(error) => {
-                                warn!(
-                                    msg = "failed to read the skill's instructions from the node",
-                                    session_id = %session_id,
-                                    skill = %skill_name,
-                                    error = %error.display_chain()
-                                );
-                                anyhow::bail!("skill not found");
-                            }
-                        }
-                    }
                     match resolve_remote(&remote_skills, skill_name) {
                         RemoteResolution::Short { address } => {
                             return load_remote_skill(deps, session_id, &address, reference_path)
@@ -2693,11 +2600,6 @@ async fn run_turn_inner(
                     let Some(spawner) = &deps.spawner else {
                         anyhow::bail!("spawn is not available");
                     };
-                    // Read the placement before the spawner is reached: a call
-                    // that names a node it cannot name must answer with an
-                    // error, never with a child somewhere else.
-                    let node = placement_arg(&args, "node")?;
-                    let dir = placement_arg(&args, "dir")?;
                     let child_id = spawner
                         .spawn(
                             deps.store.clone(),
@@ -2706,8 +2608,6 @@ async fn run_turn_inner(
                                 persona_name: persona_name.clone(),
                                 persona: persona.clone(),
                                 instructions: instructions.clone(),
-                                node,
-                                dir,
                             },
                         )
                         .await
@@ -2873,7 +2773,9 @@ async fn run_turn_inner(
             // Records a decision the session made alone, for the reader to
             // keep or change. The record lives on the control plane, so the
             // call never reaches the node and the turn continues.
-            "provision" => {
+            // The setup tools run on the control plane, which records each
+            // machine, workspace and clone the conversation sets up.
+            name_ if SETUP_TOOLS.contains(&name_) => {
                 let started = Instant::now();
                 append_activity(
                     deps,
@@ -2884,39 +2786,34 @@ async fn run_turn_inner(
                     },
                 )
                 .await?;
-                let template = args
-                    .get("template")
-                    .and_then(Value::as_str)
-                    .filter(|template| !template.is_empty())
-                    .map(str::to_string);
-                let outcome = match &deps.provisioner {
-                    Some(provisioner) => {
-                        provisioner
-                            .provision(deps.store.clone(), session_id.to_string(), template)
+                let outcome = match &deps.setup {
+                    Some(setup) => {
+                        setup
+                            .run(
+                                deps.store.clone(),
+                                session_id.to_string(),
+                                tool_name.clone(),
+                                args.clone(),
+                            )
                             .await
                     }
-                    None => Err(ProvisionError::Failed(
-                        "provision is not available on this control plane".into(),
-                    )),
+                    None => Err(SetupError::Failed(format!(
+                        "{tool_name} is not available on this control plane"
+                    ))),
                 };
                 let (content, is_error) = match outcome {
                     Ok(answer) => (json!({ "result": answer }), false),
-                    Err(ProvisionError::Failed(reason)) => (json!({ "error": reason }), true),
-                    Err(ProvisionError::Internal(error)) => {
+                    Err(SetupError::Failed(reason)) => (json!({ "error": reason }), true),
+                    Err(SetupError::Internal(error)) => {
                         warn!(
-                            msg = "provision failed",
+                            msg = "setup tool failed",
                             session_id = %session_id,
+                            tool = %tool_name,
                             error = %error.display_chain()
                         );
-                        (json!({ "error": "provision failed" }), true)
+                        (json!({ "error": format!("{tool_name} failed") }), true)
                     }
                 };
-                // The session may have moved onto its sandbox, so the next
-                // turn reads the new working copy's skills and standards.
-                if !is_error {
-                    state.working_skills = None;
-                    state.repo_standards_cache = None;
-                }
                 deps.store
                     .complete_tool_call(session_id, &id, &content, is_error)
                     .await?;
@@ -3666,30 +3563,6 @@ fn unanswered_calls(window: &[(i64, Message)]) -> Vec<Call> {
         .collect()
 }
 
-/// One `spawn` placement argument: the name the caller gave, or nothing when it
-/// gave none or left it blank. A value that is not a string is the caller's
-/// mistake and is refused: a call that asks for a node it cannot name must not
-/// place the child in the parent's own copy instead.
-fn placement_arg(args: &Value, field: &str) -> anyhow::Result<Option<String>> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => {
-            let text = text.trim();
-            Ok((!text.is_empty()).then(|| text.to_string()))
-        }
-        Some(other) => anyhow::bail!(
-            "{field} must be a string, and the call sent {}",
-            match other {
-                Value::Array(_) => "an array",
-                Value::Object(_) => "an object",
-                Value::Number(_) => "a number",
-                Value::Bool(_) => "a boolean",
-                _ => "a value of another kind",
-            }
-        ),
-    }
-}
-
 /// Whether an allowed-tools parse result (`None` = every tool) permits `name`.
 fn tool_allowed(allowed_tools: &Option<Vec<String>>, name: &str) -> bool {
     match allowed_tools {
@@ -4341,6 +4214,43 @@ fn ask_recipient_of(session: &Session) -> AskRecipient {
     } else {
         AskRecipient::User
     }
+}
+
+/// The list of the conversation's machines, workspaces and clones for the
+/// session context block, read from the store at each request. None when the
+/// control plane runs no setup tools and the conversation has nothing.
+async fn conversation_place_text(
+    deps: &LoopDeps,
+    session: &Session,
+) -> anyhow::Result<Option<String>> {
+    let conversation = session.conversation_id();
+    let place = deps.store.conversation_place(conversation).await?;
+    if deps.setup.is_none() && place.sandboxes.is_empty() && place.workspaces.is_empty() {
+        return Ok(None);
+    }
+    let names: HashMap<String, String> = deps
+        .store
+        .tree_sessions(conversation)
+        .await?
+        .into_iter()
+        .map(|member| {
+            let persona = member.persona.as_deref().unwrap_or("default");
+            let label = format!("{persona} {}", crate::prompt::short_id(&member.id));
+            (member.id, label)
+        })
+        .collect();
+    let machines: Vec<String> = place
+        .sandboxes
+        .iter()
+        .map(|sandbox| sandbox.node_name.clone())
+        .chain(place.workspaces.iter().map(|w| w.machine.clone()))
+        .collect();
+    let lost = deps
+        .setup
+        .as_ref()
+        .map(|setup| setup.lost_machines(deps.store.team_id(), &machines))
+        .unwrap_or_default();
+    Ok(Some(place_section(&place, &names, &lost)))
 }
 
 /// The session's persona prompt body, when the session names a configured
@@ -5074,7 +4984,7 @@ mod tests {
             spawner: None,
             mailbox: None,
             mcp: None,
-            provisioner: None,
+            setup: None,
             nudge: true,
         }
     }
@@ -5106,7 +5016,7 @@ mod tests {
             spawner: None,
             mailbox: None,
             mcp: None,
-            provisioner: None,
+            setup: None,
             nudge: true,
         }
     }
@@ -5153,7 +5063,7 @@ mod tests {
     ) -> LoopDeps {
         LoopDeps {
             mcp: Some(mcp),
-            provisioner: None,
+            setup: None,
             ..test_deps(store, provider, tools, sink)
         }
     }
@@ -6489,130 +6399,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skills_are_advertised_and_loadable() {
-        let store = test_store().await;
-        store
-            .create_session(&session("s-skill"), TEST_USER)
-            .await
-            .unwrap();
-
-        let markdown = "---\nname: my-skill\ndescription: Does things\n---\n\nBody text";
-        // The node's executor answers the internal skills plumbing: listing
-        // the working copy's skills and reading one skill's instructions.
-        let tools = Arc::new(
-            MockTools::new(default_outcome())
-                .serving(
-                    "skills",
-                    ToolOutcome {
-                        content: json!({ "skills": [
-                            { "name": "my-skill", "description": "Does things" }
-                        ] }),
-                        is_error: false,
-                    },
-                )
-                .serving(
-                    "skill/read",
-                    ToolOutcome {
-                        content: json!({ "content": markdown }),
-                        is_error: false,
-                    },
-                ),
-        );
-
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("call-1".into()),
-                    name: Some("skill".into()),
-                    args_delta: r#"{"name":"my-skill"}"#.into(),
-                },
-                stop(2, 1),
-            ],
-            vec![StreamEvent::TextDelta("loaded".into()), stop(1, 1)],
-        ]));
-        let deps = Arc::new(test_deps(
-            &store,
-            provider.clone(),
-            tools.clone(),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-        ));
-        let handle = spawn_loop("s-skill".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the session to wait for input", || {
-            let store = store.clone();
-            async move {
-                let stored = store.get_session("s-skill").await.unwrap().unwrap();
-                stored.state == SessionState::WaitingForInput
-            }
-        })
-        .await;
-
-        let calls = provider.captured_calls();
-        assert_eq!(calls.len(), 2, "the skill result starts a second turn");
-        assert!(
-            calls[0].tools.iter().any(|tool| tool.name == "skill"),
-            "the skill tool is advertised"
-        );
-        assert!(
-            calls[0].system.contains("my-skill"),
-            "the system prompt advertises the skill name"
-        );
-        assert!(
-            calls[0].system.contains("Does things"),
-            "the system prompt carries the skill description"
-        );
-
-        let messages = store.messages("s-skill", false).await.unwrap();
-        let result = messages
-            .iter()
-            .find(|(_, message)| {
-                matches!(&message.block, Block::ToolResult { name, .. } if name == "skill")
-            })
-            .expect("a skill result is recorded");
-        assert_eq!(result.1.role, Role::User);
-        let (id, name, is_error, content) = match &result.1.block {
-            Block::ToolResult {
-                id,
-                name,
-                is_error,
-                content,
-            } => (id, name, is_error, content),
-            _ => unreachable!(),
-        };
-        assert_eq!(id.as_str(), "call-1");
-        assert_eq!(name.as_str(), "skill");
-        assert!(!is_error);
-        assert_eq!(content, &json!({ "content": markdown }));
-
-        let tool_calls = store.tool_calls("s-skill").await.unwrap();
-        assert_eq!(tool_calls.len(), 1);
-        assert_eq!(tool_calls[0].call_id, "call-1");
-        assert_eq!(tool_calls[0].name, "skill");
-        assert_eq!(tool_calls[0].result, Some(json!({ "content": markdown })));
-        assert!(!tool_calls[0].is_error);
-
-        // The loop listed the working copy's skills through the executor once,
-        // cached for the second turn, and read the skill the model asked for.
-        let calls = tools.calls.lock().unwrap();
-        assert_eq!(
-            calls.iter().filter(|call| call.name == "skills").count(),
-            1,
-            "the skills list is fetched once per session, not per turn"
-        );
-        let read_calls: Vec<&CapturedToolCall> = calls
-            .iter()
-            .filter(|call| call.name == "skill/read")
-            .collect();
-        assert_eq!(read_calls.len(), 1);
-        assert_eq!(read_calls[0].args, json!({ "name": "my-skill" }));
-
-        handle.stop();
-    }
-
-    #[tokio::test]
     async fn an_unknown_skill_reports_an_error_result() {
         let store = test_store().await;
         store
@@ -6999,8 +6785,8 @@ mod tests {
             );
             assert_eq!(
                 calls.iter().filter(|call| call.name == "skills").count(),
-                1,
-                "the skill sources are fetched once per session, not per turn"
+                0,
+                "skills come from the store, never from a machine"
             );
         }
 
@@ -7132,89 +6918,15 @@ mod tests {
             );
         }
 
-        // The skills round trip went to the executor once across both turns:
-        // the second turn's advertisement came from the per-session cache,
-        // which also holds the store's remote packages.
+        // Skills come from the store, never from a machine.
         let tool_calls = tools.calls.lock().unwrap();
         assert_eq!(
             tool_calls
                 .iter()
                 .filter(|call| call.name == "skills")
                 .count(),
-            1,
-            "the skill sources are fetched once per session, not per turn"
-        );
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn a_remote_package_colliding_with_a_working_copy_skill_is_still_advertised() {
-        let store = test_store().await;
-        store
-            .create_session(&session("s-checkout-collision"), TEST_USER)
-            .await
-            .unwrap();
-        seed_remote_package(&store).await;
-
-        // The node lists a working-copy `checkout` skill; the store
-        // advertises a remote `checkout` package with the same short name.
-        // The system prompt must carry both, each under its own provenance.
-        let tools = Arc::new(MockTools::new(default_outcome()).serving(
-            "skills",
-            ToolOutcome {
-                content: json!({ "skills": [
-                        {
-                            "name": "checkout",
-                            "description": "checks out a ref from the working tree",
-                        }
-                    ] }),
-                is_error: false,
-            },
-        ));
-        let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::TextDelta("turn one".into()),
-            StreamEvent::Stop {
-                input_tokens: 1,
-                cached_input_tokens: None,
-                output_tokens: 1,
-                stop_reason: StopReason::StopResponse,
-            },
-        ]]));
-        let deps = Arc::new(test_deps(
-            &store,
-            provider.clone(),
-            tools.clone(),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-        ));
-        let handle = spawn_loop("s-checkout-collision".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the turn to run", {
-            let provider = provider.clone();
-            move || {
-                let provider = provider.clone();
-                async move { provider.captured_calls().len() == 1 }
-            }
-        })
-        .await;
-
-        let calls = provider.captured_calls();
-        assert_eq!(calls.len(), 1);
-        assert!(
-            calls[0]
-                .system
-                .contains("- checkout (working copy): checks out a ref from the working tree"),
-            "the system prompt advertises the working-copy skill: {}",
-            calls[0].system
-        );
-        assert!(
-            calls[0].system.contains(
-                "- checkout (github.com/owner/acme/tools/skills/checkout): does checkout"
-            ),
-            "the system prompt also advertises the colliding remote package with its address: {}",
-            calls[0].system
+            0,
+            "skills come from the store, never from a machine"
         );
 
         handle.stop();
@@ -7298,229 +7010,6 @@ mod tests {
                 .contains("- checkout (github.com/corp/tools/skills/checkout): corporate checkout"),
             "the system prompt also advertises the colliding package from the other repo: {}",
             calls[0].system
-        );
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn repo_standards_notice_is_fetched_once_per_session_and_cached() {
-        let store = test_store().await;
-        store
-            .create_session(&session("s-standards"), TEST_USER)
-            .await
-            .unwrap();
-
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("call-1".into()),
-                    name: Some("shell".into()),
-                    args_delta: r#"{"command":"cargo test"}"#.into(),
-                },
-                stop(2, 1),
-            ],
-            vec![StreamEvent::TextDelta("tests pass".into()), stop(1, 1)],
-        ]));
-        let tools = Arc::new(MockTools::new(default_outcome()).serving(
-            "repo_standards",
-            ToolOutcome {
-                content: json!({ "present": ["AGENTS.md", "CLAUDE.md"] }),
-                is_error: false,
-            },
-        ));
-        let deps = Arc::new(test_deps(
-            &store,
-            provider.clone(),
-            tools.clone(),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-        ));
-        let handle = spawn_loop("s-standards".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the session to wait for input", || {
-            let store = store.clone();
-            async move {
-                let stored = store.get_session("s-standards").await.unwrap().unwrap();
-                stored.state == SessionState::WaitingForInput
-            }
-        })
-        .await;
-
-        let calls = provider.captured_calls();
-        assert_eq!(calls.len(), 2, "the shell result starts a second turn");
-        for call in &calls {
-            assert!(
-                call.system
-                    .contains("Repo standards present: AGENTS.md, CLAUDE.md"),
-                "every turn's system prompt carries the presence notice"
-            );
-        }
-
-        // The presence fetch went to the executor once across both turns; the
-        // second turn composes its notice from the cache.
-        {
-            let tool_calls = tools.calls.lock().unwrap();
-            assert_eq!(
-                tool_calls
-                    .iter()
-                    .filter(|call| call.name == "repo_standards")
-                    .count(),
-                1,
-                "the repo-standards presence is fetched once per session, not per turn"
-            );
-        }
-
-        // The notice lives only in the ephemeral system prompt: no stored
-        // message or tool record names the files or the notice.
-        let messages = store.messages("s-standards", false).await.unwrap();
-        for (_, message) in &messages {
-            let text = serde_json::to_string(&message.block).unwrap();
-            assert!(
-                !text.contains("Repo standards"),
-                "a stored message carries the presence notice: {text}"
-            );
-            assert!(
-                !text.contains("AGENTS.md") && !text.contains("CLAUDE.md"),
-                "a stored message names a repo-standard file: {text}"
-            );
-        }
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn repo_standards_notice_reaches_child_sessions() {
-        let store = test_store().await;
-        store
-            .create_session(&session("s-parent"), TEST_USER)
-            .await
-            .unwrap();
-        store
-            .create_session(&child_session_of("s-child", "s-parent"), TEST_USER)
-            .await
-            .unwrap();
-
-        // A child runs on the parent's working copy, so its own first turn
-        // fetches the same presence list for its own system prompt.
-        let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::TextDelta("child report".into()),
-            stop(1, 1),
-        ]]));
-        let tools = Arc::new(MockTools::new(default_outcome()).serving(
-            "repo_standards",
-            ToolOutcome {
-                content: json!({ "present": ["CLAUDE.md"] }),
-                is_error: false,
-            },
-        ));
-        let deps = Arc::new(test_deps(
-            &store,
-            provider.clone(),
-            tools.clone(),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-        ));
-        let handle = spawn_loop("s-child".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the child to stop", || {
-            let store = store.clone();
-            async move {
-                let stored = store.get_session("s-child").await.unwrap().unwrap();
-                stored.state == SessionState::Stopped
-            }
-        })
-        .await;
-
-        let calls = provider.captured_calls();
-        assert_eq!(calls.len(), 1);
-        assert!(
-            calls[0]
-                .system
-                .contains("Repo standards present: CLAUDE.md"),
-            "the child's system prompt carries the presence notice"
-        );
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn a_failed_repo_standards_fetch_degrades_to_no_notice_without_crashing() {
-        let store = test_store().await;
-        store
-            .create_session(&session("s-standards-down"), TEST_USER)
-            .await
-            .unwrap();
-
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("call-1".into()),
-                    name: Some("shell".into()),
-                    args_delta: r#"{"command":"true"}"#.into(),
-                },
-                stop(2, 1),
-            ],
-            vec![StreamEvent::TextDelta("done".into()), stop(1, 1)],
-        ]));
-        // The node does not answer the presence call: the fetch retries its
-        // bounded attempts, then the session runs without a notice.
-        let tools = Arc::new(MockTools::new(default_outcome()).serving(
-            "repo_standards",
-            ToolOutcome {
-                content: json!({ "error": "the node has no live tunnel" }),
-                is_error: true,
-            },
-        ));
-        let deps = Arc::new(test_deps(
-            &store,
-            provider.clone(),
-            tools.clone(),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-        ));
-        let handle = spawn_loop("s-standards-down".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for(
-            "the session to wait for input despite the failed fetch",
-            || {
-                let store = store.clone();
-                async move {
-                    let stored = store
-                        .get_session("s-standards-down")
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    stored.state == SessionState::WaitingForInput
-                }
-            },
-        )
-        .await;
-
-        let calls = provider.captured_calls();
-        assert_eq!(calls.len(), 2);
-        for call in &calls {
-            assert!(
-                !call.system.contains("Repo standards present"),
-                "a failed fetch must not leave a presence notice in the system prompt"
-            );
-        }
-
-        // The failed fetch gave up after its bounded retries on the first
-        // turn and cached the empty result: the second turn fetched nothing.
-        let tool_calls = tools.calls.lock().unwrap();
-        assert_eq!(
-            tool_calls
-                .iter()
-                .filter(|call| call.name == "repo_standards")
-                .count(),
-            4,
-            "the presence fetch retries its bounded attempts, once per session"
         );
 
         handle.stop();
@@ -8904,10 +8393,7 @@ mod tests {
         let calls = provider.captured_calls();
         assert_eq!(
             calls[0].system,
-            format!(
-                "{}\n\nWorking directory: /work on node node-1.",
-                crate::prompt::HARNESS_CONTRACT
-            ),
+            crate::prompt::HARNESS_CONTRACT,
             "a persona without a prompt file adds no role text"
         );
 
@@ -12286,197 +11772,6 @@ mod tests {
         assert_eq!(tool_calls[0].name, "spawn");
         assert_eq!(tool_calls[0].result, Some(json!({ "child_id": "child-4" })));
         assert!(!tool_calls[0].is_error);
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn a_spawn_carries_the_node_and_directory_the_caller_named() {
-        let store = test_store().await;
-        store
-            .create_session(&session("parent-6"), TEST_USER)
-            .await
-            .unwrap();
-
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("call-1".into()),
-                    name: Some("spawn".into()),
-                    args_delta: r#"{"persona":"coder","instructions":"review the diff","node":"n2","dir":"/work/other"}"#.into(),
-                },
-                stop(3, 2),
-            ],
-            vec![
-                StreamEvent::TextDelta("spawned, continuing".into()),
-                stop(1, 1),
-            ],
-        ]));
-        let spawner = Arc::new(FakeSpawner::ok("child-6"));
-        let deps = Arc::new(test_deps_with_spawner(
-            &store,
-            provider.clone(),
-            Arc::new(MockTools::new(default_outcome())),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-            HashMap::from([(
-                "coder".to_string(),
-                persona("mock-model", Permission::ReadWrite),
-            )]),
-            HashMap::from([(
-                "mock-model".to_string(),
-                provider.clone() as Arc<dyn Provider>,
-            )]),
-            spawner.clone(),
-        ));
-        let handle = spawn_loop("parent-6".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the parent's turn to continue past the spawn", {
-            let provider = provider.clone();
-            move || {
-                let provider = provider.clone();
-                async move { provider.captured_calls().len() == 2 }
-            }
-        })
-        .await;
-
-        let requests = spawner.requested();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].node.as_deref(), Some("n2"));
-        assert_eq!(requests[0].dir.as_deref(), Some("/work/other"));
-        assert_eq!(
-            requests[0].parent.id, "parent-6",
-            "a child on another node is still the caller's child"
-        );
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn a_blank_placement_argument_counts_as_absent() {
-        let store = test_store().await;
-        store
-            .create_session(&session("parent-7"), TEST_USER)
-            .await
-            .unwrap();
-
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("call-1".into()),
-                    name: Some("spawn".into()),
-                    args_delta: r#"{"persona":"coder","instructions":"review the diff","node":"  ","dir":""}"#.into(),
-                },
-                stop(3, 2),
-            ],
-            vec![
-                StreamEvent::TextDelta("spawned, continuing".into()),
-                stop(1, 1),
-            ],
-        ]));
-        let spawner = Arc::new(FakeSpawner::ok("child-7"));
-        let deps = Arc::new(test_deps_with_spawner(
-            &store,
-            provider.clone(),
-            Arc::new(MockTools::new(default_outcome())),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-            HashMap::from([(
-                "coder".to_string(),
-                persona("mock-model", Permission::ReadWrite),
-            )]),
-            HashMap::from([(
-                "mock-model".to_string(),
-                provider.clone() as Arc<dyn Provider>,
-            )]),
-            spawner.clone(),
-        ));
-        let handle = spawn_loop("parent-7".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the parent's turn to continue past the spawn", {
-            let provider = provider.clone();
-            move || {
-                let provider = provider.clone();
-                async move { provider.captured_calls().len() == 2 }
-            }
-        })
-        .await;
-
-        let requests = spawner.requested();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].node, None,
-            "a placement the caller left blank keeps the parent's node"
-        );
-        assert_eq!(requests[0].dir, None);
-
-        handle.stop();
-    }
-
-    #[tokio::test]
-    async fn a_placement_that_is_not_a_string_is_a_tool_error() {
-        let store = test_store().await;
-        store
-            .create_session(&session("parent-8"), TEST_USER)
-            .await
-            .unwrap();
-
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("call-1".into()),
-                    name: Some("spawn".into()),
-                    args_delta: r#"{"persona":"coder","instructions":"review the diff","node":5}"#
-                        .into(),
-                },
-                stop(3, 2),
-            ],
-            vec![StreamEvent::TextDelta("carrying on".into()), stop(1, 1)],
-        ]));
-        let spawner = Arc::new(FakeSpawner::ok("child-8"));
-        let deps = Arc::new(test_deps_with_spawner(
-            &store,
-            provider.clone(),
-            Arc::new(MockTools::new(default_outcome())),
-            Arc::new(CollectSink(Arc::new(Mutex::new(Vec::new())))),
-            HashMap::from([(
-                "coder".to_string(),
-                persona("mock-model", Permission::ReadWrite),
-            )]),
-            HashMap::from([(
-                "mock-model".to_string(),
-                provider.clone() as Arc<dyn Provider>,
-            )]),
-            spawner.clone(),
-        ));
-        let handle = spawn_loop("parent-8".into(), deps);
-
-        handle.send(LoopEvent::Wake);
-
-        wait_for("the parent's turn to continue past the refused call", {
-            let provider = provider.clone();
-            move || {
-                let provider = provider.clone();
-                async move { provider.captured_calls().len() == 2 }
-            }
-        })
-        .await;
-
-        let result = recorded_result(&store, "parent-8", "call-1").await;
-        assert_eq!(
-            result,
-            json!({ "error": "node must be a string, and the call sent a number" }),
-            "a node the caller cannot name is an error, never a child in the parent's own copy"
-        );
-        assert!(
-            spawner.requested().is_empty(),
-            "no child starts from a call whose placement could not be read"
-        );
 
         handle.stop();
     }

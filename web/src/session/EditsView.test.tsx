@@ -13,13 +13,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   BranchPullRequest,
   ChangedFile,
+  ConversationPlaceView,
   FileDiff,
   SessionChanges,
 } from "../api/types";
 import { useChanges } from "../data/queries";
 import { PlatformContext } from "../platform/context";
 import { json, stubFetch, type Call } from "../testing/fakeFetch";
-import { testAccount, member, testPlatform } from "../testing/fixtures";
+import {
+  cloneOf,
+  member,
+  placeWith,
+  testAccount,
+  testPlatform,
+} from "../testing/fixtures";
 import { EditsView, FileEdit } from "./EditsView";
 
 const changes: SessionChanges = {
@@ -116,21 +123,22 @@ function answer(
   };
 }
 
-function ReadChanges() {
+function ReadChanges({ place }: { place?: ConversationPlaceView }) {
   return (
     <EditsView
       root={member("root", { summary: "Add retry with backoff" })}
       changes={useChanges("root")}
+      place={place}
     />
   );
 }
 
-function renderView() {
+function renderView(place?: ConversationPlaceView) {
   render(
     <PlatformContext value={testPlatform}>
       <AccountContext value={testAccount}>
         <MemoryRouter>
-          <ReadChanges />
+          <ReadChanges place={place} />
         </MemoryRouter>
       </AccountContext>
     </PlatformContext>,
@@ -359,5 +367,72 @@ describe("EditsView", () => {
     const committed = within(details).getByText("match beat {");
     expect(committed.parentElement?.textContent).not.toContain("not committed");
     expect(within(details).getByText("Not committed yet")).toBeTruthy();
+  });
+
+  it("reads one clone at a time and names it in every request", async () => {
+    const calls = stubFetch((call) => {
+      const clone = new URLSearchParams(call.search).get("clone");
+      if (call.path === "/sessions/root/changes") {
+        return json({ ...changes, branch: `branch-of-${clone}` });
+      }
+      return answer(pullRequest)(call);
+    });
+    renderView(placeWith([cloneOf("c1", "bosun"), cloneOf("c2", "docs")]));
+
+    const clones = screen.getByRole("group", { name: "Clones" });
+    expect(
+      within(clones)
+        .getByRole("button", { name: "bosun" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(await screen.findByText("branch-of-c1")).toBeTruthy();
+
+    fireEvent.click(within(clones).getByRole("button", { name: "docs" }));
+    expect(await screen.findByText("branch-of-c2")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Push" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "POST",
+        path: "/sessions/root/push",
+        search: "?clone=c2",
+      }),
+    );
+
+    const details = (await screen.findByText("node/health.rs")).closest(
+      "details",
+    ) as HTMLDetailsElement;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "GET",
+        path: "/sessions/root/changes/diff",
+        search: "?path=node%2Fhealth.rs&clone=c2",
+      }),
+    );
+
+    // The shared read names no clone; every read of the view does.
+    const own = calls.filter(
+      (call) =>
+        call.path !== "/sessions/root/changes" || call.search !== undefined,
+    );
+    expect(own.every((call) => call.search?.includes("clone=") === true)).toBe(
+      true,
+    );
+  });
+
+  it("names no clone when the conversation has one", async () => {
+    const calls = stubFetch(answer(pullRequest));
+    renderView(placeWith([cloneOf("c1", "bosun")]));
+
+    expect(await screen.findByText("fix/heartbeat-retry")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Clones" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Push" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        method: "POST",
+        path: "/sessions/root/push",
+      }),
+    );
   });
 });

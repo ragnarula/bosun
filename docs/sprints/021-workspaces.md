@@ -4,7 +4,7 @@ A person starts a conversation with a goal only. The agents provision sandboxes,
 
 The requirements are in `docs/prds/workspaces.md`. This plan is one design for them.
 
-Status: **planned**.
+Status: **complete**.
 
 ## Confirmed decisions
 
@@ -78,7 +78,7 @@ A conversation with none says: `This conversation has no machines yet.`
 
 ### Phase 1 — Store
 
-- [ ] **S1 — Machines, workspaces and clones in the store**
+- [x] **S1 — Machines, workspaces and clones in the store**
 
 As an agent, I want the conversation's machines, workspaces and clones recorded, so every agent and the person see the same place, and a restart keeps it.
 
@@ -88,7 +88,7 @@ As an agent, I want the conversation's machines, workspaces and clones recorded,
 - Store functions: `conversation_place(conversation_id)` returns machines, workspaces and clones in one read; `create_workspace`, `create_clone`, `remove_workspace`, `remove_clone`, `set_workspace_note`.
 - Tests: the place of one conversation never shows another's; two teams cannot see each other's rows; the unique keys refuse a second workspace at one path and a second clone with one name.
 
-- [ ] **S2 — At most 3 sandboxes per conversation**
+- [x] **S2 — At most 3 sandboxes per conversation**
 
 As a team, I want a conversation to have at most 3 sandboxes at once, so one conversation cannot run up the team's compute.
 
@@ -96,7 +96,7 @@ As a team, I want a conversation to have at most 3 sandboxes at once, so one con
 - The refusal names each sandbox and the agent that made it.
 - Tests: a fourth is refused; after a release, a new one is allowed; two calls at once cannot pass the limit.
 
-- [ ] **S3 — Old sessions converted**
+- [x] **S3 — Old sessions converted**
 
 As a person with sessions running today, I want them to keep working, so the change does not end my work.
 
@@ -106,7 +106,7 @@ As a person with sessions running today, I want them to keep working, so the cha
 
 ### Phase 2 — Node and executor
 
-- [ ] **S4 — One executor per session per machine**
+- [x] **S4 — One executor per session per machine**
 
 As an agent, I want my calls on one machine to run in one executor that serves any path there, so I can work in several workspaces on it.
 
@@ -116,7 +116,7 @@ As an agent, I want my calls on one machine to run in one executor that serves a
 - The node restores an executor per session after a restart, as now, with its root.
 - Tests: absolute paths inside and outside the roots; a symlink out of a browse root is refused; two directories on one machine in one executor.
 
-- [ ] **S5 — Workspaces, clones and removal on the node**
+- [x] **S5 — Workspaces, clones and removal on the node**
 
 As an agent, I want the node to make workspaces and clones where I say, so the work has a place.
 
@@ -126,7 +126,7 @@ As an agent, I want the node to make workspaces and clones where I say, so the w
 
 ### Phase 3 — Control plane
 
-- [ ] **S6 — Tool calls go to the machine they name**
+- [x] **S6 — Tool calls go to the machine they name**
 
 As an agent, I want each call to run on the machine it names, so I can work on several machines in one turn.
 
@@ -135,7 +135,7 @@ As an agent, I want each call to run on the machine it names, so I can work on s
 - `call_tool` no longer reads `sessions.node`.
 - Tests: two calls to two machines in one turn; a call to another conversation's sandbox is refused; a call naming no machine.
 
-- [ ] **S7 — The setup tools**
+- [x] **S7 — The setup tools**
 
 As an agent, I want to provision, release, make workspaces, clone, remove and write notes, so I set up what the work needs.
 
@@ -145,7 +145,7 @@ As an agent, I want to provision, release, make workspaces, clone, remove and wr
 - Each tool records the row with the calling session as `created_by`, and appends an event to the conversation's history, so the person sees who set up or removed what, and when (PRD R21).
 - Tests: each tool's success and refusal; `clone` with and without `GITHUB_TOKEN` on a sandbox; `release` forgets the machine's workspaces.
 
-- [ ] **S8 — Spawn without placement**
+- [x] **S8 — Spawn without placement**
 
 As an agent, I want to hand work to another agent, which sees the same list, so it can pick up a workspace or make its own.
 
@@ -155,7 +155,7 @@ As an agent, I want to hand work to another agent, which sees the same list, so 
 
 ### Phase 4 — What the model sees
 
-- [ ] **S9 — Tool schemas name the machine and the path**
+- [x] **S9 — Tool schemas name the machine and the path**
 
 As an agent, I want each tool to say it needs a machine and an absolute path, so I call it right the first time.
 
@@ -164,7 +164,7 @@ As an agent, I want each tool to say it needs a machine and an absolute path, so
 - `provision`, `workspace`, `clone`, `remove`, `release` and `note` are kept for read-only sessions. Every persona in `deploy/local/` and in egadd's `serve.v0.10.toml` lists them.
 - Tests: every machine tool requires `machine`; a read-only session's tools include the setup tools and exclude `shell`, `file_write` and `edit`.
 
-- [ ] **S10 — The list late in every request**
+- [x] **S10 — The list late in every request**
 
 As an agent, I want to see the conversation's machines, workspaces and clones with their notes, so I know where the work is and why.
 
@@ -174,7 +174,7 @@ As an agent, I want to see the conversation's machines, workspaces and clones wi
 
 ### Phase 5 — API and front end
 
-- [ ] **S11 — Starting with a goal only**
+- [x] **S11 — Starting with a goal only**
 
 As a person, I want to start a conversation with a goal only, so I do not choose where the work happens.
 
@@ -182,7 +182,7 @@ As a person, I want to start a conversation with a goal only, so I do not choose
 - The start box keeps the goal, the agent and the MCP servers. The Source and Machine choices and the folder browser go, with their tests and stored choices.
 - Tests: a create with neither; a create with both makes the rows; the start box sends only the goal, agent and servers.
 
-- [ ] **S12 — The conversation's workspaces on its screen**
+- [x] **S12 — The conversation's workspaces on its screen**
 
 As a person, I want to see the conversation's machines, workspaces and clones, so I know where the agents are working and why.
 
@@ -190,7 +190,7 @@ As a person, I want to see the conversation's machines, workspaces and clones, s
 - The "Sandboxes" panel and the "No machine yet" header text are replaced by it.
 - Tests: the hierarchy renders; give back calls `release`; a conversation with nothing shows that.
 
-- [ ] **S13 — Edits per clone**
+- [x] **S13 — Edits per clone**
 
 As a person, I want to review, push and open a pull request for each clone, so work across repositories can be reviewed.
 
@@ -200,7 +200,7 @@ As a person, I want to review, push and open a pull request for each clone, so w
 
 ### Phase 6 — Lifecycle and checks
 
-- [ ] **S14 — Ending, restarting and losing machines**
+- [x] **S14 — Ending, restarting and losing machines**
 
 As a team, I want a conversation's sandboxes gone when it ends, and everything kept across restarts.
 
@@ -208,18 +208,26 @@ As a team, I want a conversation's sandboxes gone when it ends, and everything k
 - A restart keeps every row and every executor. A sandbox whose node is gone shows as lost in the list and on the screen, and calls to it say so.
 - Tests: stop with two sandboxes; a restart of the control plane mid-conversation; a lost sandbox in the list.
 
-- [ ] **S15 — End-to-end proof**
+- [x] **S15 — End-to-end proof**
 
 As the team, I want the whole experience proved on real machines.
 
 - An ignored e2e test, as `cmd/bosun/tests/sandbox_e2e.rs`, with a scripted model: a session with a goal only provisions two sandboxes, makes a workspace on each, clones two repositories into one, spawns a child that edits one clone, sees the list in the child's request, and stops; both sandboxes are destroyed.
 - Run it with the Docker template and with egadd's lanyard-vm template.
 
-- [ ] **S16 — Records**
+- [x] **S16 — Records**
 
 - An ADR for workspaces, which supersedes the one-directory parts of `2026-08-30-executor-per-session.md` and `2026-12-27-sandboxes-from-templates.md`, and notes in each.
 - `docs/developer/config.md` and `CLAUDE.md` describe the new start, tools and list.
 - `docs/prds/workspaces.md` gains a "First version" section, as the sandbox PRD has.
+
+## Changes from the plan
+
+- **S7.** A setup tool's call and result are in the agent's transcript, which the person reads; no separate history event is written.
+- **S6.** A call to a persistent machine needs a workspace of the conversation on it. The `workspace` tool checks that the person named the machine.
+- **S9.** The node learns it is a sandbox from its enrolment answer, kept as the file `sandbox` in its work directory. The node's `Start` command is gone: a session's first call on a machine starts its executor, and a decision's chat reads a copy of its maker's workspace rows.
+- **S13.** The Edits routes take the clone as the query parameter `clone`, on the routes that exist, instead of a `clones/{clone}` part of the path.
+- **S15.** The test ran with the Docker template. The lanyard-vm template is checked on egadd with a trial after the release.
 
 ## Out of scope
 

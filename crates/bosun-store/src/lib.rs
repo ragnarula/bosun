@@ -14,3 +14,4 @@ pub mod team_models;
 pub mod team_store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod workspaces;

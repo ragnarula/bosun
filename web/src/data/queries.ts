@@ -3,10 +3,10 @@ import type {
   ApiTokenSummary,
   BranchPullRequest,
   ConnectionInfo,
+  ConversationPlaceView,
   McpServer,
   NodeHealth,
   PersonaSummary,
-  SandboxWithJobs,
   SecretInfo,
   SessionChanges,
   SinceYouLeft,
@@ -28,8 +28,9 @@ const SINCE_INTERVAL_MS = 30_000;
 // four GitHub requests.
 const CHANGES_INTERVAL_MS = 15_000;
 const PULL_REQUEST_INTERVAL_MS = 60_000;
-// A sandbox takes from seconds to minutes to provision.
-const SANDBOXES_INTERVAL_MS = 10_000;
+// The agents set up machines, workspaces and clones as they work, and a
+// sandbox takes from seconds to minutes to provision.
+const PLACE_INTERVAL_MS = 10_000;
 const SEARCH_DELAY_MS = 250;
 
 export function useTrees() {
@@ -155,43 +156,50 @@ export function useConnections() {
   );
 }
 
-/** Session `id`'s changes, from the control plane's last read of its working
- * copy. An `id` of `null` loads nothing. */
-export function useChanges(id: string | null) {
+/** The query that names clone `clone` of a conversation, or none. */
+export function cloneQuery(clone: string | undefined): string {
+  return clone === undefined ? "" : `?clone=${encodeURIComponent(clone)}`;
+}
+
+/** Session `id`'s changes in clone `clone` of its conversation, from the
+ * control plane's last read of it. Without a clone the conversation's only
+ * clone is read. An `id` of `null` loads nothing. */
+export function useChanges(id: string | null, clone?: string) {
   const api = useApi();
   return usePoll(
-    id === null ? null : `changes:${id}`,
+    id === null ? null : `changes:${id}:${clone ?? ""}`,
     () =>
       api.get<SessionChanges>(
-        `/sessions/${encodeURIComponent(id ?? "")}/changes`,
+        `/sessions/${encodeURIComponent(id ?? "")}/changes${cloneQuery(clone)}`,
       ),
     CHANGES_INTERVAL_MS,
   );
 }
 
-/** The pull request of session `id`'s branch, or why it cannot be read. */
-export function usePullRequest(id: string) {
+/** The pull request of the branch of clone `clone` of session `id`'s
+ * conversation, or why it cannot be read. */
+export function usePullRequest(id: string, clone?: string) {
   const api = useApi();
   return usePoll(
-    `pull-request:${id}`,
+    `pull-request:${id}:${clone ?? ""}`,
     () =>
       api.get<BranchPullRequest>(
-        `/sessions/${encodeURIComponent(id)}/pull-request`,
+        `/sessions/${encodeURIComponent(id)}/pull-request${cloneQuery(clone)}`,
       ),
     PULL_REQUEST_INTERVAL_MS,
   );
 }
 
-/** Session `id`'s sandboxes, the newest first. An `id` of `null` loads
- * nothing. */
-export function useSandboxes(id: string | null) {
+/** The machines, workspaces and clones of session `id`'s conversation. An
+ * `id` of `null` loads nothing. */
+export function usePlace(id: string | null) {
   const api = useApi();
   return usePoll(
-    id === null ? null : `sandboxes:${id}`,
+    id === null ? null : `place:${id}`,
     () =>
-      api.get<SandboxWithJobs[]>(
-        `/sessions/${encodeURIComponent(id ?? "")}/sandboxes`,
+      api.get<ConversationPlaceView>(
+        `/sessions/${encodeURIComponent(id ?? "")}/place`,
       ),
-    SANDBOXES_INTERVAL_MS,
+    PLACE_INTERVAL_MS,
   );
 }

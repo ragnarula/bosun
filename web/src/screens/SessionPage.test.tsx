@@ -19,6 +19,7 @@ import {
   testAccount,
   changedFile,
   decision,
+  emptyPlace,
   member,
   noDecisions,
   sessionChanges,
@@ -149,6 +150,9 @@ beforeEach(() => {
         /^\/api\/v1(\/teams\/team-1)?/,
         "",
       );
+      // The screen reads the conversation's place on a timer, apart from
+      // what the reader does.
+      if (path === "/sessions/root/place") return Response.json(emptyPlace);
       calls.push({
         method: init.method ?? "GET",
         path,
@@ -213,7 +217,7 @@ describe("SessionPage", () => {
     expect(link.getAttribute("href")).toBe("/t/team-1/work/s/root/decisions");
   });
 
-  it("says when the session has no machine yet", () => {
+  it("says when the conversation has no machines yet", async () => {
     renderPage(
       "root",
       crewOf({
@@ -222,7 +226,7 @@ describe("SessionPage", () => {
     );
 
     expect(
-      within(screen.getByRole("banner")).getByText("No machine yet"),
+      await screen.findByText(/^No machines yet\. .* Sandboxes: 0 of 3$/),
     ).toBeTruthy();
   });
 

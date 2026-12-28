@@ -79,6 +79,11 @@ pub async fn join(
         return Ok(Join::AlreadyEnrolled);
     }
     let enrolled = enrol(client, cp_url, token, node_name).await?;
+    if enrolled.sandbox {
+        let marker = token_path.with_file_name(crate::manager::SANDBOX_MARKER_FILE);
+        std::fs::write(&marker, "")
+            .with_context(|| format!("failed to write {}", marker.display()))?;
+    }
     write_node_token(token_path, &enrolled.node_token)?;
     Ok(Join::Enrolled {
         team_id: enrolled.team_id,
@@ -169,6 +174,7 @@ mod tests {
             Json(EnrolResponse {
                 node_token: "node-token-1".into(),
                 team_id: "team-a".into(),
+                sandbox: false,
             })
             .into_response()
         }

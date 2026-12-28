@@ -139,6 +139,8 @@ pub fn client_api_schema() -> Value {
     generator.subschema_for::<TemplateVersions>();
     generator.subschema_for::<TemplateSummary>();
     generator.subschema_for::<SandboxWithJobs>();
+    generator.subschema_for::<bosun_common::types::ConversationPlaceView>();
+    generator.subschema_for::<bosun_common::edits::CloneQuery>();
     generator.subschema_for::<PushPublicKey>();
     generator.subschema_for::<ErrorBody>();
 

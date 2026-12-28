@@ -93,6 +93,18 @@ pub struct Session {
     pub summary: Option<String>,
 }
 
+impl Session {
+    /// The conversation the session belongs to: its tree root's id. A
+    /// session stored before trees had an owner is its own conversation.
+    pub fn conversation_id(&self) -> &str {
+        if self.owner_id.is_empty() {
+            &self.id
+        } else {
+            &self.owner_id
+        }
+    }
+}
+
 /// What a session is doing, served beside it in the session list so a client
 /// can draw the session without opening its stream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -48,6 +48,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: include_str!("../migrations/0009_api_tokens.sql"),
     },
+    Migration {
+        version: 10,
+        sql: include_str!("../migrations/0010_workspaces.sql"),
+    },
 ];
 
 /// Any fixed number: every migrator takes this advisory lock, so two of them
@@ -216,6 +220,18 @@ mod tests {
                'provisioning', 0, 0)",
         ),
         (
+            "workspaces",
+            "INSERT INTO workspaces (team_id, id, conversation_id, machine, path, made_dir,
+               created_by, created_at_secs)
+             VALUES ($1, 'w1', 's1', 'alpha', '/w', true, 's1', 0)",
+        ),
+        (
+            "clones",
+            "INSERT INTO clones (team_id, id, workspace_id, name, repo_url, created_by,
+               created_at_secs)
+             VALUES ($1, 'k1', 'w1', 'r', 'https://github.com/o/r', 's1', 0)",
+        ),
+        (
             "template_checks",
             "INSERT INTO template_checks (team_id, id, template, version, provisioner, status,
                created_at_secs)
@@ -354,6 +370,120 @@ mod tests {
             .collect();
         let expected: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         assert_eq!(versions, expected);
+    }
+
+    /// Migration 10 run again over sessions made before it: each session
+    /// with a machine that has not stopped gets a workspace in its root's
+    /// conversation, and one with a repository a clone named `.`.
+    #[tokio::test]
+    async fn migration_10_converts_the_sessions_that_have_a_machine() {
+        let migrated = migrated_database().await;
+        let mut server = connect_as_server(&migrated.database).await;
+        server
+            .batch_execute(
+                "DROP TABLE clones; DROP TABLE workspaces;
+                 DROP INDEX sandboxes_by_conversation;
+                 ALTER TABLE sandboxes DROP COLUMN conversation_id;
+                 DELETE FROM schema_migrations WHERE version = 10;",
+            )
+            .await
+            .unwrap();
+        let transaction = server.transaction().await.unwrap();
+        set_team(&transaction, TEAM_A).await;
+        for (id, node, dir, repo, state, owner, at) in [
+            (
+                "r1",
+                "alpha",
+                "/w/r1",
+                Some("https://github.com/o/r"),
+                "idle",
+                "r1",
+                1_i64,
+            ),
+            (
+                "c1",
+                "alpha",
+                "/w/r1",
+                Some("https://github.com/o/r"),
+                "running",
+                "r1",
+                2,
+            ),
+            ("c2", "beta", "/home/x", None, "idle", "r1", 3),
+            ("f1", "alpha", "/home/f", None, "idle", "f1", 4),
+            ("n1", "", "", None, "idle", "n1", 5),
+            (
+                "s1",
+                "alpha",
+                "/w/s1",
+                Some("https://github.com/o/s"),
+                "stopped",
+                "s1",
+                6,
+            ),
+        ] {
+            transaction
+                .execute(
+                    "INSERT INTO sessions (team_id, id, node, dir, repo_url, model, permission,
+                       state, created_at_secs, owner_id, created_by)
+                     VALUES ($1, $2, $3, $4, $5, 'm', 'auto', $6, $7, $8, 'u1')",
+                    &[&TEAM_A, &id, &node, &dir, &repo, &state, &at, &owner],
+                )
+                .await
+                .unwrap();
+        }
+        transaction.commit().await.unwrap();
+        migrate(&mut server).await.unwrap();
+
+        let transaction = server.transaction().await.unwrap();
+        set_team(&transaction, TEAM_A).await;
+        let workspaces: Vec<(String, String, String, String, bool)> = transaction
+            .query(
+                "SELECT conversation_id, machine, path, created_by, made_dir FROM workspaces
+                 ORDER BY conversation_id, path",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)))
+            .collect();
+        let expected: Vec<(String, String, String, String, bool)> = [
+            ("f1", "alpha", "/home/f", "f1"),
+            ("r1", "beta", "/home/x", "c2"),
+            ("r1", "alpha", "/w/r1", "r1"),
+        ]
+        .iter()
+        .map(|(c, m, p, by)| {
+            (
+                c.to_string(),
+                m.to_string(),
+                p.to_string(),
+                by.to_string(),
+                false,
+            )
+        })
+        .collect();
+        assert_eq!(workspaces, expected);
+        let clones: Vec<(String, String, String)> = transaction
+            .query(
+                "SELECT w.path, c.name, c.repo_url FROM clones c
+                 JOIN workspaces w ON w.id = c.workspace_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        assert_eq!(
+            clones,
+            vec![(
+                "/w/r1".to_string(),
+                ".".to_string(),
+                "https://github.com/o/r".to_string()
+            )]
+        );
     }
 
     #[tokio::test]

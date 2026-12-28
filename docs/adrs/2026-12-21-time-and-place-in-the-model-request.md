@@ -3,6 +3,8 @@
 **Date:** 2026-12-21
 **Author:** Raghav
 
+> Superseded in part by `2026-12-28-workspaces.md`: the system prompt says nothing about where a session works. The conversation's machines, workspaces and clones are listed at the end of the session context block, at each request.
+
 ## Context
 
 The model reads its request and nothing else. Before this decision the request did not say the date, how much time had passed between inputs, which directory the session works in, the node's platform, or whether the working copy is a git repository. A model without the date assumes its training cutoff, which is wrong for versions, dependency ages and changelogs. A model without its directory or platform guesses paths and commands.

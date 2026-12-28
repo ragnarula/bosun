@@ -10,24 +10,32 @@ import type {
 } from "../api/types";
 import { count } from "./threadBlocks";
 
-/** The Edits view's routes for root session `id`. */
-export function editsActions(api: ApiClient, id: string) {
+/** The Edits view's routes for root session `id`, on clone `clone` of its
+ * conversation. Without a clone the routes act on the conversation's only
+ * clone. */
+export function editsActions(api: ApiClient, id: string, clone?: string) {
   const path = `/sessions/${encodeURIComponent(id)}`;
+  /** `params` with the clone, as a query string. */
+  const query = (params: Record<string, string> = {}) => {
+    const search = new URLSearchParams(params);
+    if (clone !== undefined) search.set("clone", clone);
+    const text = search.toString();
+    return text === "" ? "" : `?${text}`;
+  };
   return {
     /** Reads the working copy now, or waits for the read already running. */
-    refresh: () => api.get<SessionChanges>(`${path}/changes?refresh=true`),
+    refresh: () =>
+      api.get<SessionChanges>(`${path}/changes${query({ refresh: "true" })}`),
     diff: (file: string) =>
-      api.get<FileDiff>(
-        `${path}/changes/diff?path=${encodeURIComponent(file)}`,
-      ),
+      api.get<FileDiff>(`${path}/changes/diff${query({ path: file })}`),
     chat: (file: string, content: string) =>
-      api.post(`${path}/changes/messages`, {
+      api.post(`${path}/changes/messages${query()}`, {
         path: file,
         content,
       } satisfies EditMessageRequest),
-    push: () => api.post<PushResult>(`${path}/push`),
+    push: () => api.post<PushResult>(`${path}/push${query()}`),
     openPullRequest: (title: string, body: string) =>
-      api.post<PullRequest>(`${path}/pull-request`, {
+      api.post<PullRequest>(`${path}/pull-request${query()}`, {
         title,
         body,
       } satisfies OpenPullRequestRequest),

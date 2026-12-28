@@ -1,9 +1,11 @@
 //! End-to-end test of a sandbox: boot the control plane and a node that only
-//! provisions, save the Docker template, and start a session with no
-//! compute. A scripted model calls `provision`, which runs the template's
-//! apply job on the provisioner with OpenTofu. The container it starts joins
-//! the team as the sandbox's node and clones the session's repository, and
-//! the model's `shell` call runs there. A stop then destroys the container.
+//! provisions, save the Docker template, and start a conversation with a goal
+//! only. A scripted model calls `provision`, which runs the template's apply
+//! job on the provisioner with OpenTofu. The container it starts joins the
+//! team as the sandbox's node. The model makes a workspace on it, clones a
+//! repository into the workspace, sees the clone in the list of workspaces of
+//! its next request, and runs `shell` in the clone. A stop then destroys the
+//! container.
 //!
 //! Needs `BOSUN_TEST_DATABASE_URL`, Docker that the user can reach, network
 //! access to GitHub and the OpenTofu registry, and OpenTofu at
@@ -55,19 +57,38 @@ fn text(text: &str) -> Vec<Value> {
     vec![json!({ "choices": [{ "index": 0, "delta": { "content": text } }] })]
 }
 
+/// One answer of the scripted model, made from the request it answers.
+type Script = Box<dyn Fn(&str) -> Vec<Value> + Send + Sync>;
+
+/// The sandbox's machine name, which the `provision` result in `request`
+/// names.
+fn machine_in(request: &str) -> String {
+    let at = request
+        .find("Sandbox sandbox-")
+        .expect("the request holds the provision result")
+        + "Sandbox ".len();
+    request[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
 /// An OpenAI-compatible model that answers each request with the next
 /// script, and with a short text once the scripts run out, which covers the
-/// summary calls.
-async fn scripted_model(scripts: Vec<Vec<Value>>) -> SocketAddr {
+/// summary calls. Every request's body is kept, so the test can read what
+/// the model was sent.
+async fn scripted_model(scripts: Vec<Script>, requests: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     let scripts = Arc::new(Mutex::new(VecDeque::from(scripts)));
-    let answer = move || {
+    let answer = move |body: String| {
         let scripts = scripts.clone();
+        let requests = requests.clone();
         async move {
-            let chunks = scripts
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| text("ok"));
+            requests.lock().unwrap().push(body.clone());
+            let script = scripts.lock().unwrap().pop_front();
+            let chunks = match script {
+                Some(script) => script(&body),
+                None => text("ok"),
+            };
             let mut frames: Vec<Result<SseEvent, Infallible>> = chunks
                 .into_iter()
                 .map(|chunk| Ok(SseEvent::default().json_data(&chunk).unwrap()))
@@ -87,7 +108,8 @@ async fn scripted_model(scripts: Vec<Vec<Value>>) -> SocketAddr {
 
 #[tokio::test]
 #[ignore]
-async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_stop() {
+async fn a_conversation_provisions_a_docker_sandbox_works_in_a_clone_on_it_and_destroys_it_on_stop()
+{
     // The logs of the control plane and the provisioner are here; set
     // BOSUN_TEST_KEEP_LOGS to keep them after the test, passed or failed.
     let dir = tempfile::tempdir().unwrap();
@@ -101,16 +123,46 @@ async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_st
     eprintln!("logs: {}", root.display());
     let tofu = std::env::var("BOSUN_TEST_TOFU").unwrap_or_else(|_| "tofu".to_string());
 
-    let model = scripted_model(vec![
-        tool_call("call-1", "provision", json!({ "template": "docker" })),
-        tool_call(
-            "call-2",
-            "shell",
-            json!({ "command": "test -f README && echo in-sandbox > marker.txt && pwd" }),
-        ),
-        text("done"),
-    ])
-    .await;
+    let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+    let scripts: Vec<Script> = vec![
+        Box::new(|_| tool_call("call-1", "provision", json!({ "template": "docker" }))),
+        Box::new(|request| {
+            tool_call(
+                "call-2",
+                "workspace",
+                json!({
+                    "machine": machine_in(request),
+                    "path": "/work/fix",
+                    "note": "look at the repository",
+                }),
+            )
+        }),
+        Box::new(|request| {
+            tool_call(
+                "call-3",
+                "clone",
+                json!({
+                    "machine": machine_in(request),
+                    "workspace": "/work/fix",
+                    "repo": REPO,
+                    "name": "hello",
+                }),
+            )
+        }),
+        Box::new(|request| {
+            tool_call(
+                "call-4",
+                "shell",
+                json!({
+                    "machine": machine_in(request),
+                    "dir": "/work/fix/hello",
+                    "command": "test -f README && echo in-sandbox > marker.txt && pwd",
+                }),
+            )
+        }),
+        Box::new(|_| text("done")),
+    ];
+    let model = scripted_model(scripts, requests.clone()).await;
 
     let port = free_port().await;
     let cp_url = format!("http://127.0.0.1:{port}");
@@ -372,14 +424,10 @@ async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_st
         trial["ready_at_secs"].as_i64().unwrap() - trial["created_at_secs"].as_i64().unwrap()
     );
 
-    // A session with no compute: no node runs sessions in this team.
+    // A conversation with a goal only: no node runs sessions in this team.
     let session: Value = client
         .post(format!("{team_url}/sessions"))
-        .json(&json!({
-            "sandbox": true,
-            "source": { "clone": { "repo_url": REPO } },
-            "prompt": "Look at the repository.",
-        }))
+        .json(&json!({ "prompt": "Look at the repository." }))
         .send()
         .await
         .unwrap()
@@ -391,54 +439,42 @@ async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_st
     let session_id = session["id"].as_str().unwrap().to_string();
     assert_eq!(session["node"], "");
 
-    // The session is placed on its sandbox once the sandbox has joined.
-    let sandbox: Value = wait_for_value(
+    // The sandbox joins, and the model's workspace and clone are listed.
+    let place: Value = wait_for_value(
         || async {
-            let sandboxes: Vec<Value> = client
-                .get(format!("{team_url}/sessions/{session_id}/sandboxes"))
+            let place: Value = client
+                .get(format!("{team_url}/sessions/{session_id}/place"))
                 .send()
                 .await
                 .ok()?
                 .json()
                 .await
                 .ok()?;
-            let sandbox = sandboxes.into_iter().next()?;
-            assert_ne!(
-                sandbox["status"], "failed",
-                "the sandbox failed: {sandbox:#}"
-            );
-            (sandbox["status"] == "ready").then_some(sandbox)
+            let machine = place["machines"].as_array()?.first()?.clone();
+            assert_ne!(machine["state"], "failed", "the sandbox failed: {place:#}");
+            let clones = machine["workspaces"][0]["clones"].as_array()?;
+            (!clones.is_empty()).then_some(place)
         },
-        "the sandbox to be ready",
+        "the sandbox with a workspace and a clone",
         Duration::from_secs(300),
     )
     .await;
-    let node_name = sandbox["node_name"].as_str().unwrap().to_string();
-    let placed: Value = client
-        .get(format!("{team_url}/sessions/{session_id}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let machine = &place["machines"][0];
+    let node_name = machine["name"].as_str().unwrap().to_string();
+    let sandbox_id = machine["sandbox_id"].as_str().unwrap().to_string();
+    assert_eq!(machine["kind"], "sandbox");
+    assert_eq!(machine["workspaces"][0]["path"], "/work/fix");
+    assert_eq!(machine["workspaces"][0]["note"], "look at the repository");
     assert_eq!(
-        placed["session"]["node"]
-            .as_str()
-            .or(placed["node"].as_str()),
-        Some(node_name.as_str())
+        machine["workspaces"][0]["clones"][0]["path"],
+        "/work/fix/hello"
     );
 
     // The model's shell call ran in the container, in the clone.
     let marker = wait_for_value(
         || async {
             let output = Command::new("docker")
-                .args([
-                    "exec",
-                    &node_name,
-                    "cat",
-                    &format!("/work/{session_id}/marker.txt"),
-                ])
+                .args(["exec", &node_name, "cat", "/work/fix/hello/marker.txt"])
                 .output()
                 .await
                 .ok()?;
@@ -452,6 +488,31 @@ async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_st
     )
     .await;
     assert_eq!(marker.trim(), "in-sandbox");
+    // The request after the clone listed it, late in the request.
+    let listed = requests.lock().unwrap().iter().any(|request| {
+        request.contains("Workspaces of this conversation:")
+            && request.contains("clone /work/fix/hello")
+    });
+    assert!(
+        listed,
+        "a request lists the clone in the conversation's workspaces"
+    );
+    // What the test saw, for a reader of its output.
+    eprintln!("--- place route ---\n{place:#}");
+    let last = requests.lock().unwrap().last().cloned().unwrap_or_default();
+    let body: Value = serde_json::from_str(&last).unwrap();
+    for message in body["messages"].as_array().unwrap() {
+        let role = message["role"].as_str().unwrap_or_default();
+        if role == "tool" {
+            eprintln!("--- tool result ---\n{}", message["content"]);
+        }
+        if let Some(text) = message["content"].as_str()
+            && let Some(at) = text.find("[session context]")
+        {
+            eprintln!("--- session context in the last request ---\n{}", &text[at..]);
+        }
+    }
+    eprintln!("--- marker in the container ---\n{}", marker.trim());
 
     // A stop destroys the container and removes the sandbox's node.
     client
@@ -461,7 +522,6 @@ async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_st
         .unwrap()
         .error_for_status()
         .unwrap();
-    let sandbox_id = sandbox["id"].as_str().unwrap().to_string();
     wait_for_value(
         || async {
             let output = Command::new("docker")
@@ -483,6 +543,7 @@ async fn a_session_provisions_a_docker_sandbox_works_in_it_and_destroys_it_on_st
         Duration::from_secs(120),
     )
     .await;
+    eprintln!("--- after the stop ---\nno container is labelled bosun.sandbox={sandbox_id}");
     wait_for_value(
         || async {
             let nodes: Vec<Value> = client

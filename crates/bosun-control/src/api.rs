@@ -165,7 +165,6 @@ use crate::skills_repos::GitHubClient;
 use crate::skills_repos::SkillsFetchError;
 use crate::skills_repos::fetch_and_index;
 use crate::team_stores;
-use crate::tools::set_executor_permission;
 use crate::tunnel::TunnelRegistry;
 
 const SPAWN_TIMEOUT_SECS: u64 = 300;
@@ -189,8 +188,10 @@ pub enum ApiError {
     #[error("node {node} runs no sessions: it only provisions, or it is a sandbox")]
     NodeRunsNoSessions { node: String },
 
-    #[error("a session in a sandbox works on a repository and names no node")]
-    SandboxNeedsRepository,
+    #[error(
+        "a node needs a source: name the repository or folder the session starts in, or name neither"
+    )]
+    NodeNeedsSource,
 
     #[error("template {name} was not found")]
     TemplateNotFound { name: String },
@@ -203,6 +204,8 @@ pub enum ApiError {
 
     #[error("job {id} was not found")]
     JobNotFound { id: String },
+    #[error("the conversation has no sandbox {id}")]
+    SandboxNotFound { id: String },
 
     #[error(
         "session {id} works in a sandbox or has no compute; only a session on a machine can be forked"
@@ -335,6 +338,10 @@ pub enum ApiError {
     GithubTokenMissing,
     #[error("session {id} does not work in a git working copy")]
     NoWorkingCopy { id: String },
+    #[error("the conversation has no clone {id}")]
+    CloneNotFound { id: String },
+    #[error("the conversation has several clones, so the request names one with `clone`: {clones}")]
+    CloneRequired { clones: String },
     #[error("path {path} is not a relative path inside the working copy")]
     PathInvalid { path: String },
     #[error("session {id} is not on a branch")]
@@ -489,7 +496,7 @@ impl ApiError {
             ApiError::NodeNotUp { .. }
             | ApiError::FolderNeedsNode
             | ApiError::NodeRunsNoSessions { .. }
-            | ApiError::SandboxNeedsRepository
+            | ApiError::NodeNeedsSource
             | ApiError::TemplateInvalid { .. }
             | ApiError::ForkNeedsMachine { .. }
             | ApiError::NodePredatesAutoUpdate { .. }
@@ -549,6 +556,7 @@ impl ApiError {
             | ApiError::DecisionChanged { .. }
             | ApiError::GithubTokenMissing
             | ApiError::NoWorkingCopy { .. }
+            | ApiError::CloneRequired { .. }
             | ApiError::NoBranch { .. }
             | ApiError::NoOrigin { .. }
             | ApiError::NotOnGithub { .. }
@@ -564,6 +572,7 @@ impl ApiError {
             | ApiError::RepoNotFound { .. }
             | ApiError::McpServerNotFound { .. }
             | ApiError::SecretNotFound { .. }
+            | ApiError::CloneNotFound { .. }
             | ApiError::ConnectionNotFound { .. }
             | ApiError::ModelNotFound { .. }
             | ApiError::ProviderNotFound { .. }
@@ -571,6 +580,7 @@ impl ApiError {
             | ApiError::NodeNotFound { .. }
             | ApiError::TemplateNotFound { .. }
             | ApiError::JobNotFound { .. }
+            | ApiError::SandboxNotFound { .. }
             | ApiError::ApiTokenNotFound { .. }
             | ApiError::NotFound { .. } => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
@@ -607,11 +617,12 @@ impl ApiError {
             ApiError::NoNodeAvailable => "no_node_available",
             ApiError::FolderNeedsNode => "folder_needs_node",
             ApiError::NodeRunsNoSessions { .. } => "node_runs_no_sessions",
-            ApiError::SandboxNeedsRepository => "sandbox_needs_repository",
+            ApiError::NodeNeedsSource => "node_needs_source",
             ApiError::TemplateNotFound { .. } => "template_not_found",
             ApiError::TemplateInUse { .. } => "template_in_use",
             ApiError::TemplateInvalid { .. } => "template_invalid",
             ApiError::JobNotFound { .. } => "job_not_found",
+            ApiError::SandboxNotFound { .. } => "sandbox_not_found",
             ApiError::ForkNeedsMachine { .. } => "fork_needs_machine",
             ApiError::TrialRefused { .. } => "trial_refused",
             ApiError::NodePredatesAutoUpdate { .. } => "node_predates_auto_update",
@@ -653,6 +664,8 @@ impl ApiError {
             ApiError::SecretNotFound { .. } => "secret_not_found",
             ApiError::GithubTokenMissing => "github_token_missing",
             ApiError::NoWorkingCopy { .. } => "no_working_copy",
+            ApiError::CloneNotFound { .. } => "clone_not_found",
+            ApiError::CloneRequired { .. } => "clone_required",
             ApiError::PathInvalid { .. } => "path_invalid",
             ApiError::NoBranch { .. } => "no_branch",
             ApiError::NoOrigin { .. } => "no_origin",
@@ -1363,6 +1376,16 @@ fn team_routes() -> Vec<ClientRoute> {
             "/sessions/{id}/sandboxes",
             crate::sandboxes::session_sandboxes,
         ),
+        route(
+            Method::DELETE,
+            "/sessions/{id}/sandboxes/{sandbox}",
+            crate::workspaces::release_sandbox,
+        ),
+        route(
+            Method::GET,
+            "/sessions/{id}/place",
+            crate::workspaces::place,
+        ),
     ]
 }
 
@@ -1549,11 +1572,13 @@ async fn enrol(
         Enrolment::Enrolled {
             team_id,
             node_token,
+            sandbox,
         } => {
-            info!(team_id = %team_id.as_str(), node = %req.node_name, "node enrolled");
+            info!(team_id = %team_id.as_str(), node = %req.node_name, sandbox, "node enrolled");
             Ok(Json(EnrolResponse {
                 node_token: node_token.as_str().to_string(),
                 team_id: team_id.as_str().to_string(),
+                sandbox,
             }))
         }
         Enrolment::TokenInvalid => Err(ApiError::EnrolmentTokenInvalid),
@@ -1688,16 +1713,17 @@ async fn nodes_with_sessions(
 async fn node_for(
     state: &AppState,
     store: &TeamStore,
-    req: &CreateSessionRequest,
+    node: Option<&str>,
+    source: &SessionSource,
 ) -> Result<String, ApiError> {
-    match &req.node {
+    match node.map(str::to_string) {
         Some(node) => {
-            if !state.directory.has_node(store.team_id(), node).await? {
+            if !state.directory.has_node(store.team_id(), &node).await? {
                 return Err(ApiError::NodeNotFound { node: node.clone() });
             }
             if state
                 .registry
-                .node(store.team_id(), node, SystemTime::now())
+                .node(store.team_id(), &node, SystemTime::now())
                 .is_none()
             {
                 return Err(ApiError::NodeNotUp { node: node.clone() });
@@ -1709,9 +1735,9 @@ async fn node_for(
             if !runs_sessions {
                 return Err(ApiError::NodeRunsNoSessions { node: node.clone() });
             }
-            Ok(node.clone())
+            Ok(node)
         }
-        None if matches!(req.source, SessionSource::Dir { .. }) => Err(ApiError::FolderNeedsNode),
+        None if matches!(source, SessionSource::Dir { .. }) => Err(ApiError::FolderNeedsNode),
         None => least_busy(&nodes_with_sessions(state, store).await?)
             .map(|node| node.name.clone())
             .ok_or(ApiError::NoNodeAvailable),
@@ -2073,9 +2099,8 @@ async fn decision_message(
 }
 
 /// Opens the chat about decision `id` with the reader's first message: a
-/// read-only session of its own, on the node and in the working copy of the
-/// session that made the decision, with that session's thread up to the
-/// decision. It is no tree's member and no tree of its own in Work: it
+/// read-only session of its own that reads the workspaces of the session
+/// that made the decision, with that session's thread up to the decision. It is no tree's member and no tree of its own in Work: it
 /// belongs to the decision, which names it. `created_by` is the user who
 /// opens it.
 async fn open_decision_chat(
@@ -2096,62 +2121,13 @@ async fn open_decision_chat(
         });
     }
     state.check_model_ready(store, &maker.model).await?;
-    if state
-        .registry
-        .node(store.team_id(), &maker.node, SystemTime::now())
-        .is_none()
-    {
-        return Err(ApiError::NodeNotUp {
-            node: maker.node.clone(),
-        });
-    }
-
     let chat_id = uuid::Uuid::new_v4().to_string();
-    // The chat reads the maker's working copy as it is now; its executor is
-    // read-only, so it changes nothing there.
-    let command = NodeCommand::Start {
-        id: state.commands.next_id(),
-        session_id: chat_id.clone(),
-        dir: Some(PathBuf::from(&maker.dir)),
-        permission: Permission::ReadOnly,
-    };
-    let started = enqueue_and_await(state, store.team_id(), &maker.node, command)
-        .await
-        .and_then(|result| match result {
-            CommandResult::Session { session, .. } => Ok(session),
-            CommandResult::Error { message, .. } => Err(ApiError::NodeRejected {
-                node: maker.node.clone(),
-                detail: message,
-            }),
-            _ => Err(ApiError::Internal(anyhow::anyhow!(
-                "node answered start with a non-session result"
-            ))),
-        })
-        .and_then(|session| {
-            session
-                .dir
-                .map(|dir| dir.display().to_string())
-                .ok_or_else(|| {
-                    ApiError::Internal(anyhow::anyhow!(
-                        "node did not report a directory for the decision's chat"
-                    ))
-                })
-        });
-    let dir = match started {
-        Ok(dir) => dir,
-        Err(error) => {
-            // A node that timed out or answered badly may still run the
-            // executor.
-            enqueue_stop(state, store.team_id(), &maker.node, &chat_id);
-            return Err(error);
-        }
-    };
     let chat = Session {
         id: chat_id.clone(),
         node: maker.node.clone(),
         repo_url: maker.repo_url.clone(),
         git_ref: maker.git_ref.clone(),
-        dir,
+        dir: maker.dir.clone(),
         model: maker.model.clone(),
         persona: maker.persona.clone(),
         parent_id: None,
@@ -2169,6 +2145,10 @@ async fn open_decision_chat(
         .open_decision_chat(id, &chat, created_by, &source.window, content)
         .await;
     if let Ok(DecisionChatOpen::Opened(decision)) = opened {
+        // The chat reads where its maker's conversation works, as that
+        // conversation lists it. Its tools are read-only, so it changes
+        // nothing there.
+        store.copy_place(maker.conversation_id(), &chat.id).await?;
         state
             .loops
             .start(&chat.id, store.clone(), state.tunnels.clone(), &chat.model);
@@ -2182,12 +2162,9 @@ async fn open_decision_chat(
         );
         return Ok(decision);
     }
-    // The executor is up on the node for a chat that does not exist.
-    enqueue_stop(state, store.team_id(), &chat.node, &chat.id);
     match opened? {
         DecisionChatOpen::Opened(_) => unreachable!("handled above"),
-        // Another first message opened the chat while this one waited for the
-        // node.
+        // Another first message opened the chat first.
         DecisionChatOpen::Exists { chat_id } => {
             message_root(state, store, &chat_id, content.to_string()).await?;
             store
@@ -2346,18 +2323,22 @@ async fn session_model_calls(
     }))
 }
 
-/// Creates a root session: the node clones the repository or opens the
-/// directory the source names, and the session's loop starts there.
+/// Creates a root session, which starts a conversation. With a goal only,
+/// the session starts with no machine, and its agents set up where they
+/// work. With a source, a program's start: the node clones the repository or
+/// opens the directory the source names, and the conversation gets that
+/// workspace before its first turn, as a converted session has.
 #[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id))]
 async fn create_session(
     State(state): State<Arc<AppState>>,
     caller: Caller,
     ApiJson(req): ApiJson<CreateSessionRequest>,
 ) -> Result<Json<Session>, ApiError> {
-    if req.sandbox {
-        return create_sandbox_session(&state, &caller, req).await;
-    }
-    let node = node_for(&state, &caller.store, &req).await?;
+    let node = match &req.source {
+        Some(source) => Some(node_for(&state, &caller.store, req.node.as_deref(), source).await?),
+        None if req.node.is_some() => return Err(ApiError::NodeNeedsSource),
+        None => None,
+    };
     // Resolve the persona before the node does any work, so an unconfigured
     // persona rejects without leaving a cloned dir, executor, or tunnel
     // behind. The MCP selection resolves before the node sees a command too,
@@ -2368,8 +2349,38 @@ async fn create_session(
         .await?;
     let mcp_servers = resolve_mcp_servers(&caller.store, &req.mcp_servers).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
+    let mut session = Session {
+        id: session_id.clone(),
+        node: String::new(),
+        repo_url: None,
+        git_ref: None,
+        dir: String::new(),
+        model: config.model.clone(),
+        persona: Some(persona),
+        parent_id: None,
+        owner_id: session_id.clone(),
+        permission: config.permission,
+        allowed_tools: config.allowed_tools.clone(),
+        mcp_servers,
+        state: SessionState::Creating,
+        interrupt_cause: None,
+        created_at_secs: now_secs(),
+        prompt: req.prompt.clone(),
+        summary: None,
+    };
 
-    let command = match &req.source {
+    let (Some(source), Some(node)) = (&req.source, node) else {
+        start_session(&state, &caller.store, &caller.user_id, &session).await?;
+        let session = caller
+            .store
+            .get_session(&session.id)
+            .await?
+            .expect("the session was just created");
+        info!(session_id = %session.id, "session created with a goal only");
+        return Ok(Json(session));
+    };
+
+    let command = match source {
         SessionSource::Clone { repo_url, git_ref } => NodeCommand::Clone {
             id: state.commands.next_id(),
             session_id: session_id.clone(),
@@ -2399,7 +2410,7 @@ async fn create_session(
             ))),
         })?;
 
-    let dir = node_session
+    session.dir = node_session
         .dir
         .map(|dir| dir.display().to_string())
         .ok_or_else(|| {
@@ -2407,25 +2418,10 @@ async fn create_session(
                 "node did not report a directory for the new session"
             ))
         })?;
-    let session = Session {
-        id: session_id.clone(),
-        node: node.clone(),
-        repo_url: node_session.repo_url.clone(),
-        git_ref: node_session.git_ref.clone(),
-        dir,
-        model: config.model.clone(),
-        persona: Some(persona),
-        parent_id: None,
-        owner_id: session_id,
-        permission: config.permission,
-        allowed_tools: config.allowed_tools.clone(),
-        mcp_servers,
-        state: SessionState::Creating,
-        interrupt_cause: None,
-        created_at_secs: now_secs(),
-        prompt: req.prompt.clone(),
-        summary: None,
-    };
+    session.node = node.clone();
+    session.repo_url = node_session.repo_url.clone();
+    session.git_ref = node_session.git_ref.clone();
+    record_start_workspace(&caller.store, &session).await?;
     start_session(&state, &caller.store, &caller.user_id, &session).await?;
 
     let session = caller
@@ -2437,53 +2433,36 @@ async fn create_session(
     Ok(Json(session))
 }
 
-/// Creates a root session with no compute: its agent provisions a sandbox
-/// with the `provision` tool when it needs one, and the repository is cloned
-/// into that sandbox then.
-async fn create_sandbox_session(
-    state: &Arc<AppState>,
-    caller: &Caller,
-    req: CreateSessionRequest,
-) -> Result<Json<Session>, ApiError> {
-    let SessionSource::Clone { repo_url, git_ref } = &req.source else {
-        return Err(ApiError::SandboxNeedsRepository);
+/// Writes the workspace of a root session that starts with a source: the
+/// directory the node opened or cloned into, with a clone named `.` for a
+/// repository, as the conversion of sessions made before workspaces writes.
+async fn record_start_workspace(store: &TeamStore, session: &Session) -> Result<(), ApiError> {
+    let workspace = bosun_store::workspaces::Workspace {
+        id: format!("w-{}", session.id),
+        conversation_id: session.conversation_id().to_string(),
+        machine: session.node.clone(),
+        path: session.dir.clone(),
+        note: String::new(),
+        made_dir: false,
+        created_by: session.id.clone(),
+        created_at_secs: session.created_at_secs,
     };
-    if req.node.is_some() {
-        return Err(ApiError::SandboxNeedsRepository);
+    store.create_workspace(&workspace).await?;
+    if let Some(repo_url) = &session.repo_url {
+        store
+            .create_clone(&bosun_store::workspaces::RepoClone {
+                id: format!("c-{}", session.id),
+                workspace_id: workspace.id,
+                name: ".".into(),
+                repo_url: repo_url.clone(),
+                git_ref: session.git_ref.clone(),
+                standards: Vec::new(),
+                created_by: session.id.clone(),
+                created_at_secs: session.created_at_secs,
+            })
+            .await?;
     }
-    let (persona, config) = state.resolve_persona(&req.persona)?;
-    state
-        .check_model_ready(&caller.store, &config.model)
-        .await?;
-    let mcp_servers = resolve_mcp_servers(&caller.store, &req.mcp_servers).await?;
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let session = Session {
-        id: session_id.clone(),
-        node: String::new(),
-        repo_url: Some(repo_url.clone()),
-        git_ref: git_ref.clone(),
-        dir: String::new(),
-        model: config.model.clone(),
-        persona: Some(persona),
-        parent_id: None,
-        owner_id: session_id,
-        permission: config.permission,
-        allowed_tools: config.allowed_tools.clone(),
-        mcp_servers,
-        state: SessionState::Creating,
-        interrupt_cause: None,
-        created_at_secs: now_secs(),
-        prompt: req.prompt.clone(),
-        summary: None,
-    };
-    start_session(state, &caller.store, &caller.user_id, &session).await?;
-    let session = caller
-        .store
-        .get_session(&session.id)
-        .await?
-        .expect("the session was just created");
-    info!(session_id = %session.id, "session created with no compute");
-    Ok(Json(session))
+    Ok(())
 }
 
 /// Forks a session's conversation into a new root session: a fresh clone of the
@@ -2622,6 +2601,9 @@ async fn fork(
             return Err(error.into());
         }
     };
+    // The fork's conversation works in its own clone, which its list of
+    // workspaces names.
+    record_start_workspace(&caller.store, &fork).await?;
 
     state.loops.start(
         &fork.id,
@@ -2879,10 +2861,30 @@ async fn stop_session(
         }
     }
 
+    // A session's executors on the conversation's other machines go too: the
+    // stop is sent to each, and a machine that is down runs it when it is
+    // back. A sandbox that is destroyed below takes its executors with it.
+    if let Some(top) = subtree.first() {
+        let place = caller
+            .store
+            .conversation_place(top.conversation_id())
+            .await?;
+        let machines = crate::tools::usable_machines(&place);
+        for session in subtree.iter().rev() {
+            for machine in machines.iter().filter(|machine| **machine != session.node) {
+                enqueue_stop(&state, &caller.team_id, machine, &session.id);
+            }
+        }
+        // Stopping the root ends the conversation, so the provisioner
+        // destroys every sandbox it made after the stop.
+        if top.parent_id.is_none() {
+            crate::sandboxes::destroy_conversation_sandboxes(&caller.store, top.conversation_id())
+                .await;
+        }
+    }
+
     for session in subtree.iter().rev() {
         state.loops.stop(&caller.team_id, &session.id);
-        // The provisioner destroys the session's sandboxes after the stop.
-        crate::sandboxes::destroy_session_sandboxes(&caller.store, &session.id).await;
         // The chats about the session's decisions go with the decisions,
         // including a chat the reader opened during the stops above.
         for chat_id in caller.store.remove_session(&session.id).await? {
@@ -3850,36 +3852,19 @@ async fn update_session(
         switch_persona(&state, &caller.store, &session, persona).await?;
     }
     if let Some(permission) = req.permission {
-        set_permission(&state, &caller.store, &session, permission).await?;
+        set_permission(&caller.store, &session, permission).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_permission(
-    state: &AppState,
     store: &TeamStore,
     session: &Session,
     permission: Permission,
 ) -> Result<(), ApiError> {
+    // The store is the one record of the permission: every tool call carries
+    // it to the machine it runs on.
     store.set_permission(&session.id, permission).await?;
-    // The forward is best-effort: the store is authoritative and the loop
-    // gates the tool schema per turn, so a node restart reverting the
-    // executor to its persisted permission is not a safety hole.
-    if let Err(error) = set_executor_permission(
-        &state.tunnels,
-        store.team_id(),
-        &session.node,
-        &session.id,
-        permission,
-    )
-    .await
-    {
-        warn!(
-            msg = "failed to forward the permission change to the executor",
-            session_id = %session.id,
-            error = %error.display_chain()
-        );
-    }
     Ok(())
 }
 
@@ -3887,10 +3872,8 @@ async fn set_permission(
 /// model, permission and allowed-tool spec are replaced in one store
 /// transaction and the switch is recorded on the event stream. The loop
 /// re-resolves the session's model at every turn, so the switch applies to
-/// the next model call; a turn in flight is not aborted. When the persona's
-/// permission differs from the stored one, the executor's permission is
-/// toggled best-effort with a typed permission operation, exactly like
-/// `set_permission`.
+/// the next model call; a turn in flight is not aborted. The next tool call
+/// carries the new permission to its machine.
 async fn switch_persona(
     state: &AppState,
     store: &TeamStore,
@@ -3899,7 +3882,6 @@ async fn switch_persona(
 ) -> Result<(), ApiError> {
     let (name, config) = state.resolve_persona(&Some(persona))?;
     state.check_model_ready(store, &config.model).await?;
-    let permission_changed = session.permission != config.permission;
     store
         .switch_persona(
             &session.id,
@@ -3909,24 +3891,6 @@ async fn switch_persona(
             &config.allowed_tools,
         )
         .await?;
-    // The toggle is best-effort like `set_permission`: the store is
-    // authoritative and the loop gates the tool schema per turn.
-    if permission_changed
-        && let Err(error) = set_executor_permission(
-            &state.tunnels,
-            store.team_id(),
-            &session.node,
-            &session.id,
-            config.permission,
-        )
-        .await
-    {
-        warn!(
-            msg = "failed to forward the permission change to the executor",
-            session_id = %session.id,
-            error = %error.display_chain()
-        );
-    }
     Ok(())
 }
 
@@ -6319,9 +6283,17 @@ pub(crate) mod tests {
         })
         .await;
         let reached = async |store: &TeamStore| {
-            crate::tools::call_executor(&state.tunnels, store, "s1", "file_read", &json!({}))
-                .await
-                .map(|outcome| outcome.content["team"].clone())
+            crate::tools::call_executor(
+                &state.tunnels,
+                store,
+                "s1",
+                Permission::ReadWrite,
+                "alpha",
+                "file_read",
+                &json!({}),
+            )
+            .await
+            .map(|outcome| outcome.content["team"].clone())
         };
 
         assert_eq!(reached(&state.store).await.unwrap(), TEST_TEAM);
@@ -6493,10 +6465,17 @@ pub(crate) mod tests {
         })
         .await;
 
-        let outcome =
-            crate::tools::call_executor(&state.tunnels, &store, "s1", "file_read", &json!({}))
-                .await
-                .unwrap();
+        let outcome = crate::tools::call_executor(
+            &state.tunnels,
+            &store,
+            "s1",
+            Permission::ReadWrite,
+            "alpha",
+            "file_read",
+            &json!({}),
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.content["team"], "imported");
     }
 
@@ -6749,47 +6728,24 @@ pub(crate) mod tests {
     }
 
     /// A fake node: it polls the control plane, records every command it is
-    /// asked to run, and answers a `Start` or a `Dev` by reporting the session
-    /// in the directory it was given — or in a directory of its own making when the
-    /// caller named none, as a real node does under its work directory.
+    /// asked to run, and answers a `Dev` by reporting the session in the
+    /// directory it was given.
     fn fake_node(
         state: &AppState,
         addr: SocketAddr,
         node_name: &'static str,
         seen: Arc<Mutex<Vec<NodeCommand>>>,
     ) -> tokio::task::JoinHandle<()> {
-        fake_node_with(
-            state,
-            addr,
-            node_name,
-            seen,
-            Arc::new(|| Box::pin(async {})),
-        )
+        fake_node_in(state, addr, TEST_TEAM, node_name, seen)
     }
 
-    /// Runs before a fake node answers a `Start`, so a test can change the
-    /// store while the control plane waits for the node.
-    type BeforeStart = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
-
-    /// `fake_node`, running `before_start` before it answers each `Start`.
-    fn fake_node_with(
-        state: &AppState,
-        addr: SocketAddr,
-        node_name: &'static str,
-        seen: Arc<Mutex<Vec<NodeCommand>>>,
-        before_start: BeforeStart,
-    ) -> tokio::task::JoinHandle<()> {
-        fake_node_in(state, addr, TEST_TEAM, node_name, seen, before_start)
-    }
-
-    /// `fake_node_with`, enrolled in `team`.
+    /// `fake_node`, enrolled in `team`.
     fn fake_node_in(
         state: &AppState,
         addr: SocketAddr,
         team: &'static str,
         node_name: &'static str,
         seen: Arc<Mutex<Vec<NodeCommand>>>,
-        before_start: BeforeStart,
     ) -> tokio::task::JoinHandle<()> {
         let pool = state.directory.pool().clone();
         tokio::spawn(async move {
@@ -6818,26 +6774,6 @@ pub(crate) mod tests {
                 let command: NodeCommand = serde_json::from_value(Value::Object(command)).unwrap();
                 seen.lock().unwrap().push(command.clone());
                 match command {
-                    NodeCommand::Start {
-                        ref dir,
-                        ref session_id,
-                        ..
-                    } => {
-                        before_start().await;
-                        let id = command.id();
-                        result = Some(CommandResult::Session {
-                            id,
-                            session: SessionInfo {
-                                id: session_id.clone(),
-                                repo_url: None,
-                                git_ref: None,
-                                dir: Some(dir.clone().unwrap_or_else(|| {
-                                    std::path::PathBuf::from("/work").join(session_id)
-                                })),
-                                status: "running".into(),
-                            },
-                        });
-                    }
                     NodeCommand::Clone {
                         ref repo_url,
                         ref git_ref,
@@ -7291,7 +7227,7 @@ pub(crate) mod tests {
         };
         let state = TestState::new(state, store).await;
         let store = state.store.clone();
-        state.loops.attach_child_spawner(nodes, commands, tunnels);
+        state.loops.attach_child_spawner(tunnels);
 
         // A node that answers `Start` commands like a real node: it starts an
         // executor on the requested dir and reports the session. The commands
@@ -7327,25 +7263,6 @@ pub(crate) mod tests {
                 let command: NodeCommand = serde_json::from_value(Value::Object(command)).unwrap();
                 seen_for_node.lock().unwrap().push(command.clone());
                 match command {
-                    NodeCommand::Start {
-                        ref dir,
-                        ref session_id,
-                        ..
-                    } => {
-                        let id = command.id();
-                        result = Some(CommandResult::Session {
-                            id,
-                            session: SessionInfo {
-                                id: session_id.clone(),
-                                repo_url: None,
-                                git_ref: None,
-                                dir: Some(dir.clone().unwrap_or_else(|| {
-                                    std::path::PathBuf::from("/work").join(session_id)
-                                })),
-                                status: "running".into(),
-                            },
-                        });
-                    }
                     NodeCommand::Stop { .. } => {
                         result = Some(CommandResult::Stop { id: command.id() });
                     }
@@ -7424,10 +7341,9 @@ pub(crate) mod tests {
             .expect("the child session row exists");
         assert_eq!(child.parent_id.as_deref(), Some(root_id.as_str()));
         assert_eq!(child.owner_id, root_id);
-        assert_eq!(child.node, "n1");
-        assert_eq!(
-            child.dir, "/work/repo",
-            "the child runs on the parent's working copy"
+        assert!(
+            child.node.is_empty() && child.dir.is_empty(),
+            "the child has no place of its own: it works on its conversation's machines"
         );
         assert_eq!(child.persona.as_deref(), Some("reviewer"));
         assert_eq!(child.model, "reviewer-model");
@@ -7437,24 +7353,6 @@ pub(crate) mod tests {
             Some("review the change"),
             "the assignment is stored as the child's prompt"
         );
-
-        let start = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|command| match command {
-                NodeCommand::Start {
-                    session_id,
-                    dir,
-                    permission,
-                    ..
-                } if session_id == &child_id => Some((dir.clone(), *permission)),
-                _ => None,
-            });
-        let (start_dir, start_permission) =
-            start.expect("a Start command for the child's executor was queued");
-        assert_eq!(start_dir, Some(std::path::PathBuf::from("/work/repo")));
-        assert_eq!(start_permission, Permission::ReadWrite);
 
         // The child stored its own transcript and model call; the parent's
         // thread shows exactly one authored report, not the child's raw work.
@@ -7510,600 +7408,6 @@ pub(crate) mod tests {
             }
         })
         .await;
-    }
-
-    #[tokio::test]
-    async fn a_spawn_named_at_another_node_starts_the_child_there() {
-        // Two nodes are up: the root runs on n1, and its spawn names n2 with a
-        // directory on it. The child's executor must be requested from n2, its
-        // row must carry n2 and the directory n2 reported, and it must stay
-        // the root's child, reporting to it as any child does.
-        let root_scripts: Arc<Mutex<VecDeque<Vec<Value>>>> = Arc::new(Mutex::new(VecDeque::from(
-            vec![
-                vec![spawn_call_fragment(
-                    true,
-                    r#"{"persona":"reviewer","instructions":"review the change","node":"n2","dir":"/work/other"}"#,
-                )],
-                vec![text_chunk("acknowledged")],
-                vec![text_chunk("thanks for the review")],
-            ],
-        )));
-        let child_scripts: Arc<Mutex<VecDeque<Vec<Value>>>> = Arc::new(Mutex::new(VecDeque::from(
-            vec![vec![text_chunk("the change looks good")]],
-        )));
-        let root_addr = scripted_provider(root_scripts).await;
-        let child_addr = scripted_provider(child_scripts).await;
-
-        let store = test_store().await;
-        let node_timeout = Duration::from_secs(4);
-        let nodes = Arc::new(NodeRegistry::new(node_timeout));
-        let commands = Arc::new(CommandQueue::new(node_timeout));
-        let tunnels = Arc::new(TunnelRegistry::new());
-        let providers = HashMap::from([
-            (
-                "main-model".to_string(),
-                openai_provider_with_model(root_addr, "main-model"),
-            ),
-            (
-                "reviewer-model".to_string(),
-                openai_provider_with_model(child_addr, "reviewer-model"),
-            ),
-        ]);
-        let personas = HashMap::from([
-            (
-                "coder".to_string(),
-                PersonaConfig {
-                    model: "main-model".into(),
-                    permission: Permission::ReadWrite,
-                    allowed_tools: "*".into(),
-                    description: "Makes changes".into(),
-                    system_prompt: None,
-                },
-            ),
-            (
-                "reviewer".to_string(),
-                PersonaConfig {
-                    model: "reviewer-model".into(),
-                    permission: Permission::ReadWrite,
-                    allowed_tools: "*".into(),
-                    description: "Reviews changes".into(),
-                    system_prompt: None,
-                },
-            ),
-        ]);
-        let loops = Arc::new(AgentRegistry::new(
-            Models::fixed(providers.clone(), None),
-            personas.clone(),
-        ));
-        let state = AppState {
-            registry: nodes.clone(),
-            commands: commands.clone(),
-            tunnels: tunnels.clone(),
-            directory: Directory::new(store.database.pool.clone()),
-            master_key: test_master_key(),
-            github: dead_github(),
-            loops,
-            personas,
-            default_persona: Some("coder".into()),
-            oauth_redirect_uri: None,
-            cors_origins: Vec::new(),
-            parked_after_days: 3,
-            identity_providers: IdentityProviders::default(),
-            sign_in: SignIn::default(),
-            mcp: idle_mcp(),
-            mcp_oauth: McpOAuthContext::new(client(), None),
-        };
-        let state = TestState::new(state, store).await;
-        let store = state.store.clone();
-        state.loops.attach_child_spawner(nodes, commands, tunnels);
-
-        let addr = serve(state.clone()).await;
-        let seen_n1: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_n2: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        fake_node(&state, addr, "n1", seen_n1.clone());
-        fake_node(&state, addr, "n2", seen_n2.clone());
-
-        // Both nodes are up before the root exists: the spawn tool refuses a
-        // node that is not.
-        wait_for("both fake nodes to register", {
-            let state = state.clone();
-            move || {
-                let state = state.clone();
-                async move {
-                    let now = SystemTime::now();
-                    state.registry.node(&test_team(), "n1", now).is_some()
-                        && state.registry.node(&test_team(), "n2", now).is_some()
-                }
-            }
-        })
-        .await;
-
-        let root = record_session(
-            &state,
-            json!({
-                "node": "n1",
-                "dir": "/work/repo",
-                "persona": "coder",
-                "prompt": "fan this out to the other machine"
-            }),
-        )
-        .await;
-        let root_id = root["id"].as_str().unwrap().to_string();
-
-        wait_for("the child report to reach the parent's thread", {
-            let store = store.clone();
-            let root_id = root_id.clone();
-            move || {
-                let store = store.clone();
-                let root_id = root_id.clone();
-                async move {
-                    let messages = store.messages(&root_id, false).await.unwrap();
-                    messages.iter().any(|(_, message)| {
-                        matches!(
-                            &message.block,
-                            Block::ChildEvent { text, .. } if text == "the change looks good"
-                        )
-                    })
-                }
-            }
-        })
-        .await;
-
-        let root_messages = store.messages(&root_id, false).await.unwrap();
-        let child_id = root_messages
-            .iter()
-            .find_map(|(_, message)| match &message.block {
-                Block::ToolResult { name, content, .. } if name == "spawn" => {
-                    content["child_id"].as_str().map(str::to_string)
-                }
-                _ => None,
-            })
-            .expect("the spawn result names the child");
-
-        let child = store
-            .get_session(&child_id)
-            .await
-            .unwrap()
-            .expect("the child's row exists");
-        assert_eq!(
-            child.node, "n2",
-            "the child runs on the node its caller named"
-        );
-        assert_eq!(child.dir, "/work/other");
-        assert_eq!(
-            child.parent_id.as_deref(),
-            Some(root_id.as_str()),
-            "a child on another node is still the caller's child"
-        );
-        assert_eq!(
-            child.repo_url, None,
-            "a child placed in a directory of its own holds no clone of the parent's repository"
-        );
-
-        let n2_seen = seen_n2.lock().unwrap().clone();
-        assert!(
-            n2_seen.iter().any(|command| matches!(
-                command,
-                NodeCommand::Start { session_id, dir, .. }
-                    if session_id == &child_id
-                        && dir.as_deref() == Some(std::path::Path::new("/work/other"))
-            )),
-            "n2 was asked to start the child's executor in the directory the caller named"
-        );
-        assert!(
-            !seen_n1
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|command| matches!(command, NodeCommand::Start { .. })),
-            "the parent's own node was never asked to start anything"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_spawn_with_no_directory_lands_where_the_node_chose() {
-        // The same cross-node placement, with no directory named: the node
-        // picks one under its own work directory and reports it back, and the
-        // child's row carries that path and no repository.
-        let root_scripts: Arc<Mutex<VecDeque<Vec<Value>>>> =
-            Arc::new(Mutex::new(VecDeque::from(vec![
-                vec![spawn_call_fragment(
-                    true,
-                    r#"{"persona":"reviewer","instructions":"review the change","node":"n2"}"#,
-                )],
-                vec![text_chunk("acknowledged")],
-                vec![text_chunk("thanks for the review")],
-            ])));
-        let child_scripts: Arc<Mutex<VecDeque<Vec<Value>>>> = Arc::new(Mutex::new(VecDeque::from(
-            vec![vec![text_chunk("the change looks good")]],
-        )));
-        let root_addr = scripted_provider(root_scripts).await;
-        let child_addr = scripted_provider(child_scripts).await;
-
-        let store = test_store().await;
-        let node_timeout = Duration::from_secs(4);
-        let nodes = Arc::new(NodeRegistry::new(node_timeout));
-        let commands = Arc::new(CommandQueue::new(node_timeout));
-        let tunnels = Arc::new(TunnelRegistry::new());
-        let providers = HashMap::from([
-            (
-                "main-model".to_string(),
-                openai_provider_with_model(root_addr, "main-model"),
-            ),
-            (
-                "reviewer-model".to_string(),
-                openai_provider_with_model(child_addr, "reviewer-model"),
-            ),
-        ]);
-        let personas = HashMap::from([
-            (
-                "coder".to_string(),
-                PersonaConfig {
-                    model: "main-model".into(),
-                    permission: Permission::ReadWrite,
-                    allowed_tools: "*".into(),
-                    description: "Makes changes".into(),
-                    system_prompt: None,
-                },
-            ),
-            (
-                "reviewer".to_string(),
-                PersonaConfig {
-                    model: "reviewer-model".into(),
-                    permission: Permission::ReadWrite,
-                    allowed_tools: "*".into(),
-                    description: "Reviews changes".into(),
-                    system_prompt: None,
-                },
-            ),
-        ]);
-        let loops = Arc::new(AgentRegistry::new(
-            Models::fixed(providers.clone(), None),
-            personas.clone(),
-        ));
-        let state = AppState {
-            registry: nodes.clone(),
-            commands: commands.clone(),
-            tunnels: tunnels.clone(),
-            directory: Directory::new(store.database.pool.clone()),
-            master_key: test_master_key(),
-            github: dead_github(),
-            loops,
-            personas,
-            default_persona: Some("coder".into()),
-            oauth_redirect_uri: None,
-            cors_origins: Vec::new(),
-            parked_after_days: 3,
-            identity_providers: IdentityProviders::default(),
-            sign_in: SignIn::default(),
-            mcp: idle_mcp(),
-            mcp_oauth: McpOAuthContext::new(client(), None),
-        };
-        let state = TestState::new(state, store).await;
-        let store = state.store.clone();
-        state.loops.attach_child_spawner(nodes, commands, tunnels);
-
-        let addr = serve(state.clone()).await;
-        let seen_n2: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        fake_node(&state, addr, "n1", Arc::new(Mutex::new(Vec::new())));
-        fake_node(&state, addr, "n2", seen_n2.clone());
-
-        wait_for("both fake nodes to register", {
-            let state = state.clone();
-            move || {
-                let state = state.clone();
-                async move {
-                    let now = SystemTime::now();
-                    state.registry.node(&test_team(), "n1", now).is_some()
-                        && state.registry.node(&test_team(), "n2", now).is_some()
-                }
-            }
-        })
-        .await;
-
-        let root = record_session(
-            &state,
-            json!({
-                "node": "n1",
-                "dir": "/work/repo",
-                "persona": "coder",
-                "prompt": "fan this out to the other machine"
-            }),
-        )
-        .await;
-        let root_id = root["id"].as_str().unwrap().to_string();
-
-        wait_for("the child report to reach the parent's thread", {
-            let store = store.clone();
-            let root_id = root_id.clone();
-            move || {
-                let store = store.clone();
-                let root_id = root_id.clone();
-                async move {
-                    let messages = store.messages(&root_id, false).await.unwrap();
-                    messages.iter().any(|(_, message)| {
-                        matches!(
-                            &message.block,
-                            Block::ChildEvent { text, .. } if text == "the change looks good"
-                        )
-                    })
-                }
-            }
-        })
-        .await;
-
-        let root_messages = store.messages(&root_id, false).await.unwrap();
-        let child_id = root_messages
-            .iter()
-            .find_map(|(_, message)| match &message.block {
-                Block::ToolResult { name, content, .. } if name == "spawn" => {
-                    content["child_id"].as_str().map(str::to_string)
-                }
-                _ => None,
-            })
-            .expect("the spawn result names the child");
-
-        let child = store
-            .get_session(&child_id)
-            .await
-            .unwrap()
-            .expect("the child's row exists");
-        assert_eq!(child.node, "n2");
-        assert_eq!(
-            child.dir,
-            format!("/work/{child_id}"),
-            "the row carries the directory the node chose, under its own work directory"
-        );
-        assert_eq!(
-            child.parent_id.as_deref(),
-            Some(root_id.as_str()),
-            "a child placed by another node is still the caller's child"
-        );
-        assert_eq!(
-            child.repo_url, None,
-            "a directory the node made holds no clone of the parent's repository"
-        );
-
-        let seen = seen_n2.lock().unwrap().clone();
-        let start = seen.iter().find_map(|command| match command {
-            NodeCommand::Start {
-                session_id, dir, ..
-            } if session_id == &child_id => Some(dir.clone()),
-            _ => None,
-        });
-        assert_eq!(
-            start,
-            Some(None),
-            "the start command carried no directory: choosing one was the node's to do"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_node_that_refuses_a_start_command_fails_the_spawn_cleanly() {
-        // A real node refuses a child executor whose directory sits outside
-        // its browse roots, even when the control plane requested it. The
-        // refusal must surface to the spawning parent as a spawn tool error,
-        // and no child session row may be left behind.
-        let root_scripts: Arc<Mutex<VecDeque<Vec<Value>>>> =
-            Arc::new(Mutex::new(VecDeque::from(vec![
-                vec![spawn_call_fragment(
-                    true,
-                    r#"{"persona":"reviewer","instructions":"review the change"}"#,
-                )],
-                vec![text_chunk("the spawn was refused; nothing else to do")],
-            ])));
-        let root_addr = scripted_provider(root_scripts).await;
-
-        let store = test_store().await;
-        let node_timeout = Duration::from_secs(4);
-        let nodes = Arc::new(NodeRegistry::new(node_timeout));
-        let commands = Arc::new(CommandQueue::new(node_timeout));
-        let tunnels = Arc::new(TunnelRegistry::new());
-        let providers = HashMap::from([
-            (
-                "main-model".to_string(),
-                openai_provider_with_model(root_addr, "main-model"),
-            ),
-            (
-                "reviewer-model".to_string(),
-                openai_provider_with_model(root_addr, "reviewer-model"),
-            ),
-        ]);
-        let personas = HashMap::from([
-            (
-                "coder".to_string(),
-                PersonaConfig {
-                    model: "main-model".into(),
-                    permission: Permission::ReadWrite,
-                    allowed_tools: "*".into(),
-                    description: "Makes changes".into(),
-                    system_prompt: None,
-                },
-            ),
-            (
-                "reviewer".to_string(),
-                PersonaConfig {
-                    model: "reviewer-model".into(),
-                    permission: Permission::ReadWrite,
-                    allowed_tools: "*".into(),
-                    description: "Reviews changes".into(),
-                    system_prompt: None,
-                },
-            ),
-        ]);
-        let loops = Arc::new(AgentRegistry::new(
-            Models::fixed(providers.clone(), None),
-            personas.clone(),
-        ));
-        let state = AppState {
-            registry: nodes.clone(),
-            commands: commands.clone(),
-            tunnels: tunnels.clone(),
-            directory: Directory::new(store.database.pool.clone()),
-            master_key: test_master_key(),
-            github: dead_github(),
-            loops,
-            personas,
-            default_persona: Some("coder".into()),
-            oauth_redirect_uri: None,
-            cors_origins: Vec::new(),
-            parked_after_days: 3,
-            identity_providers: IdentityProviders::default(),
-            sign_in: SignIn::default(),
-            mcp: idle_mcp(),
-            mcp_oauth: McpOAuthContext::new(client(), None),
-        };
-        let state = TestState::new(state, store).await;
-        let store = state.store.clone();
-        state.loops.attach_child_spawner(nodes, commands, tunnels);
-
-        // A node whose browse roots do not cover the parent's working copy:
-        // it refuses the child's start with the real node's outside-roots
-        // error. The commands it received are captured, so the test can see
-        // the refused start named the parent's directory.
-        let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        let addr = serve(state.clone()).await;
-        let client = enrolled_node_client(&state, "n1").await;
-        let seen_for_node = seen.clone();
-        let addr_for_node = addr;
-        tokio::spawn(async move {
-            let mut result: Option<CommandResult> = None;
-            loop {
-                let poll = json!({
-                    "node_name": "n1",
-                    "status": "up",
-                    "version": bosun_common::version::VERSION,
-                    "result": result,
-                });
-                let response: Value = match client
-                    .post(format!("http://{addr_for_node}/node/v1/poll"))
-                    .json(&poll)
-                    .send()
-                    .await
-                {
-                    Ok(response) => response.json().await.unwrap(),
-                    Err(_) => break,
-                };
-                let Some(command) = response["command"].clone().as_object().cloned() else {
-                    result = None;
-                    continue;
-                };
-                let command: NodeCommand = serde_json::from_value(Value::Object(command)).unwrap();
-                seen_for_node.lock().unwrap().push(command.clone());
-                match command {
-                    NodeCommand::Start { .. } => {
-                        result = Some(CommandResult::Error {
-                            id: command.id(),
-                            message: "directory /work/repo is outside the configured browse roots"
-                                .to_string(),
-                        });
-                    }
-                    NodeCommand::Stop { .. } => {
-                        result = Some(CommandResult::Stop { id: command.id() });
-                    }
-                    _ => break,
-                }
-            }
-        });
-
-        // Register the node before the root session exists: the spawn tool
-        // call refuses a node that is not up.
-        let state_for_ready = state.clone();
-        wait_for("the fake node to register", move || {
-            let state = state_for_ready.clone();
-            async move {
-                state
-                    .registry
-                    .node(&test_team(), "n1", SystemTime::now())
-                    .is_some()
-            }
-        })
-        .await;
-
-        let client = crate::api::tests::client();
-        let root = record_session(
-            &state,
-            json!({
-                "node": "n1",
-                "dir": "/work/repo",
-                "persona": "coder",
-                "prompt": "review the change for me"
-            }),
-        )
-        .await;
-        let root_id = root["id"].as_str().unwrap().to_string();
-
-        wait_for("the refused spawn to reach the parent as a tool error", || {
-            let store = store.clone();
-            let root_id = root_id.clone();
-            async move {
-                let messages = store.messages(&root_id, false).await.unwrap();
-                messages.iter().any(|(_, message)| {
-                    matches!(&message.block, Block::ToolResult { name, is_error, .. } if name == "spawn" && *is_error)
-                })
-            }
-        })
-        .await;
-        wait_for("the root to recover and wait for input", || {
-            let store = store.clone();
-            let root_id = root_id.clone();
-            async move {
-                let stored = store.get_session(&root_id).await.unwrap().unwrap();
-                stored.state == SessionState::WaitingForInput
-            }
-        })
-        .await;
-
-        let root_messages = store.messages(&root_id, false).await.unwrap();
-        let error_text: String = root_messages
-            .iter()
-            .find_map(|(_, message)| match &message.block {
-                Block::ToolResult { name, content, .. } if name == "spawn" => {
-                    content["error"].as_str().map(str::to_string)
-                }
-                _ => None,
-            })
-            .expect("the spawn tool result carries the refusal");
-        assert!(
-            error_text.contains("outside the configured browse roots"),
-            "the refusal must name the browse-root escape: {error_text}"
-        );
-
-        let sessions: Value = client
-            .get(format!("http://{addr}/api/v1/teams/team-a/sessions"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(
-            sessions.as_array().unwrap().len(),
-            1,
-            "a refused start must leave no child session row behind"
-        );
-
-        let start = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|command| match command {
-                NodeCommand::Start {
-                    session_id,
-                    dir,
-                    permission,
-                    ..
-                } => Some((session_id.clone(), dir.clone(), *permission)),
-                _ => None,
-            });
-        let (child_id, start_dir, start_permission) =
-            start.expect("a Start command for the child's executor was queued");
-        assert_eq!(start_dir, Some(std::path::PathBuf::from("/work/repo")));
-        assert_eq!(start_permission, Permission::ReadWrite);
-        assert!(
-            store.get_session(&child_id).await.unwrap().is_none(),
-            "the refused child must never reach the store"
-        );
     }
 
     /// Builds a control-plane state whose root and its one child each run a
@@ -9727,153 +9031,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_persona_switch_toggles_the_executor_permission_only_when_it_differs() {
-        // A stub node whose relay records every permission operation it
-        // receives, reached through a registered tunnel like a node's.
-        let seen: Arc<Mutex<Vec<Permission>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_for_node = seen.clone();
-
-        let (cp_side, node_side) = tokio::io::duplex(1 << 20);
-        let (cp_tunnel, _) = Tunnel::new(cp_side);
-        let (node_tunnel, mut opens) = Tunnel::new(node_side);
-        let tunnels = Arc::new(TunnelRegistry::new());
-        // The session helper puts s1 on node n1 of the test team, and the
-        // registry is keyed by team and node, so that tunnel is what the
-        // permission toggle opens on.
-        tunnels.register(&test_team(), "n1", cp_tunnel);
-        tokio::spawn(async move {
-            while let Some(event) = opens.recv().await {
-                let tunnel = node_tunnel.clone();
-                let seen = seen_for_node.clone();
-                tokio::spawn(async move {
-                    let Some(mut logical) = tunnel.attach(event.conn_id, event.rx) else {
-                        return;
-                    };
-                    let Ok(Some(ToolOp::SetPermission { permission })) =
-                        read_tool_frame::<_, ToolOp>(&mut logical).await
-                    else {
-                        return;
-                    };
-                    seen.lock().unwrap().push(permission);
-                    let _ = write_tool_frame(&mut logical, &ToolMsg::Ack).await;
-                });
-            }
-        });
-
-        let store = test_store().await;
-        let state = AppState {
-            registry: Arc::new(NodeRegistry::new(Duration::from_secs(30))),
-            commands: Arc::new(CommandQueue::new(Duration::from_secs(30))),
-            tunnels,
-            directory: Directory::new(store.database.pool.clone()),
-            master_key: test_master_key(),
-            github: dead_github(),
-            loops: Arc::new(AgentRegistry::new(
-                Models::fixed(
-                    HashMap::from([(
-                        "m".to_string(),
-                        Arc::new(DummyProvider) as Arc<dyn Provider>,
-                    )]),
-                    None,
-                ),
-                HashMap::new(),
-            )),
-            personas: HashMap::from([
-                (
-                    "coder".to_string(),
-                    persona_config("m", Permission::ReadWrite, "*", None),
-                ),
-                (
-                    "reviewer".to_string(),
-                    persona_config("m", Permission::ReadOnly, "*", None),
-                ),
-                (
-                    "architect".to_string(),
-                    persona_config("m", Permission::ReadWrite, "*", None),
-                ),
-            ]),
-            default_persona: Some("coder".into()),
-            oauth_redirect_uri: None,
-            cors_origins: Vec::new(),
-            parked_after_days: 3,
-            identity_providers: IdentityProviders::default(),
-            sign_in: SignIn::default(),
-            mcp: idle_mcp(),
-            mcp_oauth: McpOAuthContext::new(client(), None),
-        };
-        let state = TestState::new(state, store).await;
-        let store = state.store.clone();
-        store
-            .create_session(&session("s1"), TEST_USER)
-            .await
-            .unwrap();
-        let addr = serve(state.clone()).await;
-        let client = client();
-
-        // coder (read_write) -> reviewer (read_only): the executor toggles.
-        let response = client
-            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
-            .json(&json!({ "persona": "reviewer" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [Permission::ReadOnly],
-            "the executor receives the new read-only permission"
-        );
-
-        // reviewer (read_only) -> architect (read_write): the executor toggles.
-        let response = client
-            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
-            .json(&json!({ "persona": "architect" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            store
-                .get_session("s1")
-                .await
-                .unwrap()
-                .unwrap()
-                .persona
-                .as_deref(),
-            Some("architect")
-        );
-        {
-            let permissions = seen.lock().unwrap();
-            assert_eq!(*permissions, [Permission::ReadOnly, Permission::ReadWrite]);
-        }
-
-        // architect (read_write) -> coder (read_write): the permission does
-        // not differ, so the executor is not touched again.
-        let response = client
-            .patch(format!("http://{addr}/api/v1/teams/team-a/sessions/s1"))
-            .json(&json!({ "persona": "coder" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            seen.lock().unwrap().len(),
-            2,
-            "a same-permission switch never reaches the executor"
-        );
-        assert_eq!(
-            store
-                .get_session("s1")
-                .await
-                .unwrap()
-                .unwrap()
-                .persona
-                .as_deref(),
-            Some("coder")
-        );
-    }
-
-    #[tokio::test]
     async fn events_stream_replays_after_a_sequence() {
         let state = test_state().await;
         let store = state.store.clone();
@@ -10499,7 +9656,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_first_message_about_a_decision_opens_a_read_only_chat_cut_at_the_decision() {
-        let (state, addr, bodies, seen, node, decision) =
+        let (state, addr, bodies, _seen, node, decision) =
             state_with_a_decision(&["the chat's first answer", "a", "b", "c"]).await;
         let client = client();
         let send = |id: i64, content: &'static str| {
@@ -10536,24 +9693,28 @@ pub(crate) mod tests {
             (None, chat_id.as_str())
         );
         assert_eq!((chat.node.as_str(), chat.dir.as_str()), ("n1", "/tmp/x"));
-        let started = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|command| match command {
-                NodeCommand::Start {
-                    session_id,
-                    dir,
-                    permission,
-                    ..
-                } if *session_id == chat_id => Some((dir.clone(), *permission)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
         assert_eq!(
-            started,
-            [(Some(PathBuf::from("/tmp/x")), Permission::ReadOnly)],
-            "the chat reads the maker's working copy and changes nothing"
+            state
+                .store
+                .conversation_place(&chat_id)
+                .await
+                .unwrap()
+                .workspaces,
+            state
+                .store
+                .conversation_place("root")
+                .await
+                .unwrap()
+                .workspaces
+                .into_iter()
+                .map(|mut workspace| {
+                    workspace.id = format!("{chat_id}:{}", workspace.id);
+                    workspace.conversation_id = chat_id.clone();
+                    workspace.made_dir = false;
+                    workspace
+                })
+                .collect::<Vec<_>>(),
+            "the chat reads where its maker's conversation works"
         );
         assert_eq!(
             state.store.messages("root", true).await.unwrap().len(),
@@ -10608,13 +9769,6 @@ pub(crate) mod tests {
                 .contains(&"and 20 s?".to_string()),
             "a later message goes to the same chat"
         );
-        let starts = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|command| matches!(command, NodeCommand::Start { .. }))
-            .count();
-        assert_eq!(starts, 1, "one chat per decision");
 
         let crew: Value = signed_get(format!(
             "http://{addr}/api/v1/teams/team-a/sessions/{chat_id}/crew"
@@ -10643,30 +9797,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_first_message_that_loses_the_race_goes_to_the_chat_that_won() {
-        let (state, addr, _, seen, node, decision) = state_with_a_decision(&["a", "b"]).await;
-        node.abort();
-        // Another first message opens the chat while this one waits for the
-        // node to start its executor.
-        let store = state.store.clone();
+    async fn a_first_message_that_finds_a_chat_open_goes_to_that_chat() {
+        let (state, addr, _, _seen, node, decision) = state_with_a_decision(&["a", "b"]).await;
         let id = decision.id;
-        let node = fake_node_with(
-            &state,
-            addr,
-            "n1",
-            seen.clone(),
-            Arc::new(move || {
-                let store = store.clone();
-                Box::pin(async move {
-                    let mut won = session("chat-won");
-                    won.permission = Permission::ReadOnly;
-                    store
-                        .open_decision_chat(id, &won, TEST_USER, &[], "the other message")
-                        .await
-                        .unwrap();
-                })
-            }),
-        );
+        let mut won = session("chat-won");
+        won.permission = Permission::ReadOnly;
+        state
+            .store
+            .open_decision_chat(id, &won, TEST_USER, &[], "the other message")
+            .await
+            .unwrap();
 
         let sent = client()
             .post(format!(
@@ -10684,33 +9824,13 @@ pub(crate) mod tests {
                 .last()
                 .map(String::as_str),
             Some("why?"),
-            "the message goes to the chat that won"
+            "the message goes to the chat that is open"
         );
-        let lost = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|command| match command {
-                NodeCommand::Start { session_id, .. } => Some(session_id.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert!(state.store.get_session(&lost).await.unwrap().is_none());
-        wait_for("the losing executor to stop", || {
-            let seen = seen.clone();
-            let lost = lost.clone();
-            async move {
-                seen.lock().unwrap().iter().any(|command| {
-                    matches!(command, NodeCommand::Stop { session_id, .. } if *session_id == lost)
-                })
-            }
-        })
-        .await;
         node.abort();
     }
 
     #[tokio::test]
-    async fn a_chat_needs_its_makers_model_and_node() {
+    async fn a_chat_needs_its_makers_model() {
         let (state, addr, _, _, node, _) = state_with_a_decision(&[]).await;
         let decision_of = |id: &'static str, model: &'static str, node: &'static str| {
             let store = state.store.clone();
@@ -10726,7 +9846,6 @@ pub(crate) mod tests {
                     .id
             }
         };
-        let off_node = decision_of("off-node", "main-model", "n9").await;
         let no_model = decision_of("no-model", "missing", "n1").await;
         let send = |id: i64| {
             client()
@@ -10736,9 +9855,6 @@ pub(crate) mod tests {
                 .json(&json!({ "content": "why?" }))
                 .send()
         };
-        let refused = send(off_node).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(error_code(refused).await, "node_not_up");
         let refused = send(no_model).await.unwrap();
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
         assert_eq!(error_code(refused).await, "chat_model_not_configured");
@@ -13131,6 +12247,13 @@ pub(crate) mod tests {
             "and no summary of its own, though the original has one"
         );
         assert_ne!(fork.dir, original.dir, "the fork gets its own working copy");
+        let place = state.store.conversation_place(&fork.id).await.unwrap();
+        assert_eq!(
+            (place.workspaces.len(), place.workspaces[0].path.as_str()),
+            (1, fork.dir.as_str()),
+            "the fork's conversation lists its own clone"
+        );
+        assert_eq!(place.clones[0].name, ".");
         assert_eq!(
             fork.state,
             SessionState::WaitingForInput,
@@ -13204,12 +12327,15 @@ pub(crate) mod tests {
                     .collect::<Vec<String>>()
             })
             .unwrap_or_default();
-        // A user's message opens with the time it was written.
+        // A user's message opens with the time it was written. The newest
+        // one carries the session context after it.
         let ends_with = |end: &str| carried.iter().any(|text| text.ends_with(end));
+        let holds = |part: &str| carried.iter().any(|text| text.contains(part));
         assert!(
             ends_with("UTC] the task")
                 && ends_with("the reply")
-                && ends_with("UTC] take it further"),
+                && holds("UTC] take it further\n\n[session context]")
+                && holds(&format!("- clone {}: ", fork.dir)),
             "the fork's first request carries the copied thread and the new message: {carried:?}"
         );
         // The copy keeps the time the original was written.
@@ -13443,10 +12569,25 @@ pub(crate) mod tests {
                 &Block::ToolCall {
                     id: "call-1".into(),
                     name: "shell".into(),
-                    args: json!({ "command": "make" }),
+                    args: json!({ "machine": "n1", "dir": "/tmp/x", "command": "make" }),
                     continues_completion: false,
                 },
             )
+            .await
+            .unwrap();
+
+        state
+            .store
+            .create_workspace(&bosun_store::workspaces::Workspace {
+                id: "w1".into(),
+                conversation_id: "running".into(),
+                machine: "n1".into(),
+                path: "/tmp/x".into(),
+                note: String::new(),
+                made_dir: false,
+                created_by: "running".into(),
+                created_at_secs: 0,
+            })
             .await
             .unwrap();
 
@@ -17141,14 +16282,7 @@ pub(crate) mod tests {
         name: &'static str,
     ) -> Arc<Mutex<Vec<NodeCommand>>> {
         let seen: Arc<Mutex<Vec<NodeCommand>>> = Arc::new(Mutex::new(Vec::new()));
-        fake_node_in(
-            state,
-            addr,
-            team,
-            name,
-            seen.clone(),
-            Arc::new(|| Box::pin(async {})),
-        );
+        fake_node_in(state, addr, team, name, seen.clone());
         let team_id = TeamId::trusted(team.to_string()).unwrap();
         wait_for("the fake node to register", || {
             let state = state.clone();
@@ -17198,6 +16332,72 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_with_a_source_starts_its_conversation_with_that_workspace() {
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
+        let addr = serve(state.clone()).await;
+        start_fake_node(&state, addr, "node-1").await;
+
+        let session: Session = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .json(&json!({
+                "node": "node-1",
+                "source": { "dir": { "path": "/work/repo" } },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let place: bosun_common::types::ConversationPlaceView = signed_get(format!(
+            "http://{addr}/api/v1/teams/team-a/sessions/{}/place",
+            session.id
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(place.machines.len(), 1);
+        let machine = &place.machines[0];
+        assert_eq!(machine.name, "node-1");
+        assert_eq!(machine.kind, bosun_common::types::MachineKind::Persistent);
+        assert_eq!(machine.workspaces.len(), 1);
+        assert_eq!(machine.workspaces[0].path, "/work/repo");
+        assert_eq!(machine.workspaces[0].made_by.session_id, session.id);
+        assert_eq!(place.sandbox_limit, 3);
+    }
+
+    #[tokio::test]
+    async fn a_session_with_a_goal_only_starts_with_no_machine_and_a_node_needs_a_source() {
+        let state = state_with_personas(&["test"], &[("coder", "test")], Some("coder")).await;
+        let addr = serve(state.clone()).await;
+        let seen = start_fake_node(&state, addr, "node-1").await;
+
+        let response = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .json(&json!({ "prompt": "fix the timeout" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Session = response.json().await.unwrap();
+        assert!(session.node.is_empty() && session.dir.is_empty());
+        assert!(seen.lock().unwrap().is_empty(), "no node did any work");
+        let place = state.store.conversation_place(&session.id).await.unwrap();
+        assert!(place.workspaces.is_empty() && place.sandboxes.is_empty());
+
+        let refused = client()
+            .post(format!("http://{addr}/api/v1/teams/team-a/sessions"))
+            .json(&json!({ "node": "node-1", "prompt": "x" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(refused).await, "node_needs_source");
+    }
+
+    #[tokio::test]
     async fn no_log_line_holds_the_prompt_a_message_a_tool_output_or_a_model_reply() {
         let logs = capture_logs();
         let marker = format!("marker-{}", uuid::Uuid::new_v4());
@@ -17205,7 +16405,7 @@ pub(crate) mod tests {
             vec![tool_call_fragment(
                 "call-1",
                 "file_read",
-                &json!({ "path": format!("{marker}.txt") }).to_string(),
+                &json!({ "machine": "node-1", "path": format!("/work/{marker}.txt") }).to_string(),
             )],
             vec![text_chunk(&format!("the file says {marker}"))],
             vec![text_chunk(&format!("again {marker}"))],
@@ -17873,6 +17073,8 @@ pub(crate) mod tests {
             ApiError::SecretNotFound { name: id() },
             ApiError::GithubTokenMissing,
             ApiError::NoWorkingCopy { id: id() },
+            ApiError::CloneNotFound { id: id() },
+            ApiError::CloneRequired { clones: id() },
             ApiError::PathInvalid { path: id() },
             ApiError::NoBranch { id: id() },
             ApiError::NoOrigin { id: id() },
@@ -17927,11 +17129,12 @@ pub(crate) mod tests {
             ApiError::NoNodeAvailable,
             ApiError::FolderNeedsNode,
             ApiError::NodeRunsNoSessions { node: id() },
-            ApiError::SandboxNeedsRepository,
+            ApiError::NodeNeedsSource,
             ApiError::TemplateNotFound { name: id() },
             ApiError::TemplateInUse { name: id() },
             ApiError::TemplateInvalid { detail: id() },
             ApiError::JobNotFound { id: id() },
+            ApiError::SandboxNotFound { id: id() },
             ApiError::ForkNeedsMachine { id: id() },
             ApiError::TrialRefused { detail: id() },
             ApiError::Internal(anyhow::anyhow!("failed to read the sessions")),
@@ -17945,11 +17148,12 @@ pub(crate) mod tests {
             | ApiError::NoNodeAvailable
             | ApiError::FolderNeedsNode
             | ApiError::NodeRunsNoSessions { .. }
-            | ApiError::SandboxNeedsRepository
+            | ApiError::NodeNeedsSource
             | ApiError::TemplateNotFound { .. }
             | ApiError::TemplateInUse { .. }
             | ApiError::TemplateInvalid { .. }
             | ApiError::JobNotFound { .. }
+            | ApiError::SandboxNotFound { .. }
             | ApiError::ForkNeedsMachine { .. }
             | ApiError::TrialRefused { .. }
             | ApiError::NodePredatesAutoUpdate { .. }
@@ -17990,6 +17194,8 @@ pub(crate) mod tests {
             | ApiError::SecretNotFound { .. }
             | ApiError::GithubTokenMissing
             | ApiError::NoWorkingCopy { .. }
+            | ApiError::CloneNotFound { .. }
+            | ApiError::CloneRequired { .. }
             | ApiError::PathInvalid { .. }
             | ApiError::NoBranch { .. }
             | ApiError::NoOrigin { .. }
@@ -18177,6 +17383,8 @@ pub(crate) mod tests {
         ("PATCH", "/decisions/1"),
         ("POST", "/decisions/1/change"),
         ("POST", "/decisions/1/messages"),
+        ("GET", "/sessions/s1/place"),
+        ("DELETE", "/sessions/s1/sandboxes/b1"),
         ("GET", "/sessions/s1/changes"),
         ("GET", "/sessions/s1/changes/diff?path=a"),
         ("POST", "/sessions/s1/changes/messages"),

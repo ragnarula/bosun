@@ -1,7 +1,9 @@
-//! The Edits view's routes: a session's changes read from its working copy,
-//! one file's diff, the branch's pull request on GitHub, push, opening a pull
-//! request, and a message to the root about one file. The `GITHUB_TOKEN`
-//! secret is the token for push to GitHub over HTTPS and for GitHub's API.
+//! The Edits view's routes: the changes in one clone of a conversation, one
+//! file's diff, the clone's pull request on GitHub, push, opening a pull
+//! request, and a message to the root about one file. Each route names the
+//! clone with `clone`; a conversation with one clone needs none. The
+//! `GITHUB_TOKEN` secret is the token for push to GitHub over HTTPS and for
+//! GitHub's API.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use bosun_common::edits::BranchPullRequest;
 use bosun_common::edits::ChangesQuery;
 use bosun_common::edits::Check;
 use bosun_common::edits::CheckState;
+use bosun_common::edits::CloneQuery;
 use bosun_common::edits::DiffQuery;
 use bosun_common::edits::EditMessageRequest;
 use bosun_common::edits::GITHUB_TOKEN_SECRET;
@@ -53,8 +56,8 @@ use crate::git_state_cache::WorkingCopy;
 use crate::skills_repos::GitHubClient;
 use crate::tools::call_executor;
 
-/// The session's changes against the main branch, from the control plane's
-/// last read of its working copy unless a read is due.
+/// The clone's changes against the main branch, from the control plane's
+/// last read of it unless a read is due.
 #[instrument(skip_all, fields(team_id = %caller.team_id.as_str(), user_id = %caller.user_id, session_id = %id))]
 pub(crate) async fn changes(
     State(state): State<Arc<AppState>>,
@@ -67,7 +70,8 @@ pub(crate) async fn changes(
     } else {
         Freshness::Cached
     };
-    let (_, read) = git_state(&state, &caller.store, &id, freshness).await?;
+    let target = target(&caller.store, &id, query.clone.as_deref()).await?;
+    let read = git_state(&state, &caller.store, &target, freshness).await?;
     Ok(Json(SessionChanges::from_git_state(
         &read.git,
         read.read_at_ms,
@@ -85,19 +89,20 @@ pub(crate) async fn diff(
     if !working_copy_path_is_valid(&query.path) {
         return Err(ApiError::PathInvalid { path: query.path });
     }
-    let session = session(&caller.store, &id).await?;
+    let target = target(&caller.store, &id, query.clone.as_deref()).await?;
     let reply = executor_call(
         &state,
         &caller.store,
-        &session,
+        &target,
         "git_diff",
-        &json!({ "path": query.path }),
+        json!({ "path": query.path }),
     )
     .await?;
     let diff: Option<FileDiff> =
         serde_json::from_value(reply).context("failed to read the node's diff")?;
-    diff.map(Json)
-        .ok_or(ApiError::NoWorkingCopy { id: session.id })
+    diff.map(Json).ok_or(ApiError::NoWorkingCopy {
+        id: target.session.id,
+    })
 }
 
 /// The reader writes to the tree's root about the edit to one file, which
@@ -107,6 +112,7 @@ pub(crate) async fn edit_message_route(
     State(state): State<Arc<AppState>>,
     caller: Caller,
     ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
+    ApiQuery(query): ApiQuery<CloneQuery>,
     ApiJson(req): ApiJson<EditMessageRequest>,
 ) -> Result<StatusCode, ApiError> {
     let content = req.content.trim();
@@ -116,12 +122,20 @@ pub(crate) async fn edit_message_route(
     if !working_copy_path_is_valid(&req.path) {
         return Err(ApiError::PathInvalid { path: req.path });
     }
-    let session = session(&caller.store, &id).await?;
+    let target = target(&caller.store, &id, query.clone.as_deref()).await?;
+    // The message names the file on its machine, so the agent finds it in
+    // whichever clone it is.
+    let file = format!(
+        "{}/{} on {}",
+        target.dir.trim_end_matches('/'),
+        req.path,
+        target.machine
+    );
     message_root(
         &state,
         &caller.store,
-        &session.owner_id,
-        edit_message(&req.path, content),
+        target.session.conversation_id(),
+        edit_message(&file, content),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -133,8 +147,10 @@ pub(crate) async fn pull_request(
     State(state): State<Arc<AppState>>,
     caller: Caller,
     ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
+    ApiQuery(query): ApiQuery<CloneQuery>,
 ) -> Result<Json<BranchPullRequest>, ApiError> {
-    let (_, read) = git_state(&state, &caller.store, &id, Freshness::Cached).await?;
+    let target = target(&caller.store, &id, query.clone.as_deref()).await?;
+    let read = git_state(&state, &caller.store, &target, Freshness::Cached).await?;
     let git = &read.git;
     let target = match github_target(&state, &caller.store, git, TokenUse::Read).await? {
         Ok(target) => target,
@@ -155,13 +171,15 @@ pub(crate) async fn open_pull_request(
     State(state): State<Arc<AppState>>,
     caller: Caller,
     ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
+    ApiQuery(query): ApiQuery<CloneQuery>,
     ApiJson(req): ApiJson<OpenPullRequestRequest>,
 ) -> Result<Json<PullRequest>, ApiError> {
     let title = req.title.trim();
     if title.is_empty() {
         return Err(ApiError::TitleEmpty);
     }
-    let (_, read) = git_state(&state, &caller.store, &id, Freshness::Cached).await?;
+    let target = target(&caller.store, &id, query.clone.as_deref()).await?;
+    let read = git_state(&state, &caller.store, &target, Freshness::Cached).await?;
     let target = match github_target(&state, &caller.store, &read.git, TokenUse::Counted).await? {
         Ok(target) => target,
         Err(PrUnavailable::NoToken) => return Err(ApiError::GithubTokenMissing),
@@ -198,7 +216,7 @@ pub(crate) async fn open_pull_request(
     Ok(Json(opened))
 }
 
-/// Runs `git push -u origin HEAD` in the session's working copy through the
+/// Runs `git push -u origin HEAD` in the clone through the
 /// executor's `git_push`. An `origin` on GitHub over HTTPS needs the
 /// `GITHUB_TOKEN` secret; any other `origin` pushes with the node's own
 /// credentials, such as its SSH keys.
@@ -207,8 +225,10 @@ pub(crate) async fn push(
     State(state): State<Arc<AppState>>,
     caller: Caller,
     ApiPath(IdPath { id }): ApiPath<IdPath<String>>,
+    ApiQuery(query): ApiQuery<CloneQuery>,
 ) -> Result<Json<PushResult>, ApiError> {
-    let (session, read) = git_state(&state, &caller.store, &id, Freshness::Now).await?;
+    let target = target(&caller.store, &id, query.clone.as_deref()).await?;
+    let read = git_state(&state, &caller.store, &target, Freshness::Now).await?;
     let needs_token = read.git.origin.as_deref().is_some_and(is_github_https);
     let secrets: &[&str] = if needs_token {
         let names = caller.store.secret_names().await?;
@@ -222,15 +242,15 @@ pub(crate) async fn push(
     let reply = executor_call(
         &state,
         &caller.store,
-        &session,
+        &target,
         "git_push",
-        &json!({ "secrets": secrets }),
+        json!({ "secrets": secrets }),
     )
     .await;
     state
         .loops
         .git_states
-        .reader_changed(&WorkingCopy::of(&caller.team_id, &session));
+        .reader_changed(&target.copy(&caller.team_id));
     let reply = reply?;
     let outcome: PushOutcome =
         serde_json::from_value(reply).context("failed to read the node's push outcome")?;
@@ -259,39 +279,114 @@ fn is_github_https(origin: &str) -> bool {
         && github_repo(origin).is_some()
 }
 
-async fn session(store: &TeamStore, id: &str) -> Result<Session, ApiError> {
-    store
-        .get_session(id)
-        .await?
-        .ok_or_else(|| ApiError::SessionNotFound { id: id.to_string() })
+/// The clone an Edits request acts on: the session it was asked through,
+/// and the clone's machine and directory.
+struct Target {
+    session: Session,
+    machine: String,
+    dir: String,
 }
 
-fn ensure_node_up(state: &AppState, store: &TeamStore, session: &Session) -> Result<(), ApiError> {
-    if state.tunnels.has_tunnel(store.team_id(), &session.node) {
+impl Target {
+    fn copy(&self, team: &bosun_store::team_store::TeamId) -> WorkingCopy {
+        WorkingCopy::at(team, &self.machine, &self.dir)
+    }
+}
+
+/// The clone `clone` of session `id`'s conversation, or its only one. A
+/// conversation with no clone uses its only workspace, as a session started
+/// in a folder that is a repository does.
+async fn target(store: &TeamStore, id: &str, clone: Option<&str>) -> Result<Target, ApiError> {
+    let session = store
+        .get_session(id)
+        .await?
+        .ok_or_else(|| ApiError::SessionNotFound { id: id.to_string() })?;
+    let place = store.conversation_place(session.conversation_id()).await?;
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    for workspace in &place.workspaces {
+        for repo in place.clones_of(&workspace.id) {
+            candidates.push((
+                repo.id.clone(),
+                workspace.machine.clone(),
+                repo.path_in(&workspace.path),
+            ));
+        }
+    }
+    if candidates.is_empty() {
+        candidates = place
+            .workspaces
+            .iter()
+            .map(|w| (w.id.clone(), w.machine.clone(), w.path.clone()))
+            .collect();
+    }
+    let chosen = match clone {
+        Some(clone) => candidates
+            .into_iter()
+            .find(|(candidate, _, _)| candidate == clone)
+            .ok_or_else(|| ApiError::CloneNotFound {
+                id: clone.to_string(),
+            })?,
+        None => match candidates.len() {
+            0 => {
+                return Err(ApiError::NoWorkingCopy {
+                    id: session.id.clone(),
+                });
+            }
+            1 => candidates.remove(0),
+            _ => {
+                return Err(ApiError::CloneRequired {
+                    clones: candidates
+                        .iter()
+                        .map(|(id, machine, dir)| format!("{id} ({dir} on {machine})"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
+        },
+    };
+    let (_, machine, dir) = chosen;
+    Ok(Target {
+        session,
+        machine,
+        dir,
+    })
+}
+
+fn ensure_node_up(state: &AppState, store: &TeamStore, machine: &str) -> Result<(), ApiError> {
+    if state.tunnels.has_tunnel(store.team_id(), machine) {
         Ok(())
     } else {
         Err(ApiError::NodeNotUp {
-            node: session.node.clone(),
+            node: machine.to_string(),
         })
     }
 }
 
-/// Runs a read on the session's node and returns its result. A refusal is
+/// Runs a read in the clone and returns its result. A refusal is
 /// `node_rejected` with the executor's reason.
 async fn executor_call(
     state: &AppState,
     store: &TeamStore,
-    session: &Session,
+    target: &Target,
     op: &str,
-    args: &Value,
+    mut args: Value,
 ) -> Result<Value, ApiError> {
-    ensure_node_up(state, store, session)?;
-    let outcome = call_executor(&state.tunnels, store, &session.id, op, args)
-        .await
-        .with_context(|| format!("failed to call {op} on the node"))?;
+    ensure_node_up(state, store, &target.machine)?;
+    args["dir"] = json!(target.dir);
+    let outcome = call_executor(
+        &state.tunnels,
+        store,
+        &target.session.id,
+        target.session.permission,
+        &target.machine,
+        op,
+        &args,
+    )
+    .await
+    .with_context(|| format!("failed to call {op} on the node"))?;
     if outcome.is_error {
         return Err(ApiError::NodeRejected {
-            node: session.node.clone(),
+            node: target.machine.clone(),
             detail: outcome.content["error"]
                 .as_str()
                 .unwrap_or_default()
@@ -301,44 +396,43 @@ async fn executor_call(
     Ok(outcome.content)
 }
 
-/// The session's working copy read through the control plane's cache.
+/// The clone read through the control plane's cache.
 async fn git_state(
     state: &AppState,
     store: &TeamStore,
-    id: &str,
+    target: &Target,
     freshness: Freshness,
-) -> Result<(Session, Arc<GitRead>), ApiError> {
-    let session = session(store, id).await?;
+) -> Result<Arc<GitRead>, ApiError> {
     // A cached read must not hide a node that is down.
-    ensure_node_up(state, store, &session)?;
+    ensure_node_up(state, store, &target.machine)?;
     let read = async {
         let read_at_ms = bosun_common::time::unix_ms(SystemTime::now());
-        let git = read_git_state(state, store, &session).await?;
+        let git = read_git_state(state, store, target).await?;
         Ok::<_, ApiError>(GitRead { git, read_at_ms })
     };
     let read = state
         .loops
         .git_states
         .read(
-            WorkingCopy::of(store.team_id(), &session),
+            target.copy(store.team_id()),
             Instant::now(),
             freshness,
             read,
         )
         .await?;
-    Ok((session, read))
+    Ok(read)
 }
 
 async fn read_git_state(
     state: &AppState,
     store: &TeamStore,
-    session: &Session,
+    target: &Target,
 ) -> Result<GitState, ApiError> {
-    let reply = executor_call(state, store, session, "git_state", &json!({})).await?;
+    let reply = executor_call(state, store, target, "git_state", json!({})).await?;
     let git: Option<GitState> =
         serde_json::from_value(reply).context("failed to read the node's git state")?;
     git.ok_or_else(|| ApiError::NoWorkingCopy {
-        id: session.id.clone(),
+        id: target.session.id.clone(),
     })
 }
 
@@ -608,6 +702,25 @@ mod tests {
 
     const TOKEN: &str = "ghp_test_token_value";
 
+    /// Writes the workspace that `session(id)` works in: its directory on
+    /// node n1, as a session started in a folder has.
+    async fn seed_workspace(store: &TeamStore, id: &str) {
+        let session = session(id);
+        store
+            .create_workspace(&bosun_store::workspaces::Workspace {
+                id: format!("w-{id}"),
+                conversation_id: session.owner_id.clone(),
+                machine: session.node.clone(),
+                path: session.dir.clone(),
+                note: String::new(),
+                made_dir: false,
+                created_by: id.to_string(),
+                created_at_secs: 0,
+            })
+            .await
+            .unwrap();
+    }
+
     /// One operation the fake node received.
     #[derive(Debug, Clone)]
     struct Received {
@@ -817,6 +930,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
 
         let body: Value = signed_get(format!(
@@ -857,6 +971,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let url = format!("http://{addr}/api/v1/teams/team-a/sessions/s1/changes");
 
@@ -890,6 +1005,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let url = format!("http://{addr}/api/v1/teams/team-a/sessions/s1/changes");
         let client = client();
@@ -926,6 +1042,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let client = client();
 
@@ -960,6 +1077,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let url = format!("http://{addr}/api/v1/teams/team-a/sessions/s1/changes");
         assert!(signed_get(&url).await.unwrap().status().is_success());
@@ -979,6 +1097,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let no_node = serve(state.clone()).await;
         let response = signed_get(format!(
             "http://{no_node}/api/v1/teams/team-a/sessions/s1/changes"
@@ -994,6 +1113,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let response = signed_get(format!(
             "http://{addr}/api/v1/teams/team-a/sessions/s1/changes"
@@ -1012,6 +1132,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let diff = |path: &str| {
             client()
@@ -1031,7 +1152,7 @@ mod tests {
         assert_eq!(body["lines"][1]["text"], "two");
         assert_eq!(
             received.lock().unwrap()[0].args,
-            json!({ "path": "src/a.rs" })
+            json!({ "path": "src/a.rs", "dir": "/tmp/x" })
         );
     }
 
@@ -1044,6 +1165,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
 
         let response = client()
@@ -1073,6 +1195,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         if token {
             with_token(&state.store).await;
         }
@@ -1127,6 +1250,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         with_token(&state.store).await;
         let store = state.store.clone();
         let addr = serve(state.clone()).await;
@@ -1184,6 +1308,7 @@ mod tests {
                 .create_session(&session("s1"), TEST_USER)
                 .await
                 .unwrap();
+            seed_workspace(&state.store, "s1").await;
             if token {
                 with_token(&state.store).await;
             }
@@ -1221,6 +1346,7 @@ mod tests {
             .create_session(&session("s1"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&state.store, "s1").await;
         let addr = serve(state.clone()).await;
         let open = |title: &str| {
             client()
@@ -1268,6 +1394,7 @@ mod tests {
             .create_session(&child_session("kid", "root"), TEST_USER)
             .await
             .unwrap();
+        seed_workspace(&store, "root").await;
         let addr = serve(state.clone()).await;
         let send = |path: &str, content: &str| {
             client()
@@ -1282,7 +1409,7 @@ mod tests {
         assert_eq!(sent.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             newest_text(&store, "root").await,
-            edit_message("node/health.rs", "Does misses reset?")
+            edit_message("/tmp/x/node/health.rs on n1", "Does misses reset?")
         );
         assert_eq!(
             error_code(send("a.rs", " ").await.unwrap()).await,

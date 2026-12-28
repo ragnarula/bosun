@@ -117,8 +117,11 @@ impl SandboxStatus {
 pub struct Sandbox {
     pub id: String,
     pub purpose: SandboxPurpose,
-    /// The session the sandbox is for. A trial's names no session.
+    /// The session whose agent made the sandbox. A trial's names no session.
     pub session_id: String,
+    /// The conversation the sandbox belongs to: the root session's id. A
+    /// trial's is its own id.
+    pub conversation_id: String,
     /// The user whose session or trial made the sandbox.
     pub created_by: String,
     pub template: String,
@@ -158,6 +161,21 @@ impl SandboxPurpose {
             _ => None,
         }
     }
+}
+
+/// The most sandboxes one conversation may have provisioning or ready at
+/// once, counted across all its agents.
+pub const MAX_CONVERSATION_SANDBOXES: i64 = bosun_common::tool::MAX_CONVERSATION_SANDBOXES as i64;
+
+/// How writing a sandbox ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedSandbox {
+    Created,
+    /// The conversation has `MAX_CONVERSATION_SANDBOXES` sandboxes that are
+    /// provisioning or ready: these.
+    TooMany {
+        sandboxes: Vec<Sandbox>,
+    },
 }
 
 /// One provisioner's check of one template version.
@@ -364,13 +382,40 @@ impl TeamStore {
     }
 
     /// Writes a sandbox for `session_id` from `template`, and queues its
-    /// apply job, in one transaction.
-    pub async fn create_sandbox(&self, sandbox: &Sandbox, job_id: &str) -> Result<(), StoreError> {
+    /// apply job, in one transaction. A session's sandbox is refused when its
+    /// conversation has `MAX_CONVERSATION_SANDBOXES` that are provisioning or
+    /// ready. The team's writes run one at a time, so two calls at once
+    /// cannot pass the limit.
+    pub async fn create_sandbox(
+        &self,
+        sandbox: &Sandbox,
+        job_id: &str,
+    ) -> Result<CreatedSandbox, StoreError> {
         self.in_team_write(async |tx| {
+            if sandbox.purpose == SandboxPurpose::Session {
+                let rows = tx
+                    .query(
+                        "SELECT * FROM sandboxes
+                         WHERE conversation_id = $1 AND purpose = 'session'
+                           AND status IN ('provisioning', 'ready')
+                         ORDER BY created_at_secs, id",
+                        &[&sandbox.conversation_id],
+                    )
+                    .await
+                    .context("failed to count the conversation's sandboxes")?;
+                if rows.len() as i64 >= MAX_CONVERSATION_SANDBOXES {
+                    let sandboxes = rows
+                        .iter()
+                        .map(sandbox_from_row)
+                        .collect::<Result<_, _>>()?;
+                    return Ok(CreatedSandbox::TooMany { sandboxes });
+                }
+            }
             tx.execute(
                 "INSERT INTO sandboxes (team_id, id, purpose, session_id, created_by, template,
-                   template_version, node_name, status, created_at_secs, updated_at_secs)
-                 VALUES ($1, $2, $9, $3, $10, $4, $5, $6, $7, $8, $8)",
+                   template_version, node_name, status, created_at_secs, updated_at_secs,
+                   conversation_id)
+                 VALUES ($1, $2, $9, $3, $10, $4, $5, $6, $7, $8, $8, $11)",
                 &[
                     &self.team(),
                     &sandbox.id,
@@ -382,6 +427,7 @@ impl TeamStore {
                     &sandbox.created_at_secs,
                     &sandbox.purpose.as_str(),
                     &sandbox.created_by,
+                    &sandbox.conversation_id,
                 ],
             )
             .await
@@ -394,7 +440,29 @@ impl TeamStore {
                 JobAction::Apply,
                 sandbox.created_at_secs,
             )
-            .await
+            .await?;
+            Ok(CreatedSandbox::Created)
+        })
+        .await
+    }
+
+    /// The sandboxes of conversation `conversation_id` that are not
+    /// destroyed, the oldest first.
+    pub async fn conversation_sandboxes(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<Sandbox>, StoreError> {
+        self.in_team(async |tx| {
+            let rows = tx
+                .query(
+                    "SELECT * FROM sandboxes
+                     WHERE conversation_id = $1 AND purpose = 'session' AND status <> 'destroyed'
+                     ORDER BY created_at_secs, id",
+                    &[&conversation_id],
+                )
+                .await
+                .context("failed to read the conversation's sandboxes")?;
+            rows.iter().map(sandbox_from_row).collect()
         })
         .await
     }
@@ -426,8 +494,9 @@ impl TeamStore {
         .await
     }
 
-    /// The sandboxes that are not destroyed and whose session no longer
-    /// exists: what a stop left behind.
+    /// The sandboxes that are not destroyed and whose conversation's root no
+    /// longer exists: what a stop left behind. A sandbox outlives the child
+    /// that made it, because it is the conversation's.
     pub async fn orphaned_sandboxes(&self) -> Result<Vec<Sandbox>, StoreError> {
         self.in_team(async |tx| {
             let rows = tx
@@ -435,7 +504,7 @@ impl TeamStore {
                     "SELECT * FROM sandboxes b
                      WHERE b.status <> 'destroyed'
                        AND (b.purpose = 'trial'
-                         OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = b.session_id))",
+                         OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = b.conversation_id))",
                     &[],
                 )
                 .await
@@ -947,7 +1016,7 @@ fn template_from_row(row: &Row) -> Result<SandboxTemplate, anyhow::Error> {
     })
 }
 
-fn sandbox_from_row(row: &Row) -> Result<Sandbox, anyhow::Error> {
+pub(crate) fn sandbox_from_row(row: &Row) -> Result<Sandbox, anyhow::Error> {
     let status: String = row.try_get("status").context("failed to read the status")?;
     let purpose: String = row
         .try_get("purpose")
@@ -965,6 +1034,9 @@ fn sandbox_from_row(row: &Row) -> Result<Sandbox, anyhow::Error> {
         session_id: row
             .try_get("session_id")
             .context("failed to read the session")?,
+        conversation_id: row
+            .try_get("conversation_id")
+            .context("failed to read the conversation")?,
         template: row
             .try_get("template")
             .context("failed to read the template")?,
@@ -1034,6 +1106,7 @@ mod tests {
             id: id.to_string(),
             purpose: SandboxPurpose::Session,
             session_id: "s1".to_string(),
+            conversation_id: "s1".to_string(),
             created_by: TEST_USER.to_string(),
             template: template.name.clone(),
             template_version: template.version,
@@ -1319,6 +1392,53 @@ mod tests {
         assert_eq!(trials[0].ready_at_secs, Some(20));
         let orphans = store.orphaned_sandboxes().await.unwrap();
         assert!(orphans.iter().any(|orphan| orphan.id == "t1"));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_is_orphaned_when_its_conversation_ends_not_when_its_maker_does() {
+        let store = test_store().await;
+        let template = store
+            .save_template("docker", &fields(&[], "#"), TEST_USER, 1)
+            .await
+            .unwrap();
+        let mut made_by_child = sandbox("b1", &template);
+        made_by_child.session_id = "child".into();
+        made_by_child.conversation_id = "root".into();
+        store.create_sandbox(&made_by_child, "j1").await.unwrap();
+        async fn orphaned(store: &TeamStore) -> bool {
+            store
+                .orphaned_sandboxes()
+                .await
+                .unwrap()
+                .iter()
+                .any(|orphan| orphan.id == "b1")
+        }
+        assert!(
+            orphaned(&store).await,
+            "with no root the sandbox is orphaned"
+        );
+        // The child that made it is gone, but its root is not.
+        let root = bosun_common::session::Session {
+            id: "root".into(),
+            node: String::new(),
+            repo_url: None,
+            git_ref: None,
+            dir: String::new(),
+            model: "m".into(),
+            persona: None,
+            parent_id: None,
+            owner_id: "root".into(),
+            permission: bosun_common::session::Permission::ReadWrite,
+            allowed_tools: "*".into(),
+            mcp_servers: String::new(),
+            state: bosun_common::session::SessionState::WaitingForInput,
+            interrupt_cause: None,
+            created_at_secs: 1,
+            prompt: None,
+            summary: None,
+        };
+        store.create_session(&root, TEST_USER).await.unwrap();
+        assert!(!orphaned(&store).await, "the root keeps its sandbox");
     }
 
     #[test]

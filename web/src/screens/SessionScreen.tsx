@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useParams } from "react-router";
 import type { SessionChanges } from "../api/types";
+import { usePlace } from "../data/queries";
 import type { CrewStream } from "../data/useCrew";
 import type { Polled } from "../data/usePoll";
 import type { SessionView } from "../routes";
@@ -12,7 +13,7 @@ import { EditsView } from "../session/EditsView";
 import { FollowEnd } from "../session/FollowEnd";
 import { openQuestion } from "../session/openQuestion";
 import { LogView } from "../session/LogView";
-import { Sandboxes } from "../session/Sandboxes";
+import { Place } from "../session/Place";
 import { SessionHeader } from "../session/SessionHeader";
 import { Thread } from "../session/Thread";
 import { ViewSwitch, type ThreadOrLog } from "../session/ViewSwitch";
@@ -40,9 +41,9 @@ export function SessionScreen({ view }: { view: SessionView }) {
   );
 }
 
-/** Session `id` of the crew `state` holds: the lead's header, chat and
- * composer for the root, or an agent's screen for a child. `changes` is the
- * root's working copy. */
+/** Session `id` of the crew `state` holds: the lead's header, the
+ * conversation's machines, chat and composer for the root, or an agent's
+ * screen for a child. `changes` is the root's working copy. */
 export function SessionPage({
   id,
   view,
@@ -58,6 +59,8 @@ export function SessionPage({
   const { crew, live, ended, missing } = state;
   const root = crew?.members.find((member) => member.id === crew.root_id);
   const shownMember = crew?.members.find((member) => member.id === id);
+  // An agent's screen shows no place, so only the root's reads it.
+  const place = usePlace(crew !== undefined && crew.root_id === id ? id : null);
 
   if (crew === undefined || root === undefined || shownMember === undefined) {
     return (
@@ -84,7 +87,7 @@ export function SessionPage({
         {view === "decisions" ? (
           <DecisionsView crew={crew} />
         ) : view === "edits" ? (
-          <EditsView root={root} changes={changes} />
+          <EditsView root={root} changes={changes} place={place.data} />
         ) : (
           <>
             <ViewSwitch shown={shown} onShow={setShown} />
@@ -93,7 +96,11 @@ export function SessionPage({
             ) : (
               <section aria-label="Chat with the lead" className={styles.chat}>
                 <DecisionsLink rootId={root.id} decisions={crew.decisions} />
-                <Sandboxes sessionId={root.id} node={root.node} />
+                <Place
+                  sessionId={root.id}
+                  place={place}
+                  members={crew.members}
+                />
                 <FollowEnd
                   dock={
                     ended

@@ -1,6 +1,8 @@
 import type { Account } from "../account/account";
 import type {
   ChangedFile,
+  CloneView,
+  ConversationPlaceView,
   Decision,
   Me,
   Member,
@@ -186,4 +188,53 @@ export function changedFile(
   removed: number,
 ): ChangedFile {
   return { path, op: "edited", added, removed, uncommitted: true };
+}
+
+/** A conversation that has set up no machine yet. */
+export const emptyPlace: ConversationPlaceView = {
+  machines: [],
+  sandboxes_in_use: 0,
+  sandbox_limit: 3,
+};
+
+/** Clone `id` of repository `name`, made by the root session. */
+export function cloneOf(
+  id: string,
+  name: string,
+  fields: Partial<CloneView> = {},
+): CloneView {
+  return {
+    id,
+    name,
+    path: `/work/ws-1/${name}`,
+    repo_url: `https://github.com/acme/${name}.git`,
+    standards: [],
+    made_by: { session_id: "root", persona: "coder", at_secs: 0 },
+    ...fields,
+  };
+}
+
+/** A conversation with one persistent machine and one workspace that holds
+ * `clones`. */
+export function placeWith(clones: CloneView[]): ConversationPlaceView {
+  return {
+    machines: [
+      {
+        name: "dock-02",
+        kind: "persistent",
+        state: "ready",
+        workspaces: [
+          {
+            id: "ws-1",
+            path: "/work/ws-1",
+            note: "",
+            made_by: { session_id: "root", at_secs: 0 },
+            clones,
+          },
+        ],
+      },
+    ],
+    sandboxes_in_use: 0,
+    sandbox_limit: 3,
+  };
 }

@@ -104,6 +104,16 @@ These came from the discussion of this document. The design must follow them:
 
 This document replaces R6, R8, R10 and R12 of `docs/prds/sandboxes.md`. There, a session has one sandbox, gets the repository it named, or works in one folder from its start. Here, agents make machines, workspaces and clones as the work needs them.
 
+## First version
+
+The first version is recorded in `docs/adrs/2026-12-28-workspaces.md`. It builds:
+
+- R1 to R27, with these limits:
+  - A clone's own skills are not offered (R13 lists the clone, not its skills).
+  - The Edits routes take the clone as a query parameter, `clone`, not as a part of the path.
+  - Each setup tool's call is in the agent's transcript, which is where the person sees who set up or removed what (R21). There is no separate event for it.
+  - A call to a persistent machine needs a workspace on it; the `workspace` tool is where the person's naming of the machine is checked (R5).
+
 ## Non-goals for the first release
 
 - Moving a workspace from one machine to another.

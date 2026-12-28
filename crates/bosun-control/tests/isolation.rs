@@ -260,6 +260,8 @@ const ROUTES: &[Route] = &[
     route("POST", "/teams/{team}/templates/{name}/trials"),
     route("GET", "/teams/{team}/templates/{name}/trials"),
     route("GET", "/teams/{team}/sessions/{id}/sandboxes"),
+    route("DELETE", "/teams/{team}/sessions/{id}/sandboxes/{sandbox}"),
+    route("GET", "/teams/{team}/sessions/{id}/place"),
     route("GET", "/teams/{team}/api-tokens"),
     with_body(
         "POST",
@@ -596,6 +598,7 @@ fn fill(path: &str, path_team: &Team, ids: &Team) -> String {
             "/templates/{name}",
             &format!("/templates/{}", ids.template_name),
         )
+        .replace("{sandbox}", "sb-none")
         .replace("/auth/start/{provider}", "/auth/start/corp")
         .replace("/auth/callback/{provider}", "/auth/callback/corp")
         .replace("/invitations/{code}", "/invitations/no-such-code");

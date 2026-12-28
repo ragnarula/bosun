@@ -183,6 +183,10 @@ pub struct EnrolRequest {
 pub struct EnrolResponse {
     pub node_token: String,
     pub team_id: String,
+    /// Whether the node is a sandbox, which the node keeps as a marker file
+    /// in its work directory.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 /// The node's update state as of its last poll. The node computes it from the
@@ -245,19 +249,6 @@ pub enum NodeCommand {
         dir: PathBuf,
         permission: Permission,
     },
-    /// Start a session executor in a directory that already exists on the
-    /// node, or in a fresh directory under the node's work directory when the
-    /// caller names none. Only the control plane's child-session spawner
-    /// sends this. A named directory is confined to the node's browse roots
-    /// exactly like `Dev`, because a spawned child's executor holds the same
-    /// shell and file access as any session's; a fresh one is the node's own
-    /// choice and needs no root, like `Clone`.
-    Start {
-        id: u64,
-        session_id: String,
-        dir: Option<PathBuf>,
-        permission: Permission,
-    },
     Dirs {
         id: u64,
         path: Option<PathBuf>,
@@ -282,7 +273,6 @@ impl NodeCommand {
         match self {
             NodeCommand::Clone { id, .. }
             | NodeCommand::Dev { id, .. }
-            | NodeCommand::Start { id, .. }
             | NodeCommand::Dirs { id, .. }
             | NodeCommand::Stop { id, .. }
             | NodeCommand::Update { id, .. } => *id,
@@ -342,12 +332,16 @@ impl CommandResult {
 /// what `source` names.
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 pub struct CreateSessionRequest {
-    /// The node the session runs on. With none, the control plane picks the
-    /// up node with the fewest sessions that have not stopped. A `dir`
-    /// source names a folder on one node, so it needs a node.
+    /// The node of a program's start with a source. With a source and no
+    /// node, the control plane picks the up node with the fewest sessions
+    /// that have not stopped; a `dir` source names a folder on one node, so
+    /// it needs a node. A node needs a source.
     #[serde(default)]
     pub node: Option<String>,
-    pub source: SessionSource,
+    /// What a program's start works on. With none, the conversation starts
+    /// with a goal only, and its agents set up where they work.
+    #[serde(default)]
+    pub source: Option<SessionSource>,
     /// Persona the session runs under; the control plane's `default_persona`
     /// is used when none is given.
     #[serde(default)]
@@ -357,11 +351,6 @@ pub struct CreateSessionRequest {
     /// The MCP servers the session may borrow, by name. Defaults to none.
     #[serde(default)]
     pub mcp_servers: Vec<String>,
-    /// Start with no compute: the agent provisions a sandbox from one of the
-    /// team's templates when it needs one. Needs a repository source and no
-    /// node.
-    #[serde(default)]
-    pub sandbox: bool,
 }
 
 // Lengths, not text, so a log line cannot hold what the reader wrote.
@@ -373,7 +362,6 @@ impl fmt::Debug for CreateSessionRequest {
             .field("persona", &self.persona)
             .field("prompt_len", &self.prompt.as_ref().map(String::len))
             .field("mcp_servers", &self.mcp_servers)
-            .field("sandbox", &self.sandbox)
             .finish()
     }
 }
@@ -412,13 +400,87 @@ pub struct NodeDevRequest {
     pub permission: Permission,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct NodeStartRequest {
+/// The answer of `GET /api/v1/teams/{team}/sessions/{id}/place`: the
+/// machines, workspaces and clones of the session's conversation, as every
+/// agent of it sees them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ConversationPlaceView {
+    pub machines: Vec<MachineView>,
+    /// The sandboxes that are provisioning or ready.
+    pub sandboxes_in_use: u32,
+    /// The most sandboxes the conversation may have at once.
+    pub sandbox_limit: u32,
+}
+
+/// What kind of machine a conversation uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineKind {
+    /// The conversation's own, made from a template.
+    Sandbox,
+    /// A machine the team enrolled.
+    Persistent,
+}
+
+/// Where a machine of a conversation is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineState {
+    Provisioning,
+    Ready,
+    Failed,
+    Destroying,
+    /// Its node is not up.
+    Lost,
+}
+
+/// The session whose agent made a machine, a workspace or a clone.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct MadeBy {
     pub session_id: String,
-    /// The directory the caller named, or `None` for the node to choose one
-    /// under its own work directory.
-    pub dir: Option<PathBuf>,
-    pub permission: Permission,
+    pub persona: Option<String>,
+    pub at_secs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct MachineView {
+    /// The node name, which tool calls name as `machine`.
+    pub name: String,
+    pub kind: MachineKind,
+    pub state: MachineState,
+    /// A sandbox's id, which the person gives it back by.
+    pub sandbox_id: Option<String>,
+    pub template: Option<String>,
+    /// Why a sandbox failed.
+    pub error: Option<String>,
+    /// Who made a sandbox. None for a persistent machine.
+    pub made_by: Option<MadeBy>,
+    pub workspaces: Vec<WorkspaceView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct WorkspaceView {
+    pub id: String,
+    /// The absolute path on the machine.
+    pub path: String,
+    pub note: String,
+    pub made_by: MadeBy,
+    pub clones: Vec<CloneView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct CloneView {
+    /// The id the Edits routes take as `clone`.
+    pub id: String,
+    pub name: String,
+    /// The absolute path on the machine.
+    pub path: String,
+    pub repo_url: String,
+    #[serde(rename = "ref")]
+    pub git_ref: Option<String>,
+    /// The repo-standard files the clone held when it was made.
+    pub standards: Vec<String>,
+    pub made_by: MadeBy,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -476,13 +538,20 @@ mod tests {
                 .unwrap();
         assert_eq!(
             request.source,
-            SessionSource::Dir {
+            Some(SessionSource::Dir {
                 path: PathBuf::from("/work/repo")
-            }
+            })
         );
         assert_eq!(request.persona, None);
         assert_eq!(request.prompt, None);
         assert!(request.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn a_create_request_needs_only_a_goal() {
+        let request: CreateSessionRequest =
+            serde_json::from_str(r#"{"prompt":"fix the timeout"}"#).unwrap();
+        assert_eq!((request.node, request.source), (None, None));
     }
 
     #[test]
@@ -501,10 +570,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             request.source,
-            SessionSource::Clone {
+            Some(SessionSource::Clone {
                 repo_url: "https://example.com/repo".into(),
                 git_ref: Some("main".into()),
-            }
+            })
         );
         assert_eq!(request.persona.as_deref(), Some("coder"));
         assert_eq!(request.prompt.as_deref(), Some("fix the bug"));
@@ -522,11 +591,6 @@ mod tests {
                 git_ref: None,
             }
         );
-    }
-
-    #[test]
-    fn a_create_request_without_a_source_is_refused() {
-        assert!(serde_json::from_str::<CreateSessionRequest>(r#"{"node":"node-1"}"#).is_err());
     }
 
     #[test]
@@ -676,52 +740,6 @@ mod tests {
             panic!("expected the update command");
         };
         assert!(!force);
-    }
-
-    #[test]
-    fn start_command_round_trips_kind_dir_and_permission() {
-        let command = NodeCommand::Start {
-            id: 9,
-            session_id: "child-1".into(),
-            dir: Some("/work/repo".into()),
-            permission: Permission::ReadOnly,
-        };
-        let json = serde_json::to_value(&command).unwrap();
-        assert_eq!(json["kind"], "start");
-        assert_eq!(json["session_id"], "child-1");
-        assert_eq!(json["dir"], "/work/repo");
-        assert_eq!(json["permission"], "read_only");
-        let decoded: NodeCommand = serde_json::from_value(json).unwrap();
-        assert_eq!(decoded.id(), 9);
-        let NodeCommand::Start {
-            session_id,
-            dir,
-            permission,
-            ..
-        } = decoded
-        else {
-            panic!("the command must stay a start");
-        };
-        assert_eq!(session_id, "child-1");
-        assert_eq!(dir, Some(PathBuf::from("/work/repo")));
-        assert_eq!(permission, Permission::ReadOnly);
-    }
-
-    #[test]
-    fn start_command_without_a_dir_asks_the_node_to_choose_one() {
-        let command = NodeCommand::Start {
-            id: 10,
-            session_id: "child-2".into(),
-            dir: None,
-            permission: Permission::ReadWrite,
-        };
-        let json = serde_json::to_value(&command).unwrap();
-        assert!(json["dir"].is_null());
-        let decoded: NodeCommand = serde_json::from_value(json).unwrap();
-        let NodeCommand::Start { dir, .. } = decoded else {
-            panic!("the command must stay a start");
-        };
-        assert_eq!(dir, None, "a null dir is the node's own placement to make");
     }
 
     #[test]

@@ -31,7 +31,7 @@ use bosun_common::tool::ToolOp;
 use bosun_common::tool::read_tool_frame;
 use bosun_common::tool::write_tool_frame;
 use bosun_common::tunnel::LogicalStream;
-use bosun_common::types::NodeStartRequest;
+use bosun_common::types::NodeDevRequest;
 use bosun_control::api::AppState;
 use bosun_control::api::router;
 use bosun_control::commands::CommandQueue;
@@ -165,6 +165,10 @@ async fn node_with_sessions(
     for (session_id, index_body, tag) in sessions {
         let dir = work.join(session_id);
         tokio::fs::create_dir_all(&dir).await.unwrap();
+        SESSION_DIRS
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), dir.canonicalize().unwrap());
         tokio::fs::write(dir.join("index.txt"), index_body)
             .await
             .unwrap();
@@ -172,9 +176,9 @@ async fn node_with_sessions(
             .await
             .unwrap();
         manager
-            .start(&NodeStartRequest {
+            .dev(&NodeDevRequest {
                 session_id: (*session_id).to_string(),
-                dir: Some(dir),
+                dir,
                 permission: Permission::ReadWrite,
             })
             .await
@@ -184,6 +188,11 @@ async fn node_with_sessions(
     manager.start_node_tunnel("node-1", &token);
     manager
 }
+
+/// The directory each test session works in, by session id.
+static SESSION_DIRS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Opens a logical connection on the node's tunnel for one session and runs
 /// one typed `file_read` call, returning the terminal reply. `offset` and
@@ -198,7 +207,9 @@ async fn tunnel_read(
 ) -> Option<ToolMsg> {
     let team = TeamId::trusted(TEST_TEAM.to_string()).unwrap();
     let mut conn: LogicalStream = tunnels.open(&team, "node-1", session_id).await.ok()?;
-    let mut args = json!({ "path": path });
+    // A path names its file in full, as the model writes it.
+    let dir = SESSION_DIRS.lock().unwrap().get(session_id).cloned()?;
+    let mut args = json!({ "path": dir.join(path).display().to_string() });
     if let Some(offset) = offset {
         args["offset"] = json!(offset);
     }
@@ -212,6 +223,7 @@ async fn tunnel_read(
             tool: "file_read".into(),
             args,
             env: bosun_common::secrets::SecretEnv::default(),
+            permission: Permission::ReadWrite,
         },
     )
     .await

@@ -2,16 +2,19 @@
 //! and the session's live context.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use bosun_common::session::Block;
 use bosun_common::session::Message;
 use bosun_common::session::Role;
 use bosun_common::session::SessionState;
 use bosun_common::time::utc_minute;
+use bosun_store::sandboxes::MAX_CONVERSATION_SANDBOXES;
+use bosun_store::sandboxes::SandboxStatus;
+use bosun_store::workspaces::ConversationPlace;
 use serde_json::Value;
 
 use crate::skills::Skill;
-use crate::standards::WorkingCopyFacts;
 
 /// The fixed harness contract, included at compile time. It is the first text
 /// of every request and no persona or untrusted input changes it.
@@ -46,9 +49,9 @@ fn skill_ad_line(skill: &Skill) -> String {
 
 /// Builds the system prompt in layers: the fixed harness contract first, then
 /// the persona's role text when it has one, then the parts of the session's
-/// context that hold for the whole session — the repo-standard files present
-/// in the working copy, the persona catalog for spawn-capable sessions, and
-/// skill advertisements. The system prompt is never stored.
+/// context that hold for the whole session — the persona catalog for
+/// spawn-capable sessions and skill advertisements. The system prompt is
+/// never stored.
 ///
 /// Everything here must stay the same from one request to the next. Providers
 /// cache a request's prefix, and the system prompt is the start of that prefix:
@@ -56,8 +59,6 @@ fn skill_ad_line(skill: &Skill) -> String {
 /// Context that changes during a session belongs in [`session_context`].
 pub(crate) fn system_prompt(
     persona: Option<&str>,
-    place: &Place,
-    working_copy: &WorkingCopyFacts,
     skills: &[Skill],
     catalog: Option<Vec<(String, String)>>,
 ) -> String {
@@ -65,18 +66,6 @@ pub(crate) fn system_prompt(
     if let Some(persona) = persona {
         prompt.push_str("\n\n");
         prompt.push_str(persona);
-    }
-    if let Some(line) = environment_line(place, working_copy) {
-        prompt.push_str("\n\n");
-        prompt.push_str(&line);
-    }
-    if !working_copy.standards.is_empty() {
-        prompt.push_str(&format!(
-            "\n\nRepo standards present: {}. The contents are not in this context; \
-             read the files with the file tools before you change any file, \
-             unless you have already read them.",
-            working_copy.standards.join(", ")
-        ));
     }
     if let Some(catalog) = catalog {
         prompt.push_str("\n\nPersonas you may spawn:");
@@ -142,50 +131,118 @@ pub(crate) fn stamp_wake_inputs(
         .collect()
 }
 
-/// Where a session works: its working directory and the node that holds it.
-pub(crate) struct Place<'a> {
-    pub(crate) dir: &'a str,
-    pub(crate) node: &'a str,
+/// What the list of a conversation's workspaces says when it has none.
+pub(crate) const NO_MACHINES: &str = "This conversation has no machines yet.";
+
+/// The conversation's machines, workspaces and clones as every agent of it
+/// reads them, late in each request. `names` gives each session id the label
+/// the list shows for who made an entry, such as `architect 41c2a9d0`;
+/// `lost` names the machines whose node is not up.
+pub(crate) fn place_section(
+    place: &ConversationPlace,
+    names: &HashMap<String, String>,
+    lost: &HashSet<String>,
+) -> String {
+    let by = |session: &str, at_secs: i64| {
+        let who = names
+            .get(session)
+            .cloned()
+            .unwrap_or_else(|| format!("session {}", short_id(session)));
+        format!(
+            "made by {who} at {}",
+            utc_minute(at_secs.max(0) as u64 * 1000)
+        )
+    };
+    let mut machines: Vec<&str> = Vec::new();
+    for sandbox in &place.sandboxes {
+        if !machines.contains(&sandbox.node_name.as_str()) {
+            machines.push(&sandbox.node_name);
+        }
+    }
+    for workspace in &place.workspaces {
+        if !machines.contains(&workspace.machine.as_str()) {
+            machines.push(&workspace.machine);
+        }
+    }
+    if machines.is_empty() {
+        return NO_MACHINES.to_string();
+    }
+    let mut text = String::from("Workspaces of this conversation:");
+    for machine in machines {
+        let sandbox = place
+            .sandboxes
+            .iter()
+            .find(|sandbox| sandbox.node_name == machine);
+        let state = if lost.contains(machine) {
+            Some("lost")
+        } else {
+            sandbox.map(|sandbox| match sandbox.status {
+                SandboxStatus::Provisioning => "provisioning",
+                SandboxStatus::Ready => "ready",
+                SandboxStatus::Failed => "failed",
+                SandboxStatus::Destroying | SandboxStatus::Destroyed => "being destroyed",
+            })
+        };
+        match sandbox {
+            Some(sandbox) => text.push_str(&format!(
+                "\n- machine {machine} (sandbox, template {}, {}, {})",
+                sandbox.template,
+                state.unwrap_or("ready"),
+                by(&sandbox.session_id, sandbox.created_at_secs)
+            )),
+            None => text.push_str(&format!(
+                "\n- machine {machine} (persistent{})",
+                state.map(|state| format!(", {state}")).unwrap_or_default()
+            )),
+        }
+        for workspace in place.workspaces.iter().filter(|w| w.machine == machine) {
+            text.push_str(&format!(
+                "\n  - {} ({})",
+                workspace.path,
+                by(&workspace.created_by, workspace.created_at_secs)
+            ));
+            if !workspace.note.is_empty() {
+                text.push_str(&format!("\n    note: {}", workspace.note));
+            }
+            for clone in place.clones_of(&workspace.id) {
+                let at = clone
+                    .git_ref
+                    .as_deref()
+                    .map(|git_ref| format!(" at {git_ref}"))
+                    .unwrap_or_default();
+                let standards = if clone.standards.is_empty() {
+                    String::new()
+                } else {
+                    format!(", holds {}", clone.standards.join(" and "))
+                };
+                text.push_str(&format!(
+                    "\n    - clone {}: {}{at}{standards} ({})",
+                    clone.path_in(&workspace.path),
+                    clone.repo_url,
+                    by(&clone.created_by, clone.created_at_secs)
+                ));
+            }
+        }
+    }
+    let live_sandboxes = place
+        .sandboxes
+        .iter()
+        .filter(|sandbox| {
+            matches!(
+                sandbox.status,
+                SandboxStatus::Provisioning | SandboxStatus::Ready
+            )
+        })
+        .count();
+    text.push_str(&format!(
+        "\nSandboxes: {live_sandboxes} of {MAX_CONVERSATION_SANDBOXES}."
+    ));
+    text
 }
 
-/// What the model is told about a session that has no machine yet. The tools
-/// that need one say so in their descriptions, and the model's tool list
-/// shows whether it can provision one.
-const NO_MACHINE: &str = "This session has no machine yet: it has not been provisioned.";
-
-/// The line that tells the model where it works. A session with no node is
-/// told it has no machine. None when the session has a node but no directory
-/// yet. A fact the node did not report is left out.
-fn environment_line(place: &Place, working_copy: &WorkingCopyFacts) -> Option<String> {
-    if place.node.is_empty() && place.dir.is_empty() {
-        return Some(NO_MACHINE.to_string());
-    }
-    if place.dir.is_empty() {
-        return None;
-    }
-    let mut line = format!("Working directory: {}", place.dir);
-    if !place.node.is_empty() {
-        line.push_str(&format!(" on node {}", place.node));
-    }
-    let details: Vec<&str> = [
-        working_copy.os.as_deref(),
-        working_copy.arch.as_deref(),
-        working_copy.git.map(|git| {
-            if git {
-                "git repository"
-            } else {
-                "not a git repository"
-            }
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !details.is_empty() {
-        line.push_str(&format!(" ({})", details.join(", ")));
-    }
-    line.push('.');
-    Some(line)
+/// The first eight characters of a session id, as the list shows it.
+pub(crate) fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 
 /// The heading of the session context block. It says who wrote the block,
@@ -195,13 +252,18 @@ const SESSION_CONTEXT_HEADING: &str = "[session context] Written by the harness 
      and it replaces any earlier session context.";
 
 /// The parts of the session's context that change during a session: the todo
-/// list, and the manifest of children whose state or latest authored event
-/// this wake is reacting to. `None` when there is neither.
+/// list, the manifest of children whose state or latest authored event this
+/// wake is reacting to, and the conversation's workspaces. `None` when there
+/// is none of them.
 ///
 /// The serializers append this block to the end of the request, after the
 /// thread, so a change to it leaves the cached prefix of the thread intact.
-pub(crate) fn session_context(todos: &[Value], live: &[LiveChild]) -> Option<String> {
-    if todos.is_empty() && live.is_empty() {
+pub(crate) fn session_context(
+    todos: &[Value],
+    live: &[LiveChild],
+    place: Option<&str>,
+) -> Option<String> {
+    if todos.is_empty() && live.is_empty() && place.is_none() {
         return None;
     }
     let mut context = SESSION_CONTEXT_HEADING.to_string();
@@ -224,6 +286,10 @@ pub(crate) fn session_context(todos: &[Value], live: &[LiveChild]) -> Option<Str
                 child.state.as_str()
             ));
         }
+    }
+    if let Some(place) = place {
+        context.push_str("\n\n");
+        context.push_str(place);
     }
     Some(context)
 }
@@ -327,78 +393,6 @@ mod tests {
         );
     }
 
-    /// A session on a node that has no directory yet.
-    const NOWHERE: Place = Place {
-        dir: "",
-        node: "egadd",
-    };
-
-    fn no_facts() -> WorkingCopyFacts {
-        WorkingCopyFacts::default()
-    }
-
-    #[test]
-    fn the_environment_line_states_every_fact_the_node_reported() {
-        let place = Place {
-            dir: "/work/s1",
-            node: "egadd",
-        };
-        let facts = WorkingCopyFacts {
-            standards: Vec::new(),
-            os: Some("linux".into()),
-            arch: Some("x86_64".into()),
-            git: Some(true),
-        };
-        assert_eq!(
-            environment_line(&place, &facts).as_deref(),
-            Some("Working directory: /work/s1 on node egadd (linux, x86_64, git repository).")
-        );
-        let plain = WorkingCopyFacts {
-            git: Some(false),
-            ..facts
-        };
-        assert_eq!(
-            environment_line(&place, &plain).as_deref(),
-            Some(
-                "Working directory: /work/s1 on node egadd (linux, x86_64, not a git repository)."
-            )
-        );
-    }
-
-    #[test]
-    fn an_older_node_leaves_its_facts_out_of_the_environment_line() {
-        let place = Place {
-            dir: "/work/s1",
-            node: "egadd",
-        };
-        assert_eq!(
-            environment_line(&place, &no_facts()).as_deref(),
-            Some("Working directory: /work/s1 on node egadd.")
-        );
-    }
-
-    #[test]
-    fn a_session_without_a_directory_has_no_environment_line() {
-        assert_eq!(environment_line(&NOWHERE, &no_facts()), None);
-    }
-
-    #[test]
-    fn a_session_with_no_machine_is_told_it_has_not_been_provisioned() {
-        let unplaced = Place { dir: "", node: "" };
-        assert_eq!(
-            environment_line(&unplaced, &no_facts()).as_deref(),
-            Some("This session has no machine yet: it has not been provisioned.")
-        );
-        let prompt = system_prompt(
-            Some("You are an architect."),
-            &unplaced,
-            &no_facts(),
-            &[],
-            None,
-        );
-        assert!(prompt.ends_with(&format!("You are an architect.\n\n{NO_MACHINE}")));
-    }
-
     fn child(id: &str) -> LiveChild {
         LiveChild {
             id: id.into(),
@@ -423,13 +417,13 @@ mod tests {
     #[test]
     fn a_persona_body_follows_the_contract() {
         let persona = "You are a reviewer.";
-        let prompt = system_prompt(Some(persona), &NOWHERE, &no_facts(), &[], None);
+        let prompt = system_prompt(Some(persona), &[], None);
         assert!(prompt.starts_with(&format!("{HARNESS_CONTRACT}\n\n{persona}")));
     }
 
     #[test]
     fn no_persona_leaves_the_contract_alone() {
-        let prompt = system_prompt(None, &NOWHERE, &no_facts(), &[], None);
+        let prompt = system_prompt(None, &[], None);
         assert_eq!(prompt, HARNESS_CONTRACT);
     }
 
@@ -437,36 +431,127 @@ mod tests {
     fn context_blocks_follow_the_persona() {
         let prompt = system_prompt(
             Some("You are a reviewer."),
-            &Place {
-                dir: "/work/s1",
-                node: "egadd",
-            },
-            &WorkingCopyFacts {
-                standards: vec!["STANDARDS.md".into()],
-                ..no_facts()
-            },
             &[skill("checkout")],
             Some(vec![("coder".into(), "writes code".into())]),
         );
         let persona_at = prompt.find("You are a reviewer.").expect("persona text");
-        let environment_at = prompt.find("Working directory:").expect("environment");
-        let standards_at = prompt.find("Repo standards present:").expect("standards");
         let catalog_at = prompt.find("Personas you may spawn:").expect("catalog");
         let skills_at = prompt
             .find("Skills available in this session:")
             .expect("skills");
         assert!(
-            persona_at < environment_at
-                && environment_at < standards_at
-                && standards_at < catalog_at
-                && catalog_at < skills_at,
+            persona_at < catalog_at && catalog_at < skills_at,
             "the context blocks follow the persona in order: {prompt}"
         );
     }
 
     #[test]
     fn a_session_with_no_todos_and_no_live_children_has_no_session_context() {
-        assert_eq!(session_context(&[], &[]), None);
+        assert_eq!(session_context(&[], &[], None), None);
+    }
+
+    fn place() -> ConversationPlace {
+        use bosun_store::sandboxes::Sandbox;
+        use bosun_store::sandboxes::SandboxPurpose;
+        use bosun_store::workspaces::RepoClone;
+        use bosun_store::workspaces::Workspace;
+        // 2026-12-28 10:02 UTC.
+        let at = 1_798_452_120;
+        ConversationPlace {
+            sandboxes: vec![Sandbox {
+                id: "3f2a".into(),
+                purpose: SandboxPurpose::Session,
+                session_id: "41c2a9d0aaaa".into(),
+                conversation_id: "41c2a9d0aaaa".into(),
+                created_by: "u1".into(),
+                template: "lanyard-vm".into(),
+                template_version: 1,
+                node_name: "sandbox-3f2a".into(),
+                status: SandboxStatus::Ready,
+                error: None,
+                created_at_secs: at,
+                updated_at_secs: at,
+                ready_at_secs: Some(at),
+            }],
+            workspaces: vec![
+                Workspace {
+                    id: "w1".into(),
+                    conversation_id: "41c2a9d0aaaa".into(),
+                    machine: "sandbox-3f2a".into(),
+                    path: "/home/dev/fix".into(),
+                    note: "reproduce the timeout".into(),
+                    made_dir: true,
+                    created_by: "41c2a9d0aaaa".into(),
+                    created_at_secs: at + 60,
+                },
+                Workspace {
+                    id: "w2".into(),
+                    conversation_id: "41c2a9d0aaaa".into(),
+                    machine: "egadd".into(),
+                    path: "/home/rag/code/lanyard".into(),
+                    note: String::new(),
+                    made_dir: false,
+                    created_by: "52b1c0d0bbbb".into(),
+                    created_at_secs: at + 360,
+                },
+            ],
+            clones: vec![RepoClone {
+                id: "k1".into(),
+                workspace_id: "w1".into(),
+                name: "lanyard-rs".into(),
+                repo_url: "https://github.com/o/lanyard-rs".into(),
+                git_ref: Some("main".into()),
+                standards: vec!["AGENTS.md".into()],
+                created_by: "52b1c0d0bbbb".into(),
+                created_at_secs: at + 180,
+            }],
+        }
+    }
+
+    #[test]
+    fn the_list_shows_each_machine_its_workspaces_and_their_clones() {
+        let names = HashMap::from([
+            ("41c2a9d0aaaa".to_string(), "architect 41c2a9d0".to_string()),
+            ("52b1c0d0bbbb".to_string(), "builder 52b1c0d0".to_string()),
+        ]);
+        let text = place_section(&place(), &names, &HashSet::new());
+        assert_eq!(
+            text,
+            "Workspaces of this conversation:\n\
+             - machine sandbox-3f2a (sandbox, template lanyard-vm, ready, made by architect 41c2a9d0 at 2026-12-28 10:02 UTC)\n\
+             \x20 - /home/dev/fix (made by architect 41c2a9d0 at 2026-12-28 10:03 UTC)\n\
+             \x20   note: reproduce the timeout\n\
+             \x20   - clone /home/dev/fix/lanyard-rs: https://github.com/o/lanyard-rs at main, holds AGENTS.md (made by builder 52b1c0d0 at 2026-12-28 10:05 UTC)\n\
+             - machine egadd (persistent)\n\
+             \x20 - /home/rag/code/lanyard (made by builder 52b1c0d0 at 2026-12-28 10:08 UTC)\n\
+             Sandboxes: 1 of 3."
+        );
+    }
+
+    #[test]
+    fn a_lost_machine_says_so_and_an_empty_conversation_says_it_has_none() {
+        let lost = HashSet::from(["sandbox-3f2a".to_string()]);
+        let text = place_section(&place(), &HashMap::new(), &lost);
+        assert!(text.contains("(sandbox, template lanyard-vm, lost, made by session 41c2a9d0"));
+        assert_eq!(
+            place_section(
+                &ConversationPlace::default(),
+                &HashMap::new(),
+                &HashSet::new()
+            ),
+            NO_MACHINES
+        );
+    }
+
+    #[test]
+    fn the_list_comes_last_in_the_session_context() {
+        let context = session_context(
+            &[json!({ "content": "write tests", "status": "todo" })],
+            &[],
+            Some(NO_MACHINES),
+        )
+        .expect("a context with a todo and the list");
+        assert!(context.ends_with(&format!("\n\n{NO_MACHINES}")));
     }
 
     #[test]
@@ -474,6 +559,7 @@ mod tests {
         let context = session_context(
             &[json!({ "content": "write tests", "status": "todo" })],
             &[child("child-1")],
+            None,
         )
         .expect("a context with a todo and a child");
         assert!(context.starts_with(SESSION_CONTEXT_HEADING));

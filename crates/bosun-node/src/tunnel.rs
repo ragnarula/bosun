@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -18,6 +19,7 @@ use bosun_common::tunnel::Tunnel;
 use bosun_executor::CallOutcome;
 use bosun_executor::ExecutorError;
 use bosun_executor::ExecutorState;
+use bosun_executor::Scope;
 use bosun_executor::ShellEvent;
 use bosun_executor::ShellStream;
 use bosun_executor::run_call;
@@ -106,18 +108,9 @@ async fn relay_tunnel(
 }
 
 /// Relays one logical connection to the executor of the session it names.
-/// Attaching and dropping the logical stream sends a close frame, so a tool
-/// call aimed at a session this node does not run fails instead of hanging.
+/// A call starts the session's executor if the node has none; a cancel for a
+/// session the node has no executor for has nothing to cancel.
 async fn relay_connection(event: OpenEvent, manager: Arc<NodeManager>, tunnel: Tunnel) {
-    let Some(state) = manager.executor(&event.session_id) else {
-        debug!(
-            conn_id = event.conn_id,
-            session_id = %event.session_id,
-            "no executor for the session; closing the connection"
-        );
-        let _ = tunnel.attach(event.conn_id, event.rx);
-        return;
-    };
     let Some(mut logical) = tunnel.attach(event.conn_id, event.rx) else {
         return;
     };
@@ -143,7 +136,9 @@ async fn relay_connection(event: OpenEvent, manager: Arc<NodeManager>, tunnel: T
     };
     match op {
         ToolOp::Cancel { run_id } => {
-            state.cancel(&run_id).await;
+            if let Some(state) = manager.executor(&event.session_id) {
+                state.cancel(&run_id).await;
+            }
             if let Err(error) = write_tool_frame(&mut logical, &ToolMsg::Ack).await {
                 debug!(
                     conn_id = event.conn_id,
@@ -154,26 +149,37 @@ async fn relay_connection(event: OpenEvent, manager: Arc<NodeManager>, tunnel: T
                 );
             }
         }
-        ToolOp::SetPermission { permission } => {
-            state.set_permission(permission).await;
-            if let Err(error) = write_tool_frame(&mut logical, &ToolMsg::Ack).await {
-                debug!(
-                    conn_id = event.conn_id,
-                    session_id = %event.session_id,
-                    error = %error,
-                    "failed to write the permission ack; closing the connection"
-                );
-            }
-        }
         ToolOp::Call {
             run_id,
             tool,
             args,
             env,
+            permission,
         } => {
-            relay_call(logical, &state, &run_id, &tool, &args, &env).await;
+            let state = manager.executor_for_call(&event.session_id, permission);
+            let scope = manager.scope(&event.session_id, permission);
+            let spill_dir = manager.spill_dir(&event.session_id);
+            let call = Call {
+                state: &state,
+                scope: &scope,
+                spill_dir: &spill_dir,
+                run_id: &run_id,
+                tool: &tool,
+            };
+            relay_call(logical, call, &args, &env).await;
         }
     }
+}
+
+/// One call the relay runs: the session's executor, where the call may work,
+/// and where a large result is written.
+#[derive(Clone, Copy)]
+struct Call<'a> {
+    state: &'a Arc<ExecutorState>,
+    scope: &'a Scope,
+    spill_dir: &'a Path,
+    run_id: &'a str,
+    tool: &'a str,
 }
 
 /// Dispatches one tool call and writes its response frames back over the
@@ -183,15 +189,15 @@ async fn relay_connection(event: OpenEvent, manager: Arc<NodeManager>, tunnel: T
 /// and the full content stays readable through `file_read`. A shell run
 /// streams its output live up to the same byte budget, then spills the full
 /// file at the end (see [`relay_shell_stream`]).
-async fn relay_call(
-    logical: LogicalStream,
-    state: &Arc<ExecutorState>,
-    run_id: &str,
-    tool: &str,
-    args: &Value,
-    env: &SecretEnv,
-) {
-    let outcome = run_call(state, run_id, tool, args, env).await;
+async fn relay_call(logical: LogicalStream, call: Call<'_>, args: &Value, env: &SecretEnv) {
+    let Call {
+        state,
+        scope,
+        spill_dir,
+        run_id,
+        tool,
+    } = call;
+    let outcome = run_call(state, scope, run_id, tool, args, env).await;
     // The node knows the values of the secrets this call named, so nothing
     // it writes or sends for the call holds them: not the live output, not a
     // spilled file in the working copy, and not an error or its log line.
@@ -207,7 +213,7 @@ async fn relay_call(
             };
             let frame = if bosun_common::tool::should_spill(&text) {
                 let text = redactor.redact_text(&text);
-                match spill_to_file(state, run_id, tool, &text).await {
+                match spill_to_file(spill_dir, run_id, tool, &text).await {
                     Ok(file) => ToolMsg::Spilled {
                         file,
                         preview: preview(&text),
@@ -236,7 +242,7 @@ async fn relay_call(
             }
         }
         Ok(CallOutcome::Shell(stream)) => {
-            relay_shell_stream(logical, state, run_id, tool, stream, redactor).await;
+            relay_shell_stream(logical, spill_dir, run_id, tool, stream, redactor).await;
         }
         Err(error) => {
             match &error {
@@ -286,7 +292,7 @@ async fn relay_call(
 /// shell's process group and deregisters the run.
 async fn relay_shell_stream(
     logical: LogicalStream,
-    state: &Arc<ExecutorState>,
+    spill_dir: &Path,
     run_id: &str,
     tool: &str,
     mut stream: ShellStream,
@@ -343,7 +349,7 @@ async fn relay_shell_stream(
                         // the file holds the full output, the preview names it.
                         if bosun_common::tool::should_spill(&output) {
                             let output = redactor.redact_text(&output);
-                            match spill_to_file(state, run_id, tool, &output).await {
+                            match spill_to_file(spill_dir, run_id, tool, &output).await {
                                 Ok(file) => {
                                     let _ = write_tool_frame(
                                         &mut writer,
@@ -392,20 +398,19 @@ async fn relay_shell_stream(
     }
 }
 
-/// Writes `content` to `<session_dir>/tool-output/<run_id>-<tool>-<seq>.txt`
-/// and returns the path relative to the working copy that `file_read`
-/// resolves. A result spilled here stays in the session's working copy, so
-/// the model can read the whole thing on demand without it leaving the node.
+/// Writes `content` to `<dir>/<run_id>-<tool>-<seq>.txt`, where `dir` is the
+/// session's spill directory on the node, and returns the file's absolute
+/// path, which the session may read with `file_read`. The result stays on
+/// the node, so the model reads the whole thing on demand.
 /// The per-node sequence suffix makes the name unique per spill even when a
 /// caller reuses a run id, so an earlier spill is never overwritten and the
 /// file a `Spilled` frame names always holds that frame's content.
 async fn spill_to_file(
-    state: &Arc<ExecutorState>,
+    dir: &Path,
     run_id: &str,
     tool: &str,
     content: &str,
 ) -> anyhow::Result<String> {
-    let dir = state.session_dir.join("tool-output");
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -427,7 +432,10 @@ async fn spill_to_file(
     tokio::fs::write(&path, content)
         .await
         .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(format!("tool-output/{file_name}"))
+    let dir = dir
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {}", dir.display()))?;
+    Ok(dir.join(file_name).display().to_string())
 }
 
 /// The leading portion of a spilled result kept inline as the preview. The
@@ -554,11 +562,10 @@ mod tests {
     use bosun_common::tool::write_tool_frame;
     use bosun_common::tunnel::LogicalStream;
     use bosun_common::tunnel::Tunnel;
-    use bosun_common::types::NodeStartRequest;
+    use bosun_common::types::NodeDevRequest;
     use serde_json::Value;
     use serde_json::json;
     use tempfile::tempdir;
-    use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
@@ -577,15 +584,31 @@ mod tests {
             let dir = root.join(session_id);
             tokio::fs::create_dir_all(&dir).await.unwrap();
             manager
-                .start(&NodeStartRequest {
+                .dev(&NodeDevRequest {
                     session_id: (*session_id).into(),
-                    dir: Some(dir),
+                    dir,
                     permission: Permission::ReadWrite,
                 })
                 .await
                 .expect("the session should start");
         }
         manager
+    }
+
+    /// The tests write paths relative to a session's directory, and leave out
+    /// where a shell runs: this makes them absolute, as the model writes
+    /// them, in `<root>/<session>`.
+    fn rooted(root: &Path, session: &str, mut args: Value) -> Value {
+        let dir = root.join(session);
+        let object = args.as_object_mut().expect("the args are an object");
+        if let Some(Value::String(path)) = object.get("path") {
+            let joined = dir.join(path).display().to_string();
+            object.insert("path".into(), Value::String(joined));
+        }
+        if object.contains_key("command") && !object.contains_key("dir") {
+            object.insert("dir".into(), Value::String(dir.display().to_string()));
+        }
+        args
     }
 
     /// A duplex pair of tunnels with the node side's opens exposed.
@@ -633,6 +656,7 @@ mod tests {
                 tool: tool.into(),
                 args,
                 env: bosun_common::secrets::SecretEnv::default(),
+                permission: Permission::ReadWrite,
             },
         )
         .await
@@ -685,7 +709,7 @@ mod tests {
             "s1",
             "run-1",
             "file_read",
-            json!({ "path": "marker.txt" }),
+            rooted(root.path(), "s1", json!({ "path": "marker.txt" })),
         )
         .await;
         let ToolMsg::Result { content } = from_s1 else {
@@ -698,7 +722,7 @@ mod tests {
             "s2",
             "run-2",
             "file_read",
-            json!({ "path": "marker.txt" }),
+            rooted(root.path(), "s2", json!({ "path": "marker.txt" })),
         )
         .await;
         let ToolMsg::Result { content } = from_s2 else {
@@ -713,7 +737,11 @@ mod tests {
             "s1",
             "run-3",
             "file_write",
-            json!({ "path": "mine.txt", "content": "one" }),
+            rooted(
+                root.path(),
+                "s1",
+                json!({ "path": "mine.txt", "content": "one" }),
+            ),
         )
         .await;
         assert!(matches!(wrote, ToolMsg::Result { .. }));
@@ -722,7 +750,7 @@ mod tests {
             "s1",
             "run-4",
             "file_read",
-            json!({ "path": "mine.txt" }),
+            rooted(root.path(), "s1", json!({ "path": "mine.txt" })),
         )
         .await;
         let ToolMsg::Result { content } = read_back else {
@@ -737,26 +765,40 @@ mod tests {
         relay.abort();
     }
 
-    /// A logical connection aimed at a session this node does not run is
-    /// closed instead of hanging, so the tool call fails rather than
-    /// stalling.
+    /// A session's first call on the machine starts its executor, and a
+    /// cancel for a session the node has no executor for is answered.
     #[tokio::test]
-    async fn an_open_for_an_unknown_session_is_closed() {
+    async fn a_call_for_a_session_with_no_executor_starts_one() {
         let root = tempdir().unwrap();
         let manager = manager_with(root.path(), &["s1"]).await;
         let (cp_tunnel, node_tunnel, opens) = tunnel_pair();
-        let relay = tokio::spawn(relay_tunnel(node_tunnel, opens, manager));
+        let relay = tokio::spawn(relay_tunnel(node_tunnel, opens, manager.clone()));
 
         let mut conn = cp_tunnel
             .open("ghost")
             .await
             .expect("the node tunnel is up");
-        let mut buf = [0u8; 4];
-        let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
-            .await
-            .expect("the unknown-session connection hung")
-            .expect("read failed");
-        assert_eq!(n, 0, "the peer closes the connection");
+        write_tool_frame(
+            &mut conn,
+            &ToolOp::Cancel {
+                run_id: "run-0".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(read_reply(&mut conn).await, ToolMsg::Ack));
+        assert!(manager.executor("ghost").is_none());
+
+        let reply = typed_call(
+            &cp_tunnel,
+            "ghost",
+            "run-1",
+            "shell",
+            rooted(root.path(), "s1", json!({ "command": "echo started" })),
+        )
+        .await;
+        assert!(matches!(reply, ToolMsg::Done { exit_code: 0 }), "{reply:?}");
+        assert!(manager.executor("ghost").is_some());
 
         relay.abort();
     }
@@ -775,7 +817,7 @@ mod tests {
             "s1",
             "run-1",
             "file_read",
-            json!({ "path": "absent.txt" }),
+            rooted(root.path(), "s1", json!({ "path": "absent.txt" })),
         )
         .await;
         let ToolMsg::Error { message } = reply else {
@@ -801,8 +843,9 @@ mod tests {
             &ToolOp::Call {
                 run_id: "run-1".into(),
                 tool: "shell".into(),
-                args: json!({ "command": "echo hello" }),
+                args: rooted(root.path(), "s1", json!({ "command": "echo hello" })),
                 env: bosun_common::secrets::SecretEnv::default(),
+                permission: Permission::ReadWrite,
             },
         )
         .await
@@ -857,8 +900,9 @@ mod tests {
             &ToolOp::Call {
                 run_id: "run-big".into(),
                 tool: "shell".into(),
-                args: json!({ "command": command }),
+                args: rooted(root.path(), "s1", json!({ "command": command })),
                 env: bosun_common::secrets::SecretEnv::default(),
+                permission: Permission::ReadWrite,
             },
         )
         .await
@@ -883,7 +927,12 @@ mod tests {
                     exit_code,
                 } => {
                     assert_eq!(exit_code, Some(0));
-                    assert!(file.starts_with("tool-output/"), "{file}");
+                    assert!(
+                        file.starts_with(
+                            &root.path().canonicalize().unwrap().display().to_string()
+                        ) && file.contains("/tool-output/s1/"),
+                        "{file}"
+                    );
                     assert!(
                         preview.len() <= bosun_common::tool::SPILLED_PREVIEW_BYTES + 64, /* the ellipsis suffix */
                         "preview stays short"
@@ -898,9 +947,9 @@ mod tests {
             preview.contains("line-1"),
             "the preview starts with the output's head: {preview}"
         );
-        let full = tokio::fs::read_to_string(root.path().join("s1").join(&file))
+        let full = tokio::fs::read_to_string(&file)
             .await
-            .expect("the spilled file exists under the session's working copy");
+            .expect("the spilled file exists in the session's spill directory");
         assert!(full.contains("line-1"));
         assert!(
             full.contains("line-2001"),
@@ -943,10 +992,11 @@ mod tests {
             &ToolOp::Call {
                 run_id: "run-secret".into(),
                 tool: "shell".into(),
-                args: json!({ "command": command }),
+                args: rooted(root.path(), "s1", json!({ "command": command })),
                 env: bosun_common::secrets::SecretEnv(
                     [("BOSUN_TEST_TOKEN".to_string(), "ghp_value123".to_string())].into(),
                 ),
+                permission: Permission::ReadWrite,
             },
         )
         .await
@@ -974,10 +1024,8 @@ mod tests {
         };
         assert!(!events.contains("ghp_value123"));
         assert!(events.contains("line-1-[secret BOSUN_TEST_TOKEN]"));
-        let spill_dir = root.path().join("s1").join("tool-output");
-        let full = tokio::fs::read_to_string(root.path().join("s1").join(&file))
-            .await
-            .unwrap();
+        let spill_dir = root.path().join("tool-output").join("s1");
+        let full = tokio::fs::read_to_string(&file).await.unwrap();
         assert!(!full.contains("ghp_value123"));
         assert!(full.contains("line-2001-[secret BOSUN_TEST_TOKEN]"));
         assert_eq!(
@@ -1012,7 +1060,7 @@ mod tests {
             "s1",
             "run-big",
             "file_read",
-            json!({ "path": "big.txt" }),
+            rooted(root, "s1", json!({ "path": "big.txt" })),
         )
         .await;
         let ToolMsg::Error { message: _ } = message else {
@@ -1021,7 +1069,7 @@ mod tests {
 
         // Nothing was spilled: no file was written to the working copy.
         assert!(
-            !root.join("s1/tool-output").exists(),
+            !root.join("tool-output/s1").exists(),
             "a refused read must not write a spilled file"
         );
 
@@ -1034,7 +1082,11 @@ mod tests {
             "s1",
             "run-window",
             "file_read",
-            json!({ "path": "lines.txt", "offset": 2, "limit": 1 }),
+            rooted(
+                root,
+                "s1",
+                json!({ "path": "lines.txt", "offset": 2, "limit": 1 }),
+            ),
         )
         .await;
         let ToolMsg::Result { content } = message else {
@@ -1065,8 +1117,9 @@ mod tests {
                     &ToolOp::Call {
                         run_id: "run-1".into(),
                         tool: "shell".into(),
-                        args: json!({ "command": "sleep 64" }),
+                        args: rooted(root.path(), "s1", json!({ "command": "sleep 64" })),
                         env: bosun_common::secrets::SecretEnv::default(),
+                        permission: Permission::ReadWrite,
                     },
                 )
                 .await
@@ -1134,8 +1187,9 @@ mod tests {
                 &ToolOp::Call {
                     run_id: "run-cancel".into(),
                     tool: "shell".into(),
-                    args: json!({ "command": "sleep 65" }),
+                    args: rooted(root.path(), "s1", json!({ "command": "sleep 65" })),
                     env: bosun_common::secrets::SecretEnv::default(),
+                    permission: Permission::ReadWrite,
                 },
             )
             .await
@@ -1164,10 +1218,10 @@ mod tests {
         }
     }
 
-    /// A read-only permission update reaches the session's executor and gates
-    /// the next dispatches.
+    /// Each call carries the session's permission, and a read-only call is
+    /// refused the tools that write.
     #[tokio::test]
-    async fn a_set_permission_operation_gates_the_session() {
+    async fn a_read_only_call_is_refused_the_shell() {
         let root = tempdir().unwrap();
         let manager = manager_with(root.path(), &["s1"]).await;
         let (cp_tunnel, node_tunnel, opens) = tunnel_pair();
@@ -1176,32 +1230,20 @@ mod tests {
         let mut conn = cp_tunnel.open("s1").await.expect("open for s1");
         write_tool_frame(
             &mut conn,
-            &ToolOp::SetPermission {
+            &ToolOp::Call {
+                run_id: "run-2".into(),
+                tool: "shell".into(),
+                args: rooted(root.path(), "s1", json!({ "command": "echo hi" })),
+                env: bosun_common::secrets::SecretEnv::default(),
                 permission: Permission::ReadOnly,
             },
         )
         .await
         .unwrap();
-        let ack = read_reply(&mut conn).await;
+        let reply = read_reply(&mut conn).await;
         assert!(
-            matches!(ack, ToolMsg::Ack),
-            "set_permission answers with ack: {ack:?}"
-        );
-
-        let reply = typed_call(
-            &cp_tunnel,
-            "s1",
-            "run-2",
-            "shell",
-            json!({ "command": "echo hi" }),
-        )
-        .await;
-        let ToolMsg::Error { message } = reply else {
-            panic!("read-only must refuse shell through the relay: {reply:?}");
-        };
-        assert!(
-            message.contains("read-write"),
-            "the refusal names the permission"
+            matches!(reply, ToolMsg::Error { .. }),
+            "read-only must refuse shell through the relay: {reply:?}"
         );
 
         relay.abort();
@@ -1390,7 +1432,7 @@ mod tests {
             "s1",
             "run-1",
             "file_read",
-            json!({ "path": "marker.txt" }),
+            rooted(root.path(), "s1", json!({ "path": "marker.txt" })),
         )
         .await;
         let ToolMsg::Result { content } = reply else {
@@ -1436,7 +1478,7 @@ mod tests {
             "s1",
             "run-1",
             "file_read",
-            json!({ "path": "marker.txt" }),
+            rooted(root.path(), "s1", json!({ "path": "marker.txt" })),
         )
         .await;
         let ToolMsg::Result { content } = reply else {

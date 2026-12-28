@@ -13,7 +13,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bosun_common::git_state::GitState;
-use bosun_common::session::Session;
 use bosun_store::team_store::TeamId;
 
 /// The shortest time between two reads of a working copy that agents keep
@@ -24,9 +23,8 @@ pub const MIN_READ_INTERVAL: Duration = Duration::from_secs(15);
 /// holds only the working copies the reader is looking at.
 const FORGET_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// The team, node and directory a session works in. A child that works in
-/// its parent's working copy has its parent's node and directory. Node names
-/// are unique only within a team.
+/// The team, machine and directory of one clone. Node names are unique only
+/// within a team.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkingCopy {
     pub team: TeamId,
@@ -35,11 +33,11 @@ pub struct WorkingCopy {
 }
 
 impl WorkingCopy {
-    pub fn of(team: &TeamId, session: &Session) -> Self {
+    pub fn at(team: &TeamId, machine: &str, dir: &str) -> Self {
         Self {
             team: team.clone(),
-            node: session.node.clone(),
-            dir: session.dir.clone(),
+            node: machine.to_string(),
+            dir: dir.to_string(),
         }
     }
 }

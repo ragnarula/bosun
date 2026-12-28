@@ -321,8 +321,8 @@ stops advertising its packages but keeps them stored.
 
 A skill is a Bosun Skill Package with an identity like
 `github.com/owner/repo/<path...>/skills/<name>`, served to sessions from the
-store. The `skill` tool advertises these beside the working copy's own skills
-and loads a package's instructions or one of its reference chunks on demand.
+store. The `skill` tool advertises these and loads a package's instructions or
+one of its reference chunks on demand. A clone's own skills are not offered.
 See `docs/adrs/2026-09-06-skill-package-standard.md` for the standard and
 `docs/adrs/2026-09-06-remote-skill-packages.md` for the acquisition and storage
 model.
@@ -379,8 +379,8 @@ without that server's tools and shows a warning.
 |---|---|---|
 | `cp_url` | `http://127.0.0.1:8090` | Control-plane base URL. It must be `https`, or `http` to `localhost`, `127.0.0.1` or `::1`: secret values cross the tunnel, so the node refuses to start with plain http to any other host |
 | `node_name` | `node` | Name this node enrols and registers under. It is unique in the team |
-| `work_dir` | `work` | Directory session clones are created in. It also holds the `node-token` file |
-| `browse_roots` | none | Directories `GET /api/v1/teams/{team}/nodes/{name}/dirs` may list, a session may start in, and a spawned child session may be placed in. Empty disables directory sessions and any caller-named child directory on this node |
+| `work_dir` | `work` | Directory a program's repository start is cloned in, and where large tool results are written. It also holds the `node-token` file |
+| `browse_roots` | none | Directories a conversation's agents may work in on this machine, and that `GET /api/v1/teams/{team}/nodes/{name}/dirs` may list. Empty leaves the machine to programs' starts only |
 | `ca_cert` | none | PEM certificate the node trusts in addition to the system roots, for a control plane behind a private CA |
 | `update.enabled` | `true` | Whether the node fetches a released binary for the control plane's announced version and auto-updates to it |
 | `update.base_url` | none | Release feed the node fetches update archives from. Overrides `BOSUN_UPDATE_BASE_URL`, then GitHub Releases for this repository |
@@ -389,13 +389,14 @@ without that server's tools and shows a warning.
 | `provisioner.labels` | none | Labels a template may require of the provisioner that runs it, such as `docker` or `london` |
 | `provisioner.tofu` | `tofu` | The OpenTofu binary: a path, or a name looked up on `PATH` |
 
-`browse_roots` confines every directory a caller names: the directory
-listing, a session's `dir` source, and the `dir` a `spawn` tool call places a
-child session in. A child whose caller names no directory lands in a fresh one the node makes
-under `work_dir`, named after the session, exactly as a clone's does, and asks
-no root. Clone sessions live under `work_dir/<id>`, so to let children of clone
-sessions run in their parent's copy, `browse_roots` must include the node's
-`work_dir`.
+`browse_roots` confines every path of every tool call on a persistent
+machine, and every workspace and clone the agents make there. A path outside
+them is refused with an error that names them. The roots also hold the
+directory each program's start opened, so its conversation keeps working
+there, and each session's large tool results, under
+`<work_dir>/tool-output/<session id>`. On a sandbox the root is `/`: the
+machine is the conversation's own. A node knows it is a sandbox from its
+enrolment, which writes the file `sandbox` in `work_dir`.
 
 The node opens no inbound ports. It polls the control plane and holds one
 outbound tunnel per session, per `docs/adrs/2026-08-21-nodes-dial-out-only.md`.
@@ -427,13 +428,44 @@ service manager not to restart on that status, for example
 `RestartPreventExitStatus=2` in a systemd unit, and enrol the node again with
 `--join`.
 
+### Conversations, workspaces and the setup tools
+
+A conversation is a root session and every session below it. A person starts
+one with a goal only: `POST /api/v1/teams/{team}/sessions` with a `prompt`,
+and an optional `persona` and `mcp_servers`. A program may also name a
+`source`, a repository or a folder, and a `node`; the node clones or opens it,
+and the conversation starts with a workspace there. A `node` needs a `source`
+(`node_needs_source`).
+
+The agents set up where they work with six tools, which every persona needs
+in its `allowed_tools`, the read-only ones included:
+
+| Tool | What it does |
+|---|---|
+| `provision` | Makes a sandbox from a template and answers its machine name. With no template, lists the templates and the persistent machines that are up |
+| `release` | Destroys a sandbox of the conversation, and forgets its workspaces and clones |
+| `workspace` | Makes a workspace at an absolute path on a machine, with a note. A path that does not exist is made; an existing directory is used as it is |
+| `clone` | Clones a repository into `<workspace>/<name>` |
+| `remove` | Removes a workspace or a clone. Only a directory Bosun made is deleted |
+| `note` | Replaces a workspace's note |
+
+A conversation has at most 3 sandboxes at once, counted across all its
+agents. A persistent machine is used only when the person named it, as a
+whole word, in a message to the root. Every tool that runs on a machine
+names it as `machine`, and every path is absolute. Every agent of the
+conversation reads its machines, workspaces and clones, with each
+workspace's note and who made each entry and when, at the end of each
+request. `GET .../sessions/{id}/place` answers the same list, and
+`DELETE .../sessions/{id}/sandboxes/{sandbox}` gives a sandbox back.
+
+The Edits routes act on one clone, named by the `clone` query parameter. A
+conversation with one clone needs none; one with several answers
+`clone_required` without it.
+
 ### Provisioners and sandboxes
 
-A session can start with no compute (`"sandbox": true` in
-`POST /api/v1/teams/{team}/sessions`, with a repository source and no node).
-Its agent calls the `provision` tool when it needs to run a command or touch
-files. The tool takes one of the team's templates, and with no template it
-lists them.
+The `provision` tool takes one of the team's templates, and with no template
+it lists them.
 
 A template is an OpenTofu module that a team admin saves in Setup,
 Templates (`PUT /api/v1/teams/{team}/templates/{name}`), with a description,
@@ -454,8 +486,8 @@ provisioner whose check of a version failed gets no job of that version, and
 `provision` refuses a template when no provisioner that passed is up.
 
 `POST /api/v1/teams/{team}/templates/{name}/trials` (admins only) tries the
-newest version: it makes a sandbox, waits for it to join and make a working
-directory, and destroys it. `GET .../templates/{name}/trials` shows the
+newest version: it makes a sandbox, waits for it to join, has it make and
+remove a directory, and destroys it. `GET .../templates/{name}/trials` shows the
 newest ten trials with their jobs. A trial passed when it has `ready_at_secs`.
 
 `provision` writes a sandbox and queues its apply job. A node with
@@ -482,11 +514,11 @@ declares the ones it uses:
 
 The template must start something that runs
 `bosun node --join <join_token>` with `cp_url` and `node_name`. That node is
-the sandbox. Once it is up, the control plane clones the session's
-repository on it, and the session's tools run there from then on.
+the sandbox. Once it is up, `provision` answers its machine name, and the
+agents make workspaces and clones on it.
 `deploy/templates/docker/main.tf` does this with a container on the
-provisioner's own Docker engine. A sandbox node runs only its own session. It
-is shown in Setup, Machines, and is never offered in the start box.
+provisioner's own Docker engine. A sandbox runs only its own conversation's
+sessions. It is shown in Setup, Machines.
 
 A sandbox has no SSH key and no credentials of its own. It clones a GitHub
 SSH address, such as `git@github.com:owner/repo.git`, over https instead, and
@@ -494,14 +526,13 @@ with the team's `GITHUB_TOKEN` secret when the team has one: git answers
 `https://github.com`, and no other host, with the token, for the clone only.
 The working copy's `.git/config` does not keep it. A private repository needs
 that secret, with read access to the repository. When a clone fails and the
-team has no `GITHUB_TOKEN`, `provision` says so. The sandbox stays up after a
-failed clone, so the next `provision` call clones again in it. A session on a
-machine still clones with that machine's own credentials.
+team has no `GITHUB_TOKEN`, the `clone` tool says so. A clone on a persistent
+machine uses that machine's own credentials.
 
-Stopping a session queues a destroy job for each of its sandboxes. A destroy
-that succeeds removes the sandbox's node, so its token stops working. A boot
-of the control plane queues a destroy for every sandbox whose session no
-longer exists. A sandbox keeps nothing: work that must last is pushed to
+Stopping a conversation's root queues a destroy job for each of its
+sandboxes. A destroy that succeeds removes the sandbox's node, so its token
+stops working. A boot of the control plane queues a destroy for every sandbox
+whose session no longer exists. A sandbox keeps nothing: work that must last is pushed to
 the branch.
 
 ## Upgrading from a single-user release

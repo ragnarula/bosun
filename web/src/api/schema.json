@@ -699,6 +699,14 @@
     "ChangesQuery": {
       "description": "The query of `GET /api/v1/teams/{team}/sessions/{id}/changes`.",
       "properties": {
+        "clone": {
+          "default": null,
+          "description": "The clone to read, by id. A conversation with one clone needs none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "refresh": {
           "default": false,
           "description": "Read the working copy now, or wait for the read already running,\ninstead of answering from the last read.",
@@ -750,6 +758,62 @@
           "type": "string"
         }
       ]
+    },
+    "CloneQuery": {
+      "description": "The query of the Edits routes that take nothing else: the clone they act\non, by id. A conversation with one clone needs none.",
+      "properties": {
+        "clone": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CloneView": {
+      "properties": {
+        "id": {
+          "description": "The id the Edits routes take as `clone`.",
+          "type": "string"
+        },
+        "made_by": {
+          "$ref": "#/$defs/MadeBy"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "description": "The absolute path on the machine.",
+          "type": "string"
+        },
+        "ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_url": {
+          "type": "string"
+        },
+        "standards": {
+          "description": "The repo-standard files the clone held when it was made.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "path",
+        "repo_url",
+        "standards",
+        "made_by"
+      ],
+      "type": "object"
     },
     "CommitInfo": {
       "description": "One commit.",
@@ -837,6 +901,35 @@
       ],
       "type": "object"
     },
+    "ConversationPlaceView": {
+      "description": "The answer of `GET /api/v1/teams/{team}/sessions/{id}/place`: the\nmachines, workspaces and clones of the session's conversation, as every\nagent of it sees them.",
+      "properties": {
+        "machines": {
+          "items": {
+            "$ref": "#/$defs/MachineView"
+          },
+          "type": "array"
+        },
+        "sandbox_limit": {
+          "description": "The most sandboxes the conversation may have at once.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sandboxes_in_use": {
+          "description": "The sandboxes that are provisioning or ready.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "machines",
+        "sandboxes_in_use",
+        "sandbox_limit"
+      ],
+      "type": "object"
+    },
     "CreateApiTokenRequest": {
       "description": "The body of `POST /api/v1/teams/{team}/api-tokens`.",
       "properties": {
@@ -872,7 +965,7 @@
         },
         "node": {
           "default": null,
-          "description": "The node the session runs on. With none, the control plane picks the\nup node with the fewest sessions that have not stopped. A `dir`\nsource names a folder on one node, so it needs a node.",
+          "description": "The node of a program's start with a source. With a source and no\nnode, the control plane picks the up node with the fewest sessions\nthat have not stopped; a `dir` source names a folder on one node, so\nit needs a node. A node needs a source.",
           "type": [
             "string",
             "null"
@@ -893,18 +986,19 @@
             "null"
           ]
         },
-        "sandbox": {
-          "default": false,
-          "description": "Start with no compute: the agent provisions a sandbox from one of the\nteam's templates when it needs one. Needs a repository source and no\nnode.",
-          "type": "boolean"
-        },
         "source": {
-          "$ref": "#/$defs/SessionSource"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What a program's start works on. With none, the conversation starts\nwith a goal only, and its agents set up where they work."
         }
       },
-      "required": [
-        "source"
-      ],
       "type": "object"
     },
     "CrewDelta": {
@@ -1437,8 +1531,16 @@
     "DiffQuery": {
       "description": "The query of `GET /api/v1/teams/{team}/sessions/{id}/changes/diff`.",
       "properties": {
+        "clone": {
+          "default": null,
+          "description": "The clone, by id. A conversation with one clone needs none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
-          "description": "The file, relative to the top of the working copy.",
+          "description": "The file, relative to the top of the clone.",
           "type": "string"
         }
       },
@@ -2776,6 +2878,121 @@
       ],
       "type": "object"
     },
+    "MachineKind": {
+      "description": "What kind of machine a conversation uses.",
+      "oneOf": [
+        {
+          "const": "sandbox",
+          "description": "The conversation's own, made from a template.",
+          "type": "string"
+        },
+        {
+          "const": "persistent",
+          "description": "A machine the team enrolled.",
+          "type": "string"
+        }
+      ]
+    },
+    "MachineState": {
+      "description": "Where a machine of a conversation is.",
+      "oneOf": [
+        {
+          "enum": [
+            "provisioning",
+            "ready",
+            "failed",
+            "destroying"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "lost",
+          "description": "Its node is not up.",
+          "type": "string"
+        }
+      ]
+    },
+    "MachineView": {
+      "properties": {
+        "error": {
+          "description": "Why a sandbox failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/MachineKind"
+        },
+        "made_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MadeBy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who made a sandbox. None for a persistent machine."
+        },
+        "name": {
+          "description": "The node name, which tool calls name as `machine`.",
+          "type": "string"
+        },
+        "sandbox_id": {
+          "description": "A sandbox's id, which the person gives it back by.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/MachineState"
+        },
+        "template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspaces": {
+          "items": {
+            "$ref": "#/$defs/WorkspaceView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "state",
+        "workspaces"
+      ],
+      "type": "object"
+    },
+    "MadeBy": {
+      "description": "The session whose agent made a machine, a workspace or a clone.",
+      "properties": {
+        "at_secs": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "persona": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "at_secs"
+      ],
+      "type": "object"
+    },
     "McpAuth": {
       "description": "A configured MCP server's authentication kind.",
       "oneOf": [
@@ -3975,6 +4192,10 @@
     "SandboxWithJobs": {
       "description": "A sandbox with its jobs, the oldest first.",
       "properties": {
+        "conversation_id": {
+          "description": "The conversation the sandbox belongs to: the root session's id. A\ntrial's is its own id.",
+          "type": "string"
+        },
         "created_at_secs": {
           "format": "int64",
           "type": "integer"
@@ -4014,7 +4235,7 @@
           ]
         },
         "session_id": {
-          "description": "The session the sandbox is for. A trial's names no session.",
+          "description": "The session whose agent made the sandbox. A trial's names no session.",
           "type": "string"
         },
         "status": {
@@ -4036,6 +4257,7 @@
         "id",
         "purpose",
         "session_id",
+        "conversation_id",
         "created_by",
         "template",
         "template_version",
@@ -5663,6 +5885,37 @@
         "name",
         "personal",
         "role"
+      ],
+      "type": "object"
+    },
+    "WorkspaceView": {
+      "properties": {
+        "clones": {
+          "items": {
+            "$ref": "#/$defs/CloneView"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "made_by": {
+          "$ref": "#/$defs/MadeBy"
+        },
+        "note": {
+          "type": "string"
+        },
+        "path": {
+          "description": "The absolute path on the machine.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "note",
+        "made_by",
+        "clones"
       ],
       "type": "object"
     }

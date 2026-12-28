@@ -18,6 +18,7 @@ import type { Member } from "./api/types";
 import { json, stubFetch, type Call } from "./testing/fakeFetch";
 import {
   changedFile,
+  emptyPlace,
   member,
   noDecisions,
   sessionChanges,
@@ -54,9 +55,9 @@ function signedIn(body: (path: string) => unknown = emptyLists) {
   });
 }
 
-/** No rows for each route. */
-function emptyLists(): unknown {
-  return [];
+/** No rows for each route, and no machines for a conversation. */
+function emptyLists(path: string): unknown {
+  return path.endsWith("/place") ? emptyPlace : [];
 }
 
 beforeEach(() => {
@@ -191,6 +192,7 @@ describe("the open tree's changes", () => {
       if (call.path === "/trees") return json([tree(a), tree(b)]);
       if (call.path === "/sessions/a/changes") return json(changes.a);
       if (call.path === "/sessions/b/changes") return json(changes.b);
+      if (call.path.endsWith("/place")) return json(emptyPlace);
       return json([]);
     });
   }

@@ -12,7 +12,7 @@ import styles from "./WorkScreen.module.css";
 const MINUTE_MS = 60_000;
 
 export function WorkScreen() {
-  const { trees, nodes } = useShellData();
+  const { trees } = useShellData();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<WorkFilter>("all");
   const found = useTreeSearch(query, trees);
@@ -37,7 +37,7 @@ export function WorkScreen() {
       }
     >
       <div className={styles.top}>
-        <StartBox nodes={nodes} />
+        <StartBox />
         <SinceYouLeftCard since={since} trees={trees} now={now} />
       </div>
       {trees?.length === 0 && (

@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::anyhow;
-use bosun_common::skills::Skill;
-use bosun_common::skills::parse_skill_dir;
-use bosun_common::skills::read_skill_markdown;
+use bosun_common::edits::GITHUB_CREDENTIAL_ARGS;
+use bosun_common::edits::GITHUB_TOKEN_SECRET;
+use bosun_common::secrets::SecretEnv;
 use bosun_common::tool::SPILL_BYTE_LIMIT;
 use bosun_common::tool::SPILL_LINE_LIMIT;
 use futures_util::StreamExt;
@@ -33,8 +33,24 @@ const MAX_LOG_LIMIT: usize = 200;
 pub enum ToolError {
     #[error("tool {tool} requires read-write permission")]
     ReadOnly { tool: &'static str },
-    #[error("path {path} is outside the session directory")]
+    #[error("path {path} leaves the directory it names, through a symlink or `..`")]
     PathOutsideRoot { path: String },
+    #[error(
+        "path {path} is not absolute; every path names its machine's directory in full, such as /home/dev/work/src/main.rs"
+    )]
+    NotAbsolute { path: String },
+    #[error("path {path} is outside the directories this session may use on this machine: {roots}")]
+    OutsideRoots { path: String, roots: String },
+    #[error("{path} is not a directory")]
+    NotADirectory { path: String },
+    #[error("{path} exists already")]
+    Exists { path: String },
+    #[error("a clone's name is one directory name, not {name}")]
+    BadCloneName { name: String },
+    #[error("{path} is one of the directories this session may use, so it cannot be removed")]
+    RemoveRoot { path: String },
+    #[error("failed to clone {repo_url}: {stderr}")]
+    CloneFailed { repo_url: String, stderr: String },
     #[error("file {path} was not found")]
     NotFound { path: String },
     #[error("{path} is a directory, not a file")]
@@ -103,7 +119,7 @@ fn resolve_target(joined: &Path) -> Option<PathBuf> {
 
 /// Resolve `..` and `.` components without touching the filesystem, so escape
 /// attempts through directories that do not exist yet are still caught.
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -252,34 +268,158 @@ fn read_window_line<R: BufRead>(
     }
 }
 
-/// The session's skills as parsed metadata, sorted by name. Skills live in
-/// the working copy on the node, so discovery happens here rather than on
-/// the control plane's filesystem.
-pub fn list_skills(session_dir: &Path) -> Vec<Skill> {
-    parse_skill_dir(&session_dir.join(".agents").join("skills"))
-}
-
-/// The full text of the skill named `name`, looked up by its parsed name.
-pub fn read_skill(session_dir: &Path, name: &str) -> Result<String, ToolError> {
-    read_skill_markdown(&session_dir.join(".agents").join("skills"), name).ok_or_else(|| {
-        ToolError::NotFound {
-            path: name.to_string(),
-        }
-    })
-}
-
-/// The repo-standard files the executor scans for at the working-copy root,
-/// listed in the order the presence notice advertises them.
+/// The repo-standard files the executor looks for at a clone's top, in the
+/// order the list of workspaces names them.
 pub const REPO_STANDARD_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 
-/// The repo-standard files that exist at the working-copy root, in
-/// [`REPO_STANDARD_FILES`] order. Presence only: the response never carries
-/// the files' contents, which the model reads on demand with `file_read`.
-pub fn repo_standards_present(session_dir: &Path) -> Vec<&'static str> {
+/// The repo-standard files that exist at the top of `dir`, in
+/// [`REPO_STANDARD_FILES`] order. Presence only: the model reads the files
+/// with `file_read` when it needs them.
+pub fn repo_standards_present(dir: &Path) -> Vec<&'static str> {
     REPO_STANDARD_FILES
         .into_iter()
-        .filter(|name| session_dir.join(name).is_file())
+        .filter(|name| dir.join(name).is_file())
         .collect()
+}
+
+/// The canonical form of `root`, which every path a call names is checked
+/// against.
+fn canonical_root(root: &Path) -> Result<PathBuf, ToolError> {
+    Ok(root
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize {}", root.display()))?)
+}
+
+/// Makes the directory `path` under `root`, with its parents, unless it is
+/// there already. Answers the directory and whether it was made.
+pub fn make_workspace(root: &Path, path: &str) -> Result<(PathBuf, bool), ToolError> {
+    let root = canonical_root(root)?;
+    let target = resolve_write_target(&root, path)?;
+    if target.exists() {
+        if !target.is_dir() {
+            return Err(ToolError::NotADirectory {
+                path: path.to_string(),
+            });
+        }
+        return Ok((target, false));
+    }
+    std::fs::create_dir_all(&target)
+        .with_context(|| format!("failed to create {}", target.display()))?;
+    Ok((target, true))
+}
+
+/// The `git clone` of `repo_url` into `dir`. Git never prompts for a
+/// password. With `GITHUB_TOKEN` in `env`, git answers `https://github.com`
+/// with it, for this clone only: the clone's config does not keep it. A
+/// machine with credentials of its own gets an empty `env`.
+pub fn clone_command(
+    repo_url: &str,
+    git_ref: Option<&str>,
+    dir: &Path,
+    env: &SecretEnv,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("git");
+    if env.0.contains_key(GITHUB_TOKEN_SECRET) {
+        command.args(GITHUB_CREDENTIAL_ARGS);
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(&env.0)
+        .arg("clone");
+    if let Some(git_ref) = git_ref {
+        command.arg("--branch").arg(git_ref).arg("--single-branch");
+    }
+    command.arg("--").arg(repo_url).arg(dir);
+    command
+}
+
+/// Whether `name` is one directory name a clone may have.
+fn clone_name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.contains(['/', '\\', '\0'])
+}
+
+/// A clone made by [`clone_repo`]: where it is, and the repo-standard files
+/// at its top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cloned {
+    pub dir: PathBuf,
+    pub standards: Vec<&'static str>,
+}
+
+/// Clones `repo_url` into `<workspace>/<name>`. The workspace must be a
+/// directory under `root`, and nothing may be at the clone's path yet. A
+/// clone that fails leaves nothing behind.
+pub async fn clone_repo(
+    root: &Path,
+    workspace: &str,
+    repo_url: &str,
+    git_ref: Option<&str>,
+    name: &str,
+    env: &SecretEnv,
+) -> Result<Cloned, ToolError> {
+    if !clone_name_is_valid(name) {
+        return Err(ToolError::BadCloneName {
+            name: name.to_string(),
+        });
+    }
+    let workspace_dir = resolve_path(root, workspace)?;
+    if !workspace_dir.is_dir() {
+        return Err(ToolError::NotADirectory {
+            path: workspace.to_string(),
+        });
+    }
+    let dir = workspace_dir.join(name);
+    if tokio::fs::symlink_metadata(&dir).await.is_ok() {
+        return Err(ToolError::Exists {
+            path: dir.display().to_string(),
+        });
+    }
+    let output = clone_command(repo_url, git_ref, &dir, env)
+        .output()
+        .await
+        .with_context(|| format!("failed to run git clone of {repo_url}"))?;
+    if !output.status.success() {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(ToolError::CloneFailed {
+            repo_url: repo_url.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    let standards = repo_standards_present(&dir);
+    Ok(Cloned { dir, standards })
+}
+
+/// Deletes the directory `path` and everything in it. A root itself, such
+/// as a browse root or a sandbox's `/`, is refused.
+pub fn remove_dir(root: &Path, roots: &[PathBuf], path: &str) -> Result<(), ToolError> {
+    let root = canonical_root(root)?;
+    let target = resolve_path(&root, path)?;
+    if !target.exists() {
+        return Err(ToolError::NotFound {
+            path: path.to_string(),
+        });
+    }
+    if !target.is_dir() {
+        return Err(ToolError::NotADirectory {
+            path: path.to_string(),
+        });
+    }
+    if roots.iter().any(|candidate| {
+        candidate
+            .canonicalize()
+            .is_ok_and(|candidate| candidate == target)
+    }) {
+        return Err(ToolError::RemoveRoot {
+            path: path.to_string(),
+        });
+    }
+    std::fs::remove_dir_all(&target)
+        .with_context(|| format!("failed to remove {}", target.display()))?;
+    Ok(())
 }
 
 /// What a write or an edit changed, for the call's result: whether the file
@@ -490,10 +630,7 @@ pub fn grep(
         let bytes =
             std::fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
         let content = String::from_utf8_lossy(&bytes);
-        let relative = file
-            .strip_prefix(&root)
-            .expect("collected files stay under the session dir")
-            .to_string_lossy();
+        let shown = file.to_string_lossy();
         for (index, line) in content.lines().enumerate() {
             if !re.is_match(line) {
                 continue;
@@ -504,7 +641,7 @@ pub fn grep(
                 });
             }
             matches.push(GrepMatch {
-                path: relative.to_string(),
+                path: shown.to_string(),
                 line: index + 1,
                 text: line.chars().take(MAX_GREP_LINE_CHARS).collect(),
             });
@@ -684,33 +821,24 @@ pub async fn read_history(
     })
 }
 
-/// Reads a file as it stood at `git_ref`, via `git show <ref>:<path>`. The path
-/// is resolved inside the session directory first and then made relative to it,
-/// because git resolves a `<ref>:<path>` spec from the repository root.
-pub async fn read_file_at_ref(
-    session_dir: &Path,
-    path: &str,
-    git_ref: &str,
-) -> Result<String, ToolError> {
-    let resolved = resolve_path(session_dir, path)?;
-    // `resolve_path` canonicalises, so the prefix to strip is the canonical
-    // folder: a folder reached through a symlink, such as macOS's `/var`,
-    // would otherwise leave an absolute path that git cannot read at a ref.
-    let root = session_dir.canonicalize().with_context(|| {
-        format!(
-            "failed to canonicalize session dir {}",
-            session_dir.display()
-        )
-    })?;
-    let relative = resolved.strip_prefix(&root).unwrap_or(&resolved);
-    let spec = format!("{git_ref}:{}", relative.to_string_lossy());
+/// Reads a file as it stood at `git_ref`, via `git show <ref>:./<name>` run
+/// in the file's directory: a spec that starts with `./` is read from the
+/// directory git runs in, not from the repository's top.
+pub async fn read_file_at_ref(root: &Path, path: &str, git_ref: &str) -> Result<String, ToolError> {
+    let resolved = resolve_path(root, path)?;
+    let (Some(dir), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+        return Err(ToolError::NotFound {
+            path: path.to_string(),
+        });
+    };
+    let spec = format!("{git_ref}:./{}", name.to_string_lossy());
     let output = tokio::process::Command::new("git")
         .arg("show")
         .arg(&spec)
-        .current_dir(session_dir)
+        .current_dir(dir)
         .output()
         .await
-        .with_context(|| format!("failed to run git in {}", session_dir.display()))?;
+        .with_context(|| format!("failed to run git in {}", dir.display()))?;
     if !output.status.success() {
         return Err(ToolError::NotFound {
             path: format!("{path} at {git_ref}"),
@@ -1150,6 +1278,15 @@ mod tests {
         assert_eq!(read_all(root, "f.txt").unwrap(), "hello");
     }
 
+    /// A file's path as grep shows it: absolute.
+    fn shown(root: &Path, relative: &str) -> String {
+        root.canonicalize()
+            .unwrap()
+            .join(relative)
+            .display()
+            .to_string()
+    }
+
     #[test]
     fn grep_finds_matches_with_line_numbers() {
         let dir = tempfile::tempdir().unwrap();
@@ -1158,7 +1295,7 @@ mod tests {
         write_file(root, "f.txt", "foo\nbar\nfoo baz").unwrap();
         let matches = grep(root, "foo", None).unwrap();
         assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].path, "f.txt");
+        assert_eq!(matches[0].path, shown(root, "f.txt"));
         assert_eq!(matches[0].line, 1);
         assert_eq!(matches[0].text, "foo");
         assert_eq!(matches[1].line, 3);
@@ -1177,7 +1314,7 @@ mod tests {
 
         let matches = grep(root, "needle", None).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].path, "visible.txt");
+        assert_eq!(matches[0].path, shown(root, "visible.txt"));
     }
 
     #[test]
@@ -1191,11 +1328,11 @@ mod tests {
 
         let matches = grep(root, "needle", Some("sub")).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].path, "sub/inner.txt");
+        assert_eq!(matches[0].path, shown(root, "sub/inner.txt"));
 
         let matches = grep(root, "needle", Some("root.txt")).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].path, "root.txt");
+        assert_eq!(matches[0].path, shown(root, "root.txt"));
     }
 
     #[test]
@@ -1223,7 +1360,7 @@ mod tests {
 
         let matches = grep(root, "needle", None).unwrap();
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].path, "small.txt");
+        assert_eq!(matches[0].path, shown(root, "small.txt"));
     }
 
     #[test]
