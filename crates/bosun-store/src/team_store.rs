@@ -3688,6 +3688,42 @@ fn open_optional(
     sealed.map(|sealed| open_value(key, at, sealed)).transpose()
 }
 
+/// `value` as the JSON text a row stores. Postgres cannot cast text with the
+/// escape `\u0000` to `jsonb`, and the queries that read events cast every
+/// row of a session, so one NUL from a tool result, such as a file under
+/// `/proc`, would break every read of its session. Each NUL becomes U+FFFD.
+fn stored_json(value: &impl serde::Serialize) -> Result<String, anyhow::Error> {
+    Ok(without_nul_escapes(serde_json::to_string(value)?))
+}
+
+/// `json` with each `\u0000` escape replaced by `\ufffd`. It reads the text
+/// escape by escape, so an escaped backslash followed by `u0000` is kept.
+fn without_nul_escapes(json: String) -> String {
+    if !json.contains("\\u0000") {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    let mut chars = json.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            out.push(c);
+            break;
+        };
+        if next == 'u' && chars.as_str().starts_with("0000") {
+            out.push_str("\\ufffd");
+            chars.nth(3);
+        } else {
+            out.push(c);
+            out.push(next);
+        }
+    }
+    out
+}
+
 async fn append_event(
     tx: &Transaction<'_>,
     team: &str,
@@ -3698,7 +3734,7 @@ async fn append_event(
     let seq = tx
         .query_one(
             "INSERT INTO events (team_id, session_id, payload) VALUES ($1, $2, $3) RETURNING seq",
-            &[&team, &session_id, &serde_json::to_string(event)?],
+            &[&team, &session_id, &stored_json(event)?],
         )
         .await
         .with_context(|| format!("failed to append {label} event"))?
@@ -4068,7 +4104,7 @@ async fn insert_message_row(
                 &team,
                 &session_id,
                 &serde_json::to_string(&message.role)?,
-                &serde_json::to_string(&message.block)?,
+                &stored_json(&message.block)?,
                 &(now_ms() as i64),
             ],
         )
@@ -4565,6 +4601,14 @@ fn mcp_server_secret_from_row(key: &TeamKey, row: &Row) -> Result<McpServerSecre
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_nul_in_stored_json_becomes_the_replacement_character() {
+        let json = super::stored_json(&serde_json::json!({ "content": "a\0b\\u0000c" })).unwrap();
+        assert_eq!(json, r#"{"content":"a\ufffdb\\u0000c"}"#);
+        let back: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(back["content"], "a\u{fffd}b\\u0000c");
+    }
+
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -5269,6 +5313,29 @@ mod tests {
             .events;
         assert_eq!(after.len(), 1, "the cursor is the global seq");
         assert_eq!(after[0].session_id, "kid");
+    }
+
+    #[tokio::test]
+    async fn a_nul_in_a_message_leaves_the_session_readable() {
+        let store = test_store().await;
+        store.create_session(&session("root"), USER).await.unwrap();
+        store
+            .append_message(
+                "root",
+                Role::User,
+                &Block::Text {
+                    text: "SHELL=/bin/sh\0HOME=/home/dev".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        store.session_overview("root").await.unwrap();
+        let events = store
+            .scoped_events_after(EventScope::Tree("root".into()), 0)
+            .await
+            .unwrap();
+        assert!(!events.events.is_empty());
     }
 
     #[tokio::test]

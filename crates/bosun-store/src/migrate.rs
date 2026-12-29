@@ -52,6 +52,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 10,
         sql: include_str!("../migrations/0010_workspaces.sql"),
     },
+    Migration {
+        version: 11,
+        sql: include_str!("../migrations/0011_nul_escapes.sql"),
+    },
 ];
 
 /// Any fixed number: every migrator takes this advisory lock, so two of them
@@ -370,6 +374,69 @@ mod tests {
             .collect();
         let expected: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         assert_eq!(versions, expected);
+    }
+
+    /// Migration 11 run again over rows stored before it: each `\u0000`
+    /// escape becomes `\ufffd`, two next to each other included, and an
+    /// escaped backslash followed by `u0000` is kept.
+    #[tokio::test]
+    async fn migration_11_replaces_the_nul_escapes_already_stored() {
+        let migrated = migrated_database().await;
+        let mut server = connect_as_server(&migrated.database).await;
+        server
+            .batch_execute("DELETE FROM schema_migrations WHERE version = 11;")
+            .await
+            .unwrap();
+        let transaction = server.transaction().await.unwrap();
+        set_team(&transaction, TEAM_A).await;
+        let stored = r#"{"content":"a\u0000\u0000b\\u0000c\\\u0000"}"#;
+        transaction
+            .execute(
+                "INSERT INTO sessions (team_id, id, node, dir, model, permission, state,
+                   created_at_secs, owner_id, created_by)
+                 VALUES ($1, 's1', 'alpha', '/w', 'm', 'auto', 'idle', 0, 's1', 'u1')",
+                &[&TEAM_A],
+            )
+            .await
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO events (team_id, session_id, payload) VALUES ($1, 's1', $2)",
+                &[&TEAM_A, &stored],
+            )
+            .await
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO messages (team_id, session_id, role, block) VALUES ($1, 's1', 'user', $2)",
+                &[&TEAM_A, &stored],
+            )
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+        migrate(&mut server).await.unwrap();
+
+        let transaction = server.transaction().await.unwrap();
+        set_team(&transaction, TEAM_A).await;
+        let expected = r#"{"content":"a\ufffd\ufffdb\\u0000c\\\ufffd"}"#;
+        let payload: String = transaction
+            .query_one("SELECT payload FROM events", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(payload, expected);
+        let block: String = transaction
+            .query_one("SELECT block FROM messages", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(block, expected);
+        let kind: Option<String> = transaction
+            .query_one("SELECT payload::jsonb ->> 'kind' FROM events", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kind, None);
     }
 
     /// Migration 10 run again over sessions made before it: each session
